@@ -1,0 +1,278 @@
+{
+  "10m": {
+    "payout": 0.8,
+    "auc_btc": 0.55596,
+    "auc_eth": 0.55766,
+    "threshold_100d": 0.595,
+    "at_100_per_day": {
+      "target_daily": 100.0,
+      "actual_daily": 100.0,
+      "threshold": 0.595,
+      "trades": 9100.0,
+      "wins": 5682.0,
+      "win_rate_pct": 62.44,
+      "pnl": 5638.0,
+      "roi_pct": 12.39,
+      "edge_vs_be_pct": 6.88
+    },
+    "at_50_per_day": {
+      "target_daily": 50.0,
+      "actual_daily": 50.0,
+      "threshold": 0.6061,
+      "trades": 4550.0,
+      "wins": 2907.0,
+      "win_rate_pct": 63.89,
+      "pnl": 3413.0,
+      "roi_pct": 15.0,
+      "edge_vs_be_pct": 8.33
+    },
+    "at_25_per_day": {
+      "target_daily": 25.0,
+      "actual_daily": 25.0,
+      "threshold": 0.6165,
+      "trades": 2275.0,
+      "wins": 1481.0,
+      "win_rate_pct": 65.1,
+      "pnl": 1954.0,
+      "roi_pct": 17.18,
+      "edge_vs_be_pct": 9.54
+    },
+    "at_10_per_day": {
+      "target_daily": 10.0,
+      "actual_daily": 10.0,
+      "threshold": 0.6289,
+      "trades": 910.0,
+      "wins": 601.0,
+      "win_rate_pct": 66.04,
+      "pnl": 859.0,
+      "roi_pct": 18.88,
+      "edge_vs_be_pct": 10.48
+    },
+    "at_5_per_day": {
+      "target_daily": 5.0,
+      "actual_daily": 5.0,
+      "threshold": 0.6376,
+      "trades": 455.0,
+      "wins": 313.0,
+      "win_rate_pct": 68.79,
+      "pnl": 542.0,
+      "roi_pct": 23.82,
+      "edge_vs_be_pct": 13.23
+    },
+    "at_2_per_day": {
+      "target_daily": 2.0,
+      "actual_daily": 2.0,
+      "threshold": 0.6507,
+      "trades": 182.0,
+      "wins": 128.0,
+      "win_rate_pct": 70.33,
+      "pnl": 242.0,
+      "roi_pct": 26.59,
+      "edge_vs_be_pct": 14.77
+    }
+  },
+  "30m": {
+    "payout": 0.85,
+    "auc_btc": 0.54053,
+    "auc_eth": 0.54498,
+    "threshold_100d": 0.5754,
+    "at_100_per_day": {
+      "target_daily": 100.0,
+      "actual_daily": 100.0,
+      "threshold": 0.5754,
+      "trades": 9100.0,
+      "wins": 5534.0,
+      "win_rate_pct": 60.81,
+      "pnl": 5689.5,
+      "roi_pct": 12.5,
+      "edge_vs_be_pct": 6.76
+    },
+    "at_50_per_day": {
+      "target_daily": 50.0,
+      "actual_daily": 50.0,
+      "threshold": 0.585,
+      "trades": 4550.0,
+      "wins": 2837.0,
+      "win_rate_pct": 62.35,
+      "pnl": 3492.2,
+      "roi_pct": 15.35,
+      "edge_vs_be_pct": 8.3
+    },
+    "at_25_per_day": {
+      "target_daily": 25.0,
+      "actual_daily": 25.0,
+      "threshold": 0.5936,
+      "trades": 2275.0,
+      "wins": 1445.0,
+      "win_rate_pct": 63.52,
+      "pnl": 1991.2,
+      "roi_pct": 17.51,
+      "edge_vs_be_pct": 9.47
+    },
+    "at_10_per_day": {
+      "target_daily": 10.0,
+      "actual_daily": 10.0,
+      "threshold": 0.6049,
+      "trades": 910.0,
+      "wins": 577.0,
+      "win_rate_pct": 63.41,
+      "pnl": 787.2,
+      "roi_pct": 17.3,
+      "edge_vs_be_pct": 9.36
+    },
+    "at_5_per_day": {
+      "target_daily": 5.0,
+      "actual_daily": 5.0,
+      "threshold": 0.6126,
+      "trades": 455.0,
+      "wins": 311.0,
+      "win_rate_pct": 68.35,
+      "pnl": 601.8,
+      "roi_pct": 26.45,
+      "edge_vs_be_pct": 14.3
+    },
+    "at_2_per_day": {
+      "target_daily": 2.0,
+      "actual_daily": 2.0,
+      "threshold": 0.6231,
+      "trades": 182.0,
+      "wins": 127.0,
+      "win_rate_pct": 69.78,
+      "pnl": 264.8,
+      "roi_pct": 29.1,
+      "edge_vs_be_pct": 15.73
+    }
+  },
+  "60m": {
+    "payout": 0.85,
+    "auc_btc": 0.5416,
+    "auc_eth": 0.5426,
+    "threshold_100d": 0.5642,
+    "at_100_per_day": {
+      "target_daily": 100.0,
+      "actual_daily": 100.0,
+      "threshold": 0.5642,
+      "trades": 9100.0,
+      "wins": 5403.0,
+      "win_rate_pct": 59.37,
+      "pnl": 4477.8,
+      "roi_pct": 9.84,
+      "edge_vs_be_pct": 5.32
+    },
+    "at_50_per_day": {
+      "target_daily": 50.0,
+      "actual_daily": 50.0,
+      "threshold": 0.5726,
+      "trades": 4550.0,
+      "wins": 2741.0,
+      "win_rate_pct": 60.24,
+      "pnl": 2604.2,
+      "roi_pct": 11.45,
+      "edge_vs_be_pct": 6.19
+    },
+    "at_25_per_day": {
+      "target_daily": 25.0,
+      "actual_daily": 25.0,
+      "threshold": 0.5802,
+      "trades": 2275.0,
+      "wins": 1370.0,
+      "win_rate_pct": 60.22,
+      "pnl": 1297.5,
+      "roi_pct": 11.41,
+      "edge_vs_be_pct": 6.17
+    },
+    "at_10_per_day": {
+      "target_daily": 10.0,
+      "actual_daily": 10.0,
+      "threshold": 0.5898,
+      "trades": 910.0,
+      "wins": 566.0,
+      "win_rate_pct": 62.2,
+      "pnl": 685.5,
+      "roi_pct": 15.07,
+      "edge_vs_be_pct": 8.15
+    },
+    "at_5_per_day": {
+      "target_daily": 5.0,
+      "actual_daily": 5.0,
+      "threshold": 0.5971,
+      "trades": 455.0,
+      "wins": 268.0,
+      "win_rate_pct": 58.9,
+      "pnl": 204.0,
+      "roi_pct": 8.97,
+      "edge_vs_be_pct": 4.85
+    },
+    "at_2_per_day": {
+      "target_daily": 2.0,
+      "actual_daily": 2.0,
+      "threshold": 0.6051,
+      "trades": 182.0,
+      "wins": 108.0,
+      "win_rate_pct": 59.34,
+      "pnl": 89.0,
+      "roi_pct": 9.78,
+      "edge_vs_be_pct": 5.29
+    }
+  },
+  "portfolio_10m_30m_100d": {
+    "target_daily": 100.0,
+    "threshold": 0.5982,
+    "trades": 9100.0,
+    "wins": 5746.0,
+    "win_rate_pct": 63.14,
+    "pnl": 6465.2,
+    "roi_pct": 14.21,
+    "share_10m_pct": 82.7,
+    "share_30m_pct": 17.3,
+    "share_60m_pct": 0.0
+  },
+  "portfolio_10m_30m_50d": {
+    "target_daily": 50.0,
+    "threshold": 0.6084,
+    "trades": 4550.0,
+    "wins": 2933.0,
+    "win_rate_pct": 64.46,
+    "pnl": 3756.0,
+    "roi_pct": 16.51,
+    "share_10m_pct": 85.4,
+    "share_30m_pct": 14.6,
+    "share_60m_pct": 0.0
+  },
+  "portfolio_10m_30m_25d": {
+    "target_daily": 25.0,
+    "threshold": 0.6182,
+    "trades": 2275.0,
+    "wins": 1494.0,
+    "win_rate_pct": 65.67,
+    "pnl": 2116.5,
+    "roi_pct": 18.61,
+    "share_10m_pct": 88.4,
+    "share_30m_pct": 11.6,
+    "share_60m_pct": 0.0
+  },
+  "portfolio_10m_30m_10d": {
+    "target_daily": 10.0,
+    "threshold": 0.6305,
+    "trades": 910.0,
+    "wins": 609.0,
+    "win_rate_pct": 66.92,
+    "pnl": 948.0,
+    "roi_pct": 20.84,
+    "share_10m_pct": 89.7,
+    "share_30m_pct": 10.3,
+    "share_60m_pct": 0.0
+  },
+  "portfolio_10m_30m_5d": {
+    "target_daily": 5.0,
+    "threshold": 0.6385,
+    "trades": 455.0,
+    "wins": 316.0,
+    "win_rate_pct": 69.45,
+    "pnl": 576.0,
+    "roi_pct": 25.32,
+    "share_10m_pct": 91.2,
+    "share_30m_pct": 8.8,
+    "share_60m_pct": 0.0
+  }
+}

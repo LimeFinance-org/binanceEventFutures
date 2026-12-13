@@ -1,0 +1,7 @@
+{
+  "model_type": "DualRepSuperEnsemble_V5",
+  "horizon": 10,
+  "n_lin_features": 397,
+  "n_core_features": 106,
+  "n_gbdt_features": 142
+}

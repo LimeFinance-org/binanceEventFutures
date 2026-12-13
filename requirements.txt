@@ -1,16 +1,11 @@
-# 核心依赖（PyTorch 请按 deploy/install.sh 单独安装对应 CUDA 版本）
-numpy>=1.26
-pandas>=2.2
-pyarrow>=15
-scipy>=1.11
-scikit-learn>=1.4
-lightgbm>=4.3
-xgboost>=2.1
-optuna>=3.6
-pyyaml>=6.0
-requests>=2.31
-fastapi>=0.110
-uvicorn>=0.29
-psutil>=5.9
-pytest>=8.0
-httpx>=0.27
+numpy>=1.26.0
+pandas>=2.2.0
+scipy>=1.13.0
+scikit-learn>=1.5.0
+lightgbm>=4.5.0
+catboost>=1.2.7
+xgboost>=2.1.0
+numba>=0.60.0
+pyarrow>=16.0.0
+requests>=2.31.0
+aiohttp>=3.9.0

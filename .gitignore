@@ -1,9 +1,23 @@
-.venv/
+# Python
 __pycache__/
-*.pyc
-/data/
-/runs/
-/registry/
-config/local.yaml
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
 .pytest_cache/
+
+# Large downloaded datasets & OOF caches (regenerated via download_*.py / train_and_backtest.py)
+data/
+*.parquet
+v5_stage1_oof_cache.pkl
+
+# Live paper trading runtime logs
+paper_trading/
 *.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
