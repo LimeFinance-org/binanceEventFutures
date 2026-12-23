@@ -1,14 +1,24 @@
 """
-High-performance production model primitives:
+High-performance production V7 model primitives:
   - Bohning (1992) Majorization-Minimization Exact L2 Logistic Regression (AVX2 float32 SGEMM + float64 Cholesky):
     computes H_bound = 0.25 * X^T W X + l2*I ONCE and converges monotonically to the exact global optimum.
   - FourHeadBohningEnsemble:
     Combines 4 complementary stationary linear-extrapolation heads in log-odds space.
-  - DualRepSuperEnsemble (V5 Production Multi-Family Ensemble):
-    Combines Representation A (Full Multi-Exchange + 1s + Unbounded Log-Depth 4-Head Full & Core Bohning)
-    with Representation B (142 Spoof-Free Bell-Depth Core + Symmetric Regime Conditioners across
-    CatBoost Oblivious Trees + XGBoost Hist + LightGBM Hist) and Causal Arbitrage-Spread-Modulated Calibration.
+  - Exact Market-Reflection Mirror Symmetry (T(x): UP <-> DOWN):
+    `build_gbdt_symmetry_spec` + `apply_mirror` enforce exact P(UP | T(x)) == 1 - P(UP | x) across all
+    3 GBDT families (paired mirror training + Antisymmetric TTA) and our 6th orthogonal family `AntiSymMLP`.
+  - AntiSymMLP / BaggedAntiSymMLP:
+    Pure-NumPy AVX2 float32 Exact Antisymmetric 2-Layer Smooth Neural Network (SiLU + AdamW + Cosine LR,
+    output = 3.0 * tanh(0.5 * (f(x) - f(T(x))) / 3.0)), <0.2ms live inference with zero DLL dependencies.
+  - ForwardMagnitudeModel:
+    Causal HAR-RV + Diurnal UTC Volatility Surprise adjuster.
+  - DualRepSuperEnsemble (V7 Production 6-Family Mirror-Symmetric Super-Ensemble):
+    Combines Representation A (`bohn_full` + `bohn_core`) with Representation B (`cb_sym` + `xgb_sym` +
+    `lgb_sym` + `mlp_sym`), Causal Forward-Volatility Surprise Adjustment, Causal Linear-vs-NonLinear
+    Epistemic Disagreement Gating (`LinNL-Gap`), and 1-D Unit-Variance Causal Platt Calibration.
 """
+
+from __future__ import annotations
 
 import json
 import pickle
@@ -22,6 +32,39 @@ from catboost import CatBoostClassifier
 from scipy.linalg import cho_factor, cho_solve
 from scipy.special import expit
 from sklearn.linear_model import LogisticRegression
+
+EVEN_GBDT_EXACT = {"met_oi_chg_15", "caseA_sfair_x_dbell", "caseA_sfair_x_rev", "mtf_macro1d_x_rev4h", "is_eth"}
+
+
+def build_gbdt_symmetry_spec(col_names: list[str]) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Build exact market-reflection transformation T(x) (UP <-> DOWN) for Representation B GBDT/MLP columns:
+      - EVEN regime/unsigned columns (`sym_*`, `EVEN_GBDT_EXACT`): unchanged (+1)
+      - Hinge swap pairs (`hpos_*` <-> `hneg_*`): swapped columns (+1)
+      - All remaining directional ODD columns: negated (-1)
+    """
+    n = len(col_names)
+    perm = np.arange(n, dtype=np.int64)
+    sign = np.full(n, -1.0, dtype=np.float32)
+    name_to_idx = {c: i for i, c in enumerate(col_names)}
+    for i, c in enumerate(col_names):
+        if c.startswith("sym_") or c in EVEN_GBDT_EXACT:
+            sign[i] = 1.0
+        elif c.startswith("hpos_"):
+            partner = "hneg_" + c[5:]
+            if partner in name_to_idx:
+                perm[i] = name_to_idx[partner]
+                sign[i] = 1.0
+        elif c.startswith("hneg_"):
+            partner = "hpos_" + c[5:]
+            if partner in name_to_idx:
+                perm[i] = name_to_idx[partner]
+                sign[i] = 1.0
+    return perm, sign
+
+
+def apply_mirror(X: np.ndarray, perm: np.ndarray, sign: np.ndarray) -> np.ndarray:
+    return (X[:, perm] * sign[None, :]).astype(np.float32)
 
 
 def compute_time_decay_weights(ts_idx, ref_ts, half_life_days: float = 55.0) -> np.ndarray:
@@ -88,6 +131,165 @@ def predict_bohning_logits(X: np.ndarray, w: np.ndarray) -> np.ndarray:
 def _logit_clip(p: np.ndarray) -> np.ndarray:
     c = np.clip(p, 1e-5, 1.0 - 1e-5)
     return np.log(c / (1.0 - c))
+
+
+class AntiSymMLP:
+    """
+    Pure-NumPy AVX2 float32 Exact Antisymmetric 2-Layer Smooth Neural Network:
+        z_raw(x) = 0.5 * (f(x) - f(T(x))),  z(x) = 3.0 * tanh(z_raw(x) / 3.0)
+    Guarantees exact mathematical reflection symmetry z(T(x)) == -z(x) and zero directional intercept bias.
+    """
+
+    def __init__(
+        self,
+        perm: np.ndarray,
+        sign: np.ndarray,
+        h1: int = 64,
+        h2: int = 24,
+        lr: float = 2.2e-3,
+        wd: float = 3.0e-2,
+        epochs: int = 8,
+        batch_size: int = 8192,
+        seed: int = 42,
+    ):
+        self.perm = perm
+        self.sign = sign
+        self.h1 = int(h1)
+        self.h2 = int(h2)
+        self.lr = float(lr)
+        self.wd = float(wd)
+        self.epochs = int(epochs)
+        self.batch_size = int(batch_size)
+        self.seed = int(seed)
+        self.mu: np.ndarray | None = None
+        self.sd: np.ndarray | None = None
+
+    def _fit_sym_scaler(self, X: np.ndarray) -> None:
+        Xm = apply_mirror(X, self.perm, self.sign)
+        mu = (0.5 * (X.mean(axis=0, dtype=np.float64) + Xm.mean(axis=0, dtype=np.float64))).astype(np.float32)
+        var = 0.5 * (
+            np.mean((X - mu) ** 2, axis=0, dtype=np.float64)
+            + np.mean((Xm - mu) ** 2, axis=0, dtype=np.float64)
+        )
+        sd = np.maximum(np.sqrt(var), 1e-6).astype(np.float32)
+        self.mu, self.sd = mu, sd
+
+    def _scale(self, X: np.ndarray) -> np.ndarray:
+        return np.clip((X - self.mu) / self.sd, -6.0, 6.0).astype(np.float32)
+
+    @staticmethod
+    def _silu(u: np.ndarray):
+        s = 1.0 / (1.0 + np.exp(-np.clip(u, -15.0, 15.0)))
+        return u * s, s * (1.0 + u * (1.0 - s))
+
+    def _forward_raw(self, Xs: np.ndarray):
+        u1 = Xs @ self.W1 + self.b1
+        a1, da1 = self._silu(u1)
+        u2 = a1 @ self.W2 + self.b2
+        a2, da2 = self._silu(u2)
+        out = (a2 @ self.W3).ravel()
+        return out, (Xs, a1, da1, a2, da2)
+
+    def _backward_raw(self, d_out: np.ndarray, cache):
+        Xs, a1, da1, a2, da2 = cache
+        do = d_out[:, None]
+        gW3 = a2.T @ do
+        da2_in = (do @ self.W3.T) * da2
+        gW2 = a1.T @ da2_in
+        gb2 = da2_in.sum(axis=0)
+        da1_in = (da2_in @ self.W2.T) * da1
+        gW1 = Xs.T @ da1_in
+        gb1 = da1_in.sum(axis=0)
+        return gW1, gb1, gW2, gb2, gW3
+
+    def fit(self, X: np.ndarray, y: np.ndarray, w: np.ndarray) -> "AntiSymMLP":
+        rng = np.random.default_rng(self.seed)
+        self._fit_sym_scaler(X)
+        d = X.shape[1]
+        self.W1 = (rng.standard_normal((d, self.h1)).astype(np.float32) * np.sqrt(2.0 / d))
+        self.b1 = np.zeros(self.h1, dtype=np.float32)
+        self.W2 = (rng.standard_normal((self.h1, self.h2)).astype(np.float32) * np.sqrt(2.0 / self.h1))
+        self.b2 = np.zeros(self.h2, dtype=np.float32)
+        self.W3 = (rng.standard_normal((self.h2, 1)).astype(np.float32) * np.sqrt(1.0 / self.h2))
+
+        params = [self.W1, self.b1, self.W2, self.b2, self.W3]
+        is_w = [True, False, True, False, True]
+        m = [np.zeros_like(p) for p in params]
+        v = [np.zeros_like(p) for p in params]
+
+        Xs_all = self._scale(X)
+        Xm_all = self._scale(apply_mirror(X, self.perm, self.sign))
+        y_f = y.astype(np.float32)
+        w_f = (w / np.maximum(w.mean(), 1e-8)).astype(np.float32)
+        n = len(X)
+        steps_total = self.epochs * max(1, (n + self.batch_size - 1) // self.batch_size)
+        step = 0
+
+        for _ in range(self.epochs):
+            idx = rng.permutation(n)
+            for start in range(0, n, self.batch_size):
+                bi = idx[start:start + self.batch_size]
+                bn = float(len(bi))
+                step += 1
+                lr_t = self.lr * (0.08 + 0.92 * 0.5 * (1.0 + np.cos(np.pi * step / steps_total)))
+
+                fp, cp = self._forward_raw(Xs_all[bi])
+                fm, cm = self._forward_raw(Xm_all[bi])
+                z = 0.5 * (fp - fm)
+                p = 1.0 / (1.0 + np.exp(-np.clip(z, -15.0, 15.0)))
+                dz = (w_f[bi] * (p - y_f[bi])) / bn
+
+                gp = self._backward_raw(0.5 * dz, cp)
+                gm = self._backward_raw(-0.5 * dz, cm)
+                grads = [a + b for a, b in zip(gp, gm)]
+
+                b1_c = 1.0 - 0.9 ** step
+                b2_c = 1.0 - 0.999 ** step
+                for k in range(len(params)):
+                    g = grads[k]
+                    m[k] = 0.9 * m[k] + 0.1 * g
+                    v[k] = 0.999 * v[k] + 0.001 * (g * g)
+                    mh = m[k] / b1_c
+                    vh = v[k] / b2_c
+                    if is_w[k]:
+                        params[k] -= lr_t * (mh / (np.sqrt(vh) + 1e-8) + self.wd * params[k])
+                    else:
+                        params[k] -= lr_t * (mh / (np.sqrt(vh) + 1e-8))
+        return self
+
+    def predict_logits(self, X: np.ndarray) -> np.ndarray:
+        Xs = self._scale(X)
+        Xm = self._scale(apply_mirror(X, self.perm, self.sign))
+        fp, _ = self._forward_raw(Xs)
+        fm, _ = self._forward_raw(Xm)
+        z_raw = 0.5 * (fp - fm)
+        # Smooth saturation guard prevents unbounded SiLU tail blowup on rare 6-sigma outliers
+        return (3.0 * np.tanh(z_raw / 3.0)).astype(np.float64)
+
+
+class BaggedAntiSymMLP:
+    """Multi-seed bagged ensemble of AntiSymMLP for low-variance smooth nonlinear predictions."""
+
+    def __init__(self, perm: np.ndarray, sign: np.ndarray, seeds: tuple[int, ...] = (42, 137), **mlp_kwargs):
+        self.perm = perm
+        self.sign = sign
+        self.seeds = tuple(seeds)
+        self.mlp_kwargs = mlp_kwargs
+        self.models: list[AntiSymMLP] = []
+
+    def fit(self, X: np.ndarray, y: np.ndarray, w: np.ndarray) -> "BaggedAntiSymMLP":
+        self.models = []
+        for sd in self.seeds:
+            m = AntiSymMLP(self.perm, self.sign, seed=sd, **self.mlp_kwargs)
+            m.fit(X, y, w)
+            self.models.append(m)
+        return self
+
+    def predict_logits(self, X: np.ndarray) -> np.ndarray:
+        out = np.zeros(len(X), dtype=np.float64)
+        for m in self.models:
+            out += m.predict_logits(X)
+        return out / max(len(self.models), 1)
 
 
 class FourHeadBohningEnsemble:
@@ -209,17 +411,79 @@ class FourHeadBohningEnsemble:
         return obj
 
 
+class ForwardMagnitudeModel:
+    """
+    Causal Ridge predictor for E[log(|future_H_return| + 1e-6)] (HAR-RV + Diurnal UTC Volatility Harmonics).
+    Provides scale-invariant forward-volatility surprise ratios to dampen false high-SNR signals ahead of
+    scheduled volatility expansions (e.g. US open / hourly close).
+    """
+
+    def __init__(self, horizon: int = 10, l2: float = 2000.0, half_life: float = 90.0):
+        self.horizon = int(horizon)
+        self.l2 = float(l2)
+        self.half_life = float(half_life)
+        self.params: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, float]] = {}
+
+    def _fit_one(self, M: np.ndarray, y_logmag: np.ndarray, sig10: np.ndarray, ts, ref_ts):
+        ok = np.isfinite(y_logmag) & np.isfinite(sig10) & (sig10 > 1e-6)
+        X = M[ok].astype(np.float64)
+        y = y_logmag[ok].astype(np.float64)
+        w = compute_time_decay_weights(ts[ok], ref_ts, self.half_life).astype(np.float64)
+        mu = X.mean(axis=0)
+        sd = np.maximum(X.std(axis=0), 1e-8)
+        Xs = np.clip((X - mu) / sd, -8.0, 8.0)
+        Xb = np.column_stack([np.ones(len(Xs)), Xs])
+        Xw = Xb * np.sqrt(w)[:, None]
+        H = Xw.T @ Xw
+        H[1:, 1:] += self.l2 * np.eye(X.shape[1])
+        H[0, 0] += 1e-6
+        beta = cho_solve(cho_factor(H, lower=True), Xb.T @ (w * y))
+        pred = beta[0] + Xs @ beta[1:]
+        scale_h = sig10[ok].astype(np.float64) * np.sqrt(self.horizon / 10.0)
+        fvr = np.exp(pred) / np.maximum(scale_h, 1e-5)
+        med_fvr = float(np.nanmedian(fvr))
+        if not np.isfinite(med_fvr) or med_fvr <= 1e-6:
+            med_fvr = 1.0
+        return mu, sd, beta, med_fvr
+
+    def fit(self, Mb: np.ndarray, yb_lm: np.ndarray, sigb: np.ndarray, tsb,
+            Me: np.ndarray, ye_lm: np.ndarray, sige: np.ndarray, tse, ref_ts) -> "ForwardMagnitudeModel":
+        self.params["BTCUSDT"] = self._fit_one(Mb, yb_lm, sigb, tsb, ref_ts)
+        self.params["ETHUSDT"] = self._fit_one(Me, ye_lm, sige, tse, ref_ts)
+        return self
+
+    def predict_logmag(self, M: np.ndarray, symbol: str) -> np.ndarray:
+        key = "ETHUSDT" if symbol.upper().startswith("ETH") else "BTCUSDT"
+        mu, sd, beta, _ = self.params[key]
+        Xs = np.clip((M.astype(np.float64) - mu) / sd, -8.0, 8.0)
+        return (beta[0] + Xs @ beta[1:]).astype(np.float64)
+
+    def vol_multiplier(self, M: np.ndarray, sig10: np.ndarray, symbol: str, alpha: float = 0.35) -> np.ndarray:
+        if alpha == 0.0:
+            return np.ones(len(M), dtype=np.float64)
+        key = "ETHUSDT" if symbol.upper().startswith("ETH") else "BTCUSDT"
+        _, _, _, med_fvr = self.params[key]
+        pred_lm = self.predict_logmag(M, symbol)
+        scale_h = np.maximum(np.nan_to_num(sig10.astype(np.float64), nan=1e-3) * np.sqrt(self.horizon / 10.0), 1e-5)
+        rel_fvr = (np.exp(pred_lm) / scale_h) / max(med_fvr, 1e-6)
+        return np.clip(rel_fvr, 0.40, 2.50) ** (-alpha)
+
+
 class DualRepSuperEnsemble:
     """
-    Production V5 Dual-Representation 5-Family Super-Ensemble:
-      - Representation A (Full 397 linear features + 106 Core-SNR features):
-          1. `bohn_full` (FourHeadBohningEnsemble, l2=42k)
+    Production V7 Dual-Representation 6-Family Mirror-Symmetric Super-Ensemble:
+      - Representation A (441 Full linear + Core-SNR features):
+          1. `bohn_full` (FourHeadBohningEnsemble, l2=45k)
           2. `bohn_core` (FourHeadBohningEnsemble, l2=16k)
-      - Representation B (142 Spoof-Free Bell-Depth Core + Symmetric Regime Conditioners):
-          3. `cb_cls`    (CatBoost Oblivious SymmetricTree Classifier)
-          4. `xgb_cls`   (XGBoost Hist Depthwise Classifier)
-          5. `lgb_cls`   (LightGBM Hist Leafwise Classifier)
-      - Causal Arbitrage-Spread-Modulated Logistic Calibrator -> exact posterior P(UP).
+      - Representation B (198 Spoof-Free Bell-Depth + MPB Flow-Reaction + MTF/Macro + Symmetric Regime),
+        trained with Exact Market-Reflection Mirror Symmetry (T(x): UP <-> DOWN) & Antisymmetric TTA:
+          3. `cb_cls`    (Mirror-Symmetric CatBoost Oblivious SymmetricTree Classifier)
+          4. `xgb_cls`   (Mirror-Symmetric XGBoost Hist Depthwise Classifier)
+          5. `lgb_cls`   (Mirror-Symmetric LightGBM Hist Leafwise Classifier)
+          6. `mlp_cls`   (BaggedAntiSymMLP: Pure-NumPy AVX2 Exact Antisymmetric Smooth Neural Net)
+      - Causal Forward-Volatility Surprise Adjustment (`ForwardMagnitudeModel`)
+      - Causal Linear-vs-NonLinear Epistemic Disagreement Gating (`/(1 + lam * |z_lin_n - z_nl_n|)`)
+      - 1-D Unit-Variance Causal Platt Calibrator -> exact posterior P(UP).
     """
 
     def __init__(
@@ -228,16 +492,25 @@ class DualRepSuperEnsemble:
         core_col_indices: list[int],
         gbdt_feature_names: list[str],
         horizon: int = 10,
+        vol_mod_alpha: float = 0.0,
+        lin_nl_gap_lam: float = 0.20,
     ):
         self.lin_feature_names = list(lin_feature_names)
         self.core_col_indices = list(core_col_indices)
         self.gbdt_feature_names = list(gbdt_feature_names)
         self.horizon = int(horizon)
+        self.vol_mod_alpha = float(vol_mod_alpha)
+        self.lin_nl_gap_lam = float(lin_nl_gap_lam)
+        self.gbdt_perm, self.gbdt_sign = build_gbdt_symmetry_spec(self.gbdt_feature_names + ["is_eth"])
         self.bohn_full: FourHeadBohningEnsemble | None = None
         self.bohn_core: FourHeadBohningEnsemble | None = None
         self.cb_cls = None
         self.xgb_cls = None
         self.lgb_cls = None
+        self.mlp_cls: BaggedAntiSymMLP | None = None
+        self.mag_model: ForwardMagnitudeModel | None = None
+        self.z_lin_std: float = 1.0
+        self.z_nl_std: float = 1.0
         self.z_scale_std: float = 1.0
         self.calibrator: LogisticRegression | None = None
 
@@ -252,7 +525,7 @@ class DualRepSuperEnsemble:
         fit_gbdts: bool = True,
     ) -> "DualRepSuperEnsemble":
         core_names = [self.lin_feature_names[i] for i in self.core_col_indices]
-        self.bohn_full = FourHeadBohningEnsemble(self.lin_feature_names, horizon=self.horizon, half_life=55.0, l2_main=42000.0)
+        self.bohn_full = FourHeadBohningEnsemble(self.lin_feature_names, horizon=self.horizon, half_life=55.0, l2_main=45000.0)
         self.bohn_full.fit(Xb_lin, yb, zb, ts, Xe_lin, ye, ze, ts, ref_ts=ref_ts)
 
         self.bohn_core = FourHeadBohningEnsemble(core_names, horizon=self.horizon, half_life=52.0, l2_main=16000.0)
@@ -273,31 +546,52 @@ class DualRepSuperEnsemble:
                 np.column_stack([Xb_gbdt[tr_gb], np.zeros(tr_gb.sum(), dtype=np.float32)]),
                 np.column_stack([Xe_gbdt[tr_ge], np.ones(tr_ge.sum(), dtype=np.float32)]),
             ])
-            yp = np.concatenate([yb[tr_gb], ye[tr_ge]]).astype(int)
+            yp = np.concatenate([yb[tr_gb], ye[tr_ge]]).astype(np.int32)
             wp = np.concatenate([wb, we])
+
+            # Horizon-matched paired mirror stride: exact 0 bull/bear leaf drift at 1.0x runtime!
+            stride = 2 if self.horizon == 10 else (3 if self.horizon == 30 else 4)
+            Xtr_s = Xtr_g[::stride]
+            yp_s = yp[::stride]
+            wp_s = wp[::stride]
+
+            # 6th Orthogonal Family: Bagged Exact Antisymmetric Smooth Neural Net
+            mlp_stride = max(stride, 3)
+            mlp_seeds = (42 + self.horizon, 137 + self.horizon) if self.horizon <= 30 else (42 + self.horizon,)
+            self.mlp_cls = BaggedAntiSymMLP(
+                self.gbdt_perm, self.gbdt_sign, seeds=mlp_seeds,
+                h1=64, h2=24, lr=2.2e-3, wd=3.0e-2, epochs=8, batch_size=8192,
+            ).fit(Xtr_g[::mlp_stride], yp[::mlp_stride].astype(np.float32), wp[::mlp_stride])
+
+            Xtr_2 = np.vstack([Xtr_s, apply_mirror(Xtr_s, self.gbdt_perm, self.gbdt_sign)])
+            yp_2 = np.concatenate([yp_s, 1 - yp_s])
+            wp_2 = np.concatenate([wp_s, wp_s])
+            del Xtr_g, Xtr_s
 
             h_mult = max(1, self.horizon // 10)
             t_depth = 5 if self.horizon == 10 else 4
+            eff_scale = 2.0 / float(stride)
 
             self.cb_cls = CatBoostClassifier(
-                iterations=380, depth=t_depth, learning_rate=0.038, l2_leaf_reg=70.0 * h_mult,
+                iterations=380, depth=t_depth, learning_rate=0.038, l2_leaf_reg=70.0 * h_mult * eff_scale,
                 border_count=254, subsample=0.75, random_seed=42 + self.horizon, thread_count=8, verbose=0,
             )
-            self.cb_cls.fit(Xtr_g, yp, sample_weight=wp)
+            self.cb_cls.fit(Xtr_2, yp_2, sample_weight=wp_2)
 
             self.xgb_cls = xgb.XGBClassifier(
-                n_estimators=360, max_depth=t_depth, learning_rate=0.03, min_child_weight=2500 * h_mult,
-                subsample=0.75, colsample_bytree=0.55, reg_alpha=25.0, reg_lambda=120.0 * h_mult,
+                n_estimators=360, max_depth=t_depth, learning_rate=0.03,
+                min_child_weight=int(2500 * h_mult * eff_scale),
+                subsample=0.75, colsample_bytree=0.50, reg_alpha=25.0, reg_lambda=120.0 * h_mult * eff_scale,
                 max_bin=256, tree_method="hist", n_jobs=8, random_state=42 + self.horizon, eval_metric="logloss",
             )
-            self.xgb_cls.fit(Xtr_g, yp, sample_weight=wp)
+            self.xgb_cls.fit(Xtr_2, yp_2, sample_weight=wp_2)
 
             self.lgb_cls = lgb.LGBMClassifier(
                 n_estimators=360, max_depth=t_depth, num_leaves=(23 if t_depth == 5 else 15), learning_rate=0.03,
-                min_child_samples=3500 * h_mult, subsample=0.75, subsample_freq=1, colsample_bytree=0.55,
-                reg_alpha=30.0, reg_lambda=120.0 * h_mult, max_bin=255, n_jobs=8, random_state=42 + self.horizon, verbose=-1,
+                min_child_samples=int(3500 * h_mult * eff_scale), subsample=0.75, subsample_freq=1, colsample_bytree=0.50,
+                reg_alpha=30.0, reg_lambda=120.0 * h_mult * eff_scale, max_bin=255, n_jobs=8, random_state=42 + self.horizon, verbose=-1,
             )
-            self.lgb_cls.fit(Xtr_g, yp, sample_weight=wp)
+            self.lgb_cls.fit(Xtr_2, yp_2, sample_weight=wp_2)
 
         return self
 
@@ -307,23 +601,58 @@ class DualRepSuperEnsemble:
         z_bc = self.bohn_core.predict_logits(X_lin[:, self.core_col_indices], symbol)
 
         Xg = np.column_stack([X_gbdt, np.full(len(X_gbdt), is_eth, dtype=np.float32)])
-        z_cb = _logit_clip(self.cb_cls.predict_proba(Xg)[:, 1])
-        z_xg = _logit_clip(self.xgb_cls.predict_proba(Xg)[:, 1])
-        p_lg = self.lgb_cls.booster_.predict(Xg) if hasattr(self.lgb_cls, "booster_") else self.lgb_cls.predict_proba(Xg)[:, 1]
-        z_lg = _logit_clip(p_lg)
-        return {"bohn_full": z_bf, "bohn_core": z_bc, "cb": z_cb, "xgb": z_xg, "lgb": z_lg}
+        perm = getattr(self, "gbdt_perm", None)
+        sign = getattr(self, "gbdt_sign", None)
+        if perm is not None and sign is not None:
+            Xgm = apply_mirror(Xg, perm, sign)
+            z_cb = 0.5 * (_logit_clip(self.cb_cls.predict_proba(Xg)[:, 1]) - _logit_clip(self.cb_cls.predict_proba(Xgm)[:, 1]))
+            z_xg = 0.5 * (_logit_clip(self.xgb_cls.predict_proba(Xg)[:, 1]) - _logit_clip(self.xgb_cls.predict_proba(Xgm)[:, 1]))
+            p_lg1 = self.lgb_cls.booster_.predict(Xg) if hasattr(self.lgb_cls, "booster_") else self.lgb_cls.predict_proba(Xg)[:, 1]
+            p_lg2 = self.lgb_cls.booster_.predict(Xgm) if hasattr(self.lgb_cls, "booster_") else self.lgb_cls.predict_proba(Xgm)[:, 1]
+            z_lg = 0.5 * (_logit_clip(p_lg1) - _logit_clip(p_lg2))
+        else:
+            z_cb = _logit_clip(self.cb_cls.predict_proba(Xg)[:, 1])
+            z_xg = _logit_clip(self.xgb_cls.predict_proba(Xg)[:, 1])
+            p_lg = self.lgb_cls.booster_.predict(Xg) if hasattr(self.lgb_cls, "booster_") else self.lgb_cls.predict_proba(Xg)[:, 1]
+            z_lg = _logit_clip(p_lg)
 
-    def combine_raw_score(self, heads: dict[str, np.ndarray]) -> np.ndarray:
+        mlp = getattr(self, "mlp_cls", None)
+        z_mlp = mlp.predict_logits(Xg) if mlp is not None else np.zeros(len(Xg), dtype=np.float64)
+        return {"bohn_full": z_bf, "bohn_core": z_bc, "cb": z_cb, "xgb": z_xg, "lgb": z_lg, "mlp": z_mlp}
+
+    def combine_components(self, heads: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        has_mlp = "mlp" in heads and getattr(self, "mlp_cls", None) is not None
         if self.horizon == 10:
             z_lin = 0.65 * heads["bohn_full"] + 0.35 * heads["bohn_core"]
             z_tr = 0.40 * heads["xgb"] + 0.35 * heads["cb"] + 0.25 * heads["lgb"]
-            return 0.48 * z_lin + 0.52 * z_tr
+            z_nl = (0.80 * z_tr + 0.20 * heads["mlp"]) if has_mlp else z_tr
+            z_dual = (0.44 * z_lin + 0.56 * z_nl) if has_mlp else (0.48 * z_lin + 0.52 * z_tr)
+            return z_lin, z_nl, z_dual
         elif self.horizon == 30:
             z_lin = 0.75 * heads["bohn_full"] + 0.25 * heads["bohn_core"]
-            z_tr = 0.50 * heads["cb"] + 0.50 * heads["xgb"]
-            return 0.78 * z_lin + 0.22 * z_tr
+            z_tr = 0.40 * heads["cb"] + 0.30 * heads["xgb"] + 0.30 * heads["lgb"]
+            z_nl = (0.75 * z_tr + 0.25 * heads["mlp"]) if has_mlp else (0.50 * heads["cb"] + 0.50 * heads["xgb"])
+            z_dual = (0.55 * z_lin + 0.45 * z_nl) if has_mlp else (0.78 * z_lin + 0.22 * z_nl)
+            return z_lin, z_nl, z_dual
         else:
-            return 0.82 * heads["bohn_full"] + 0.18 * heads["cb"]
+            z_lin = 0.75 * heads["bohn_full"] + 0.25 * heads["bohn_core"]
+            z_tr = 0.45 * heads["cb"] + 0.30 * heads["xgb"] + 0.25 * heads["lgb"]
+            z_nl = (0.80 * z_tr + 0.20 * heads["mlp"]) if has_mlp else heads["cb"]
+            z_dual = (0.60 * z_lin + 0.40 * z_nl) if has_mlp else (0.82 * heads["bohn_full"] + 0.18 * heads["cb"])
+            return z_lin, z_nl, z_dual
+
+    def combine_raw_score(self, heads: dict[str, np.ndarray]) -> np.ndarray:
+        _, _, z_dual = self.combine_components(heads)
+        return z_dual
+
+    def epistemic_multiplier(self, z_lin: np.ndarray, z_nl: np.ndarray) -> np.ndarray:
+        lam = float(getattr(self, "lin_nl_gap_lam", 0.0))
+        if lam <= 0.0:
+            return np.ones_like(z_lin, dtype=np.float64)
+        sl = max(float(getattr(self, "z_lin_std", 1.0)), 1e-6)
+        sn = max(float(getattr(self, "z_nl_std", 1.0)), 1e-6)
+        gap = np.abs(z_lin / sl - z_nl / sn)
+        return 1.0 / (1.0 + lam * gap)
 
     def predict_proba(
         self,
@@ -331,8 +660,14 @@ class DualRepSuperEnsemble:
         X_gbdt: np.ndarray,
         symbol: str,
         cross_horizon_bonus: np.ndarray | float = 0.0,
+        M_mag: np.ndarray | None = None,
+        sig10: np.ndarray | None = None,
     ) -> np.ndarray:
-        z = self.combine_raw_score(self.predict_head_logits(X_lin, X_gbdt, symbol)) + cross_horizon_bonus
+        heads = self.predict_head_logits(X_lin, X_gbdt, symbol)
+        z_lin, z_nl, z_dual = self.combine_components(heads)
+        z = (z_dual + cross_horizon_bonus) * self.epistemic_multiplier(z_lin, z_nl)
+        if self.mag_model is not None and self.vol_mod_alpha != 0.0 and M_mag is not None and sig10 is not None:
+            z = z * self.mag_model.vol_multiplier(M_mag, sig10, symbol, alpha=self.vol_mod_alpha)
         if self.calibrator is None:
             return expit(z)
         z_unit = (z / max(self.z_scale_std, 1e-6)).reshape(-1, 1)
@@ -344,11 +679,16 @@ class DualRepSuperEnsemble:
         with open(pkl_path, "wb") as fp:
             pickle.dump(self, fp)
         meta = {
-            "model_type": "DualRepSuperEnsemble_V5",
+            "model_type": "DualRepSuperEnsemble_V7",
             "horizon": self.horizon,
             "n_lin_features": len(self.lin_feature_names),
             "n_core_features": len(self.core_col_indices),
             "n_gbdt_features": len(self.gbdt_feature_names),
+            "vol_mod_alpha": self.vol_mod_alpha,
+            "lin_nl_gap_lam": self.lin_nl_gap_lam,
+            "has_mag_model": self.mag_model is not None,
+            "has_antisym_mlp": self.mlp_cls is not None,
+            "mirror_symmetric_gbdt": True,
         }
         meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
 

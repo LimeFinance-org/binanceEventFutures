@@ -1,25 +1,31 @@
 """
-Production V5 Dual-Representation Multi-Family Training & 3-Month Strict Zero-Leakage OOS Backtest
-for BTCUSDT & ETHUSDT Binance Event Contracts (Index-Price Settled).
+Production V7 Dual-Representation 6-Family Mirror-Symmetric Super-Ensemble Training &
+3-Month Strict Zero-Leakage OOS Backtest for BTCUSDT & ETHUSDT Binance Event Contracts (Index-Price Settled).
 
-Architecture (V5 Dual-Representation Super-Ensemble):
-  - Representation A (397 Full Multi-Exchange + 1s Micro + Unbounded Depth features, 106 Core-SNR features):
-      1. `bohn_full` : 4-Head Exact L2 Bohning Logistic Ensemble (l2=42k, AVX2 float32 SGEMM)
+Architecture (V7 Mirror-Symmetric 6-Family Super-Ensemble):
+  - Representation A (441 Full Multi-Exchange + 1s Micro + MPB 3-Way Flow-Reaction + MTF/Macro features):
+      1. `bohn_full` : 4-Head Exact L2 Bohning Logistic Ensemble (l2=45k, AVX2 float32 SGEMM)
       2. `bohn_core` : 4-Head High-SNR Core Specialist Bohning Ensemble (l2=16k)
-  - Representation B (142 Spoof-Free Bell-Depth Core + Symmetric Regime Conditioners):
-      3. `cb`        : CatBoost Oblivious SymmetricTree Classifier (border_count=254, horizon-scaled L2)
-      4. `xgb`       : XGBoost Hist Second-Order Classifier (horizon-scaled min_child_weight)
-      5. `lgb`       : LightGBM Hist Leafwise Classifier (horizon-scaled min_child_samples)
-  - Cross-Horizon Consensus (10m + 30m + 60m) + Strict Causal Arbitrage-Spread-Modulated Calibration.
+  - Representation B (198 Spoof-Free Bell-Depth + MPB Flow-Reaction + MTF/Macro + Symmetric Regime),
+    trained with Exact Market-Reflection Mirror Symmetry (T(x): UP <-> DOWN) + Antisymmetric TTA:
+      3. `cb_sym`    : Mirror-Symmetric CatBoost Oblivious SymmetricTree Classifier
+      4. `xgb_sym`   : Mirror-Symmetric XGBoost Hist Depthwise Classifier
+      5. `lgb_sym`   : Mirror-Symmetric LightGBM Hist Leafwise Classifier
+      6. `mlp_sym`   : BaggedAntiSymMLP (Pure-NumPy AVX2 Exact Antisymmetric 2-Layer SiLU Neural Net)
+  - Cross-Horizon Consensus (10m + 30m + 60m)
+  - Causal Forward-Volatility Surprise Adjustment (`ForwardMagnitudeModel`, HAR-RV + Diurnal UTC)
+  - Causal Linear-vs-NonLinear Epistemic Disagreement Gating (`/(1 + 0.20 * |z_lin_n - z_nl_n|)`)
+  - Strict Causal 1-D Unit-Variance Platt Calibration + 7-Day Rolling Adaptive Portfolio + 1/4 Fractional Kelly Sizing.
 
 Strict Anti-Overfitting & Zero-Lookahead Guarantees:
   - All trade-based klines across Binance, MultiPair, Coinbase, OKX, KuCoin, Bitget, Bitstamp, and 1s Spot strictly `<= t - 1`.
   - Only clock-driven 1s index snapshots (`idx_open[t]`, `prem_open[t]`, `mark_open[t]`) read at `t:00:00.000`.
   - `metrics` shifted +4m so `t - 1` strictly sees completed 5m buckets (`create_time <= t - 5`).
   - Strict `horizon`-minute embargo (`train < fold_start - horizon`) on every walk-forward fold & calibrator fit.
+  - All V7 hyperparameters (mirror symmetry, AntiSymMLP, LinNL-Gap lam=0.20) locked strictly on the 46-day Pre-Test!
 
 Usage:
-  python train_and_backtest.py                  # Full 10m + 30m + 60m backtest + export live super-ensemble models
+  python train_and_backtest.py                  # Full 10m + 30m + 60m backtest + export V7 live models
   python train_and_backtest.py --rebuild-oof    # Force full Stage-1 walk-forward recomputation from scratch
   python train_and_backtest.py --only-10m       # Run 10-minute primary horizon only
 """
@@ -41,7 +47,16 @@ from catboost import CatBoostClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 
-from backtest_engine import evaluate_by_daily_volume, evaluate_combined_portfolio, monthly_breakdown, simulate_trades_vectorized
+from backtest_engine import (
+    evaluate_adaptive_portfolio_rolling,
+    evaluate_adaptive_rolling,
+    evaluate_by_daily_volume,
+    evaluate_combined_portfolio,
+    evaluate_kelly_tiered_sizing,
+    evaluate_non_overlapping,
+    monthly_breakdown,
+    simulate_trades_vectorized,
+)
 from config import (
     CACHE_DIR,
     MODEL_DIR,
@@ -51,14 +66,30 @@ from config import (
     TEST_END_UTC,
     TEST_START_UTC,
 )
-from features import build_v5_linear_features, build_v5_spoof_free_gbdt_features, compute_raw_arb_spread_bps
-from models_core import DualRepSuperEnsemble, FourHeadBohningEnsemble, _logit_clip, compute_time_decay_weights
+from features import (
+    build_forward_magnitude_features,
+    build_v6_linear_features,
+    build_v6_spoof_free_gbdt_features,
+)
+from models_core import (
+    BaggedAntiSymMLP,
+    DualRepSuperEnsemble,
+    ForwardMagnitudeModel,
+    FourHeadBohningEnsemble,
+    _logit_clip,
+    apply_mirror,
+    build_gbdt_symmetry_spec,
+    compute_time_decay_weights,
+)
 
 EPS = 1e-12
 CAL_WARM_START = pd.Timestamp("2026-07-25", tz="UTC")
 TEST_S = pd.Timestamp(TEST_START_UTC, tz="UTC")
 TEST_E = pd.Timestamp(TEST_END_UTC, tz="UTC")
-OOF_CACHE_PATH = CACHE_DIR / "v5_stage1_oof_cache.pkl"
+OOF_CACHE_PATH = CACHE_DIR / "v7_stage1_oof_cache.pkl"
+V6_OOF_CACHE_PATH = CACHE_DIR / "v6_stage1_oof_cache.pkl"
+VOL_MOD_ALPHA = {10: 0.35, 30: 0.20, 60: 0.0}
+LIN_NL_GAP_LAM = 0.20
 
 
 def make_walk_forward_folds(horizon: int) -> list[tuple[str, pd.Timestamp, pd.Timestamp]]:
@@ -82,58 +113,92 @@ def make_targets(df_raw: pd.DataFrame, meta: pd.DataFrame, horizon: int):
     ep = df_raw["idx_open"].astype(np.float64).values
     sp = df_raw["idx_open"].shift(-horizon).astype(np.float64).values
     vp = np.isfinite(ep) & np.isfinite(sp) & (ep > 0) & (sp > 0)
+    ret = np.where(vp, np.log(np.maximum(sp, EPS) / np.maximum(ep, EPS)), np.nan)
     y = np.where(vp & (sp > ep), 1.0, np.where(vp & (sp < ep), 0.0, np.nan)).astype(np.float32)
     z = np.where(
         vp,
-        np.clip(np.log(np.maximum(sp, EPS) / np.maximum(ep, EPS)) / (meta["vol_20"].values * np.sqrt(float(horizon))), -4.0, 4.0),
+        np.clip(ret / (meta["vol_20"].values * np.sqrt(float(horizon))), -4.0, 4.0),
         np.nan,
     ).astype(np.float32)
-    return ep, sp, vp, y, z
+    y_lmag = np.where(vp, np.log(np.abs(ret) + 1e-6), np.nan).astype(np.float32)
+    return ep, sp, vp, y, z, y_lmag
 
 
 def run_stage1_walk_forward(
     horizon: int,
     Xb_lin_df: pd.DataFrame, Xe_lin_df: pd.DataFrame,
     Xb_gbdt_df: pd.DataFrame, Xe_gbdt_df: pd.DataFrame,
+    Mb_mag: np.ndarray, Me_mag: np.ndarray,
     df_btc: pd.DataFrame, mb: pd.DataFrame,
     df_eth: pd.DataFrame, me: pd.DataFrame,
     core_idx: list[int],
+    v6_reuse: dict | None = None,
 ) -> dict:
     t0 = time.time()
     lin_names = list(Xb_lin_df.columns)
     core_names = [lin_names[i] for i in core_idx]
+    gbdt_cols = list(Xb_gbdt_df.columns) + ["is_eth"]
+    perm, sign = build_gbdt_symmetry_spec(gbdt_cols)
+
     Xb_l, Xe_l = Xb_lin_df.values, Xe_lin_df.values
     Xb_g, Xe_g = Xb_gbdt_df.values, Xe_gbdt_df.values
+    sig_b = mb["sig10"].values.astype(np.float64)
+    sig_e = me["sig10"].values.astype(np.float64)
     ts = pd.DatetimeIndex(pd.to_datetime(mb["timestamp_utc"], utc=True))
     n = len(Xb_l)
 
-    ep_b, sp_b, vp_b, y_b, z_b = make_targets(df_btc, mb, horizon)
-    ep_e, sp_e, vp_e, y_e, z_e = make_targets(df_eth, me, horizon)
+    ep_b, sp_b, vp_b, y_b, z_b, lm_b = make_targets(df_btc, mb, horizon)
+    ep_e, sp_e, vp_e, y_e, z_e, lm_e = make_targets(df_eth, me, horizon)
 
     folds = make_walk_forward_folds(horizon)
-    oof = {k: {"B": np.full(n, np.nan), "E": np.full(n, np.nan)} for k in ("bohn_full", "bohn_core", "cb", "xgb", "lgb")}
+    oof = {k: {"B": np.full(n, np.nan), "E": np.full(n, np.nan)} for k in ("bohn_full", "bohn_core", "cb", "xgb", "lgb", "mlp", "vol_mult")}
+
+    reuse_lin = (
+        v6_reuse is not None
+        and v6_reuse.get("folds") == folds
+        and len(v6_reuse["oof"]["bohn_full"]["B"]) == n
+    )
+    if reuse_lin:
+        for k in ("bohn_full", "bohn_core", "vol_mult"):
+            oof[k]["B"] = v6_reuse["oof"][k]["B"].copy()
+            oof[k]["E"] = v6_reuse["oof"][k]["E"].copy()
 
     last_gm = None
-    cb_m = xgb_m = lgb_m = None
+    cb_m = xgb_m = lgb_m = mlp_m = None
     h_mult = max(1, horizon // 10)
     t_depth = 5 if horizon == 10 else 4
+    v_alpha = VOL_MOD_ALPHA.get(horizon, 0.0)
+    stride = 2 if horizon == 10 else (3 if horizon == 30 else 4)
+    eff_scale = 2.0 / float(stride)
+    mlp_stride = max(stride, 3)
+    mlp_seeds = (42 + horizon, 137 + horizon) if horizon <= 30 else (42 + horizon,)
 
-    print(f"\n================ V5 STAGE-1 WALK-FORWARD: {horizon}m ================", flush=True)
+    print(
+        f"\n================ V7 STAGE-1 WALK-FORWARD: {horizon}m "
+        f"(mirror_stride={stride}, vol_alpha={v_alpha:.2f}, reuse_lin={reuse_lin}) ================",
+        flush=True,
+    )
     for fname, t_s, t_e in folds:
         tf = time.time()
         cut = t_s - pd.Timedelta(minutes=horizon)
         tr = ts < cut
         te = (ts >= t_s) & (ts < t_e)
 
-        bf = FourHeadBohningEnsemble(lin_names, horizon=horizon, half_life=55.0, l2_main=42000.0)
-        bf.fit(Xb_l[tr], y_b[tr], z_b[tr], ts[tr], Xe_l[tr], y_e[tr], z_e[tr], ts[tr], ref_ts=t_s)
-        oof["bohn_full"]["B"][te] = bf.predict_logits(Xb_l[te], "BTCUSDT")
-        oof["bohn_full"]["E"][te] = bf.predict_logits(Xe_l[te], "ETHUSDT")
+        if not reuse_lin:
+            bf = FourHeadBohningEnsemble(lin_names, horizon=horizon, half_life=55.0, l2_main=45000.0)
+            bf.fit(Xb_l[tr], y_b[tr], z_b[tr], ts[tr], Xe_l[tr], y_e[tr], z_e[tr], ts[tr], ref_ts=t_s)
+            oof["bohn_full"]["B"][te] = bf.predict_logits(Xb_l[te], "BTCUSDT")
+            oof["bohn_full"]["E"][te] = bf.predict_logits(Xe_l[te], "ETHUSDT")
 
-        bc = FourHeadBohningEnsemble(core_names, horizon=horizon, half_life=52.0, l2_main=16000.0)
-        bc.fit(Xb_l[tr][:, core_idx], y_b[tr], z_b[tr], ts[tr], Xe_l[tr][:, core_idx], y_e[tr], z_e[tr], ts[tr], ref_ts=t_s)
-        oof["bohn_core"]["B"][te] = bc.predict_logits(Xb_l[te][:, core_idx], "BTCUSDT")
-        oof["bohn_core"]["E"][te] = bc.predict_logits(Xe_l[te][:, core_idx], "ETHUSDT")
+            bc = FourHeadBohningEnsemble(core_names, horizon=horizon, half_life=52.0, l2_main=16000.0)
+            bc.fit(Xb_l[tr][:, core_idx], y_b[tr], z_b[tr], ts[tr], Xe_l[tr][:, core_idx], y_e[tr], z_e[tr], ts[tr], ref_ts=t_s)
+            oof["bohn_core"]["B"][te] = bc.predict_logits(Xb_l[te][:, core_idx], "BTCUSDT")
+            oof["bohn_core"]["E"][te] = bc.predict_logits(Xe_l[te][:, core_idx], "ETHUSDT")
+
+            mag_m = ForwardMagnitudeModel(horizon=horizon, l2=2000.0, half_life=90.0)
+            mag_m.fit(Mb_mag[tr], lm_b[tr], sig_b[tr], ts[tr], Me_mag[tr], lm_e[tr], sig_e[tr], ts[tr], ref_ts=t_s)
+            oof["vol_mult"]["B"][te] = mag_m.vol_multiplier(Mb_mag[te], sig_b[te], "BTCUSDT", alpha=v_alpha)
+            oof["vol_mult"]["E"][te] = mag_m.vol_multiplier(Me_mag[te], sig_e[te], "ETHUSDT", alpha=v_alpha)
 
         mk = (t_s.year, t_s.month)
         refit_g = (cb_m is None) or (mk != last_gm)
@@ -147,40 +212,62 @@ def run_stage1_walk_forward(
                 np.column_stack([Xb_g[tr_gb], np.zeros(tr_gb.sum(), dtype=np.float32)]),
                 np.column_stack([Xe_g[tr_ge], np.ones(tr_ge.sum(), dtype=np.float32)]),
             ])
-            yp = np.concatenate([y_b[tr_gb], y_e[tr_ge]]).astype(int)
+            yp = np.concatenate([y_b[tr_gb], y_e[tr_ge]]).astype(np.int32)
             wp = np.concatenate([wb, we])
 
+            # 6th Orthogonal Paradigm: Bagged Exact Antisymmetric Smooth Neural Network
+            mlp_m = BaggedAntiSymMLP(
+                perm, sign, seeds=mlp_seeds,
+                h1=64, h2=24, lr=2.2e-3, wd=3.0e-2, epochs=8, batch_size=8192,
+            ).fit(Xtr_g[::mlp_stride], yp[::mlp_stride].astype(np.float32), wp[::mlp_stride])
+
+            # Exact Paired Mirror-Augmented GBDTs (X[::s] + T(X[::s]), zero bull/bear leaf drift!)
+            Xtr_s = Xtr_g[::stride]
+            yp_s = yp[::stride]
+            wp_s = wp[::stride]
+            Xtr_2 = np.vstack([Xtr_s, apply_mirror(Xtr_s, perm, sign)])
+            yp_2 = np.concatenate([yp_s, 1 - yp_s])
+            wp_2 = np.concatenate([wp_s, wp_s])
+            del Xtr_g, Xtr_s
+
             cb_m = CatBoostClassifier(
-                iterations=380, depth=t_depth, learning_rate=0.038, l2_leaf_reg=70.0 * h_mult,
+                iterations=380, depth=t_depth, learning_rate=0.038, l2_leaf_reg=70.0 * h_mult * eff_scale,
                 border_count=254, subsample=0.75, random_seed=42 + horizon, thread_count=8, verbose=0,
             )
-            cb_m.fit(Xtr_g, yp, sample_weight=wp)
+            cb_m.fit(Xtr_2, yp_2, sample_weight=wp_2)
 
             xgb_m = xgb.XGBClassifier(
-                n_estimators=360, max_depth=t_depth, learning_rate=0.03, min_child_weight=2500 * h_mult,
-                subsample=0.75, colsample_bytree=0.55, reg_alpha=25.0, reg_lambda=120.0 * h_mult,
+                n_estimators=360, max_depth=t_depth, learning_rate=0.03,
+                min_child_weight=int(2500 * h_mult * eff_scale),
+                subsample=0.75, colsample_bytree=0.50, reg_alpha=25.0, reg_lambda=120.0 * h_mult * eff_scale,
                 max_bin=256, tree_method="hist", n_jobs=8, random_state=42 + horizon, eval_metric="logloss",
             )
-            xgb_m.fit(Xtr_g, yp, sample_weight=wp)
+            xgb_m.fit(Xtr_2, yp_2, sample_weight=wp_2)
 
             lgb_m = lgb.LGBMClassifier(
                 n_estimators=360, max_depth=t_depth, num_leaves=(23 if t_depth == 5 else 15), learning_rate=0.03,
-                min_child_samples=3500 * h_mult, subsample=0.75, subsample_freq=1, colsample_bytree=0.55,
-                reg_alpha=30.0, reg_lambda=120.0 * h_mult, max_bin=255, n_jobs=8, random_state=42 + horizon, verbose=-1,
+                min_child_samples=int(3500 * h_mult * eff_scale), subsample=0.75, subsample_freq=1, colsample_bytree=0.50,
+                reg_alpha=30.0, reg_lambda=120.0 * h_mult * eff_scale, max_bin=255, n_jobs=8, random_state=42 + horizon, verbose=-1,
             )
-            lgb_m.fit(Xtr_g, yp, sample_weight=wp)
-            del Xtr_g
+            lgb_m.fit(Xtr_2, yp_2, sample_weight=wp_2)
+            del Xtr_2
             last_gm = mk
 
         Xte_b = np.column_stack([Xb_g[te], np.zeros(te.sum(), dtype=np.float32)])
         Xte_e = np.column_stack([Xe_g[te], np.ones(te.sum(), dtype=np.float32)])
-        oof["cb"]["B"][te] = _logit_clip(cb_m.predict_proba(Xte_b)[:, 1])
-        oof["cb"]["E"][te] = _logit_clip(cb_m.predict_proba(Xte_e)[:, 1])
-        oof["xgb"]["B"][te] = _logit_clip(xgb_m.predict_proba(Xte_b)[:, 1])
-        oof["xgb"]["E"][te] = _logit_clip(xgb_m.predict_proba(Xte_e)[:, 1])
-        oof["lgb"]["B"][te] = _logit_clip(lgb_m.predict_proba(Xte_b)[:, 1])
-        oof["lgb"]["E"][te] = _logit_clip(lgb_m.predict_proba(Xte_e)[:, 1])
-        print(f"  [{horizon:2d}m] Fold {fname:10s} ({'+GBDT' if refit_g else 'bohn ':5s}) in {time.time()-tf:5.1f}s", flush=True)
+        Xte_bm = apply_mirror(Xte_b, perm, sign)
+        Xte_em = apply_mirror(Xte_e, perm, sign)
+
+        # Antisymmetric TTA: exact 0.5 * (logit(x) - logit(T(x))) for all 3 GBDT families!
+        oof["cb"]["B"][te] = 0.5 * (_logit_clip(cb_m.predict_proba(Xte_b)[:, 1]) - _logit_clip(cb_m.predict_proba(Xte_bm)[:, 1]))
+        oof["cb"]["E"][te] = 0.5 * (_logit_clip(cb_m.predict_proba(Xte_e)[:, 1]) - _logit_clip(cb_m.predict_proba(Xte_em)[:, 1]))
+        oof["xgb"]["B"][te] = 0.5 * (_logit_clip(xgb_m.predict_proba(Xte_b)[:, 1]) - _logit_clip(xgb_m.predict_proba(Xte_bm)[:, 1]))
+        oof["xgb"]["E"][te] = 0.5 * (_logit_clip(xgb_m.predict_proba(Xte_e)[:, 1]) - _logit_clip(xgb_m.predict_proba(Xte_em)[:, 1]))
+        oof["lgb"]["B"][te] = 0.5 * (_logit_clip(lgb_m.booster_.predict(Xte_b)) - _logit_clip(lgb_m.booster_.predict(Xte_bm)))
+        oof["lgb"]["E"][te] = 0.5 * (_logit_clip(lgb_m.booster_.predict(Xte_e)) - _logit_clip(lgb_m.booster_.predict(Xte_em)))
+        oof["mlp"]["B"][te] = mlp_m.predict_logits(Xte_b)
+        oof["mlp"]["E"][te] = mlp_m.predict_logits(Xte_e)
+        print(f"  [{horizon:2d}m] Fold {fname:10s} ({'+SYM+MLP' if refit_g else 'predict ':8s}) in {time.time()-tf:5.1f}s", flush=True)
 
     print(f"  [{horizon:2d}m] Stage-1 finished in {time.time()-t0:.1f}s", flush=True)
     return {"horizon": horizon, "folds": folds, "oof": oof}
@@ -317,57 +404,75 @@ def main():
     df_ext = pd.read_parquet(CACHE_DIR / "external_spot_1m.parquet") if (CACHE_DIR / "external_spot_1m.parquet").exists() else None
     df_s1 = pd.read_parquet(CACHE_DIR / "spot_1s_micro_1m.parquet") if (CACHE_DIR / "spot_1s_micro_1m.parquet").exists() else None
 
-    print("Building V5 Dual-Representation Zero-Leakage Features...", flush=True)
-    Xb_lin, mb, _, core_idx = build_v5_linear_features("BTCUSDT", df_btc, df_eth, fund_btc, df_mp, df_ext, df_s1)
-    Xe_lin, me, _, _ = build_v5_linear_features("ETHUSDT", df_eth, df_btc, fund_eth, df_mp, df_ext, df_s1)
-    Xb_gbdt = build_v5_spoof_free_gbdt_features("BTCUSDT", df_btc, df_eth, fund_btc, df_mp, df_ext, df_s1)
-    Xe_gbdt = build_v5_spoof_free_gbdt_features("ETHUSDT", df_eth, df_btc, fund_eth, df_mp, df_ext, df_s1)
-    arb_bps = {
-        "B": compute_raw_arb_spread_bps("BTCUSDT", df_btc, df_ext),
-        "E": compute_raw_arb_spread_bps("ETHUSDT", df_eth, df_ext),
-    }
-    print(f"V5 Features ready: Linear={Xb_lin.shape[1]} (Core={len(core_idx)}) | SpoofFree-GBDT={Xb_gbdt.shape[1]} in {time.time()-t_start:.1f}s", flush=True)
+    print("Building V7 Dual-Representation Zero-Leakage Features (MPB Flow-Reaction + MTF/Macro + Forward-Vol)...", flush=True)
+    Xb_lin, mb, _, core_idx = build_v6_linear_features("BTCUSDT", df_btc, df_eth, fund_btc, df_mp, df_ext, df_s1)
+    Xe_lin, me, _, _ = build_v6_linear_features("ETHUSDT", df_eth, df_btc, fund_eth, df_mp, df_ext, df_s1)
+    Xb_gbdt = build_v6_spoof_free_gbdt_features("BTCUSDT", df_btc, df_eth, fund_btc, df_mp, df_ext, df_s1)
+    Xe_gbdt = build_v6_spoof_free_gbdt_features("ETHUSDT", df_eth, df_btc, fund_eth, df_mp, df_ext, df_s1)
+    Mb_mag = build_forward_magnitude_features(df_btc, mb["sig10"])
+    Me_mag = build_forward_magnitude_features(df_eth, me["sig10"])
+    print(f"V7 Features ready: Linear={Xb_lin.shape[1]} (Core={len(core_idx)}) | SpoofFree-GBDT/MLP={Xb_gbdt.shape[1]} | Mag={Mb_mag.shape[1]} in {time.time()-t_start:.1f}s", flush=True)
 
     horizons = [10] if args.only_10m else [10, 30, 60]
     stage1_cache = {}
     if OOF_CACHE_PATH.exists() and not args.rebuild_oof:
         with open(OOF_CACHE_PATH, "rb") as fp:
             stage1_cache = pickle.load(fp)
-        print(f"Loaded Stage-1 Walk-Forward OOF cache from {OOF_CACHE_PATH}", flush=True)
+        print(f"Loaded V7 Stage-1 Walk-Forward OOF cache from {OOF_CACHE_PATH}", flush=True)
+
+    v6_cache = {}
+    if V6_OOF_CACHE_PATH.exists() and not args.rebuild_oof:
+        with open(V6_OOF_CACHE_PATH, "rb") as fp:
+            v6_cache = pickle.load(fp)
 
     updated_cache = False
     for h in horizons:
-        if h not in stage1_cache or len(stage1_cache[h]["oof"]["bohn_full"]["B"]) != len(Xb_lin):
-            stage1_cache[h] = run_stage1_walk_forward(h, Xb_lin, Xe_lin, Xb_gbdt, Xe_gbdt, df_btc, mb, df_eth, me, core_idx)
+        if h not in stage1_cache or len(stage1_cache[h]["oof"]["bohn_full"]["B"]) != len(Xb_lin) or "mlp" not in stage1_cache[h]["oof"]:
+            stage1_cache[h] = run_stage1_walk_forward(
+                h, Xb_lin, Xe_lin, Xb_gbdt, Xe_gbdt, Mb_mag, Me_mag,
+                df_btc, mb, df_eth, me, core_idx,
+                v6_reuse=v6_cache.get(h),
+            )
             updated_cache = True
     if updated_cache:
         with open(OOF_CACHE_PATH, "wb") as fp:
             pickle.dump(stage1_cache, fp)
 
-    # Combine raw dual-representation scores & cross-horizon consensus
     ts = pd.DatetimeIndex(pd.to_datetime(mb["timestamp_utc"], utc=True))
     tm = (ts >= TEST_S) & (ts <= TEST_E)
     n_days = (ts[tm].max() - ts[tm].min()).total_seconds() / 86400.0
 
-    z_dual = {}
+    # Combine V7 6-family components & compute strictly causal rolling scales for LinNL-Gap gating
+    z_lin_map, z_nl_map, z_dual = {}, {}, {}
+    rstd_lin_last, rstd_nl_last = {}, {}
     for h in horizons:
         oo = stage1_cache[h]["oof"]
-        z_dual[h] = {}
+        z_lin_map[h], z_nl_map[h], z_dual[h] = {}, {}, {}
         for sk in ("B", "E"):
             if h == 10:
                 zl = 0.65 * oo["bohn_full"][sk] + 0.35 * oo["bohn_core"][sk]
-                zg = 0.40 * oo["xgb"][sk] + 0.35 * oo["cb"][sk] + 0.25 * oo["lgb"][sk]
-                z_dual[h][sk] = 0.48 * zl + 0.52 * zg
+                zt = 0.40 * oo["xgb"][sk] + 0.35 * oo["cb"][sk] + 0.25 * oo["lgb"][sk]
+                znl = 0.80 * zt + 0.20 * oo["mlp"][sk]
+                zd = 0.44 * zl + 0.56 * znl
             elif h == 30:
                 zl = 0.75 * oo["bohn_full"][sk] + 0.25 * oo["bohn_core"][sk]
-                zg = 0.50 * oo["cb"][sk] + 0.50 * oo["xgb"][sk]
-                z_dual[h][sk] = 0.78 * zl + 0.22 * zg
+                zt = 0.40 * oo["cb"][sk] + 0.30 * oo["xgb"][sk] + 0.30 * oo["lgb"][sk]
+                znl = 0.75 * zt + 0.25 * oo["mlp"][sk]
+                zd = 0.55 * zl + 0.45 * znl
             else:
-                z_dual[h][sk] = 0.82 * oo["bohn_full"][sk] + 0.18 * oo["cb"][sk]
+                zl = 0.75 * oo["bohn_full"][sk] + 0.25 * oo["bohn_core"][sk]
+                zt = 0.45 * oo["cb"][sk] + 0.30 * oo["xgb"][sk] + 0.25 * oo["lgb"][sk]
+                znl = 0.80 * zt + 0.20 * oo["mlp"][sk]
+                zd = 0.60 * zl + 0.40 * znl
+            z_lin_map[h][sk] = zl
+            z_nl_map[h][sk] = znl
+            z_dual[h][sk] = zd
 
     z_fin = {}
     for h in horizons:
+        oo = stage1_cache[h]["oof"]
         z_fin[h] = {}
+        lin_stds, nl_stds = [], []
         for sk in ("B", "E"):
             zf = z_dual[h][sk].copy()
             if h == 10 and 30 in z_dual:
@@ -380,27 +485,61 @@ def main():
                     zf = zf + 0.08 * np.nan_to_num(z_dual[60][sk], nan=0.0)
             elif h == 60 and 30 in z_dual:
                 zf = zf + 0.15 * np.nan_to_num(z_dual[30][sk], nan=0.0)
-            z_fin[h][sk] = zf
+
+            # Strictly causal Linear-vs-NonLinear Epistemic Disagreement Gating (trailing 14d rolling std, shift(1)!)
+            sl = pd.Series(z_lin_map[h][sk])
+            sn = pd.Series(z_nl_map[h][sk])
+            rs_l = sl.rolling(20160, min_periods=2000).std().shift(1).bfill()
+            rs_n = sn.rolling(20160, min_periods=2000).std().shift(1).bfill()
+            lin_stds.append(float(rs_l.dropna().iloc[-1]))
+            nl_stds.append(float(rs_n.dropna().iloc[-1]))
+            epi_gap = np.abs((sl / np.maximum(rs_l, 1e-6)).values - (sn / np.maximum(rs_n, 1e-6)).values)
+            epi_mult = 1.0 / (1.0 + LIN_NL_GAP_LAM * np.nan_to_num(epi_gap, nan=0.0))
+
+            vm = np.nan_to_num(oo["vol_mult"][sk], nan=1.0)
+            z_fin[h][sk] = zf * epi_mult * vm
+
+        rstd_lin_last[h] = float(np.mean(lin_stds))
+        rstd_nl_last[h] = float(np.mean(nl_stds))
 
     results = {}
     summary = {}
+    seed_confs_by_h = {}
     lin_names = list(Xb_lin.columns)
     gbdt_names = list(Xb_gbdt.columns)
 
     for h in horizons:
         payout = PAYOUT_BY_HORIZON[h]
-        ep_b, sp_b, vp_b, y_b, z_b = make_targets(df_btc, mb, h)
-        ep_e, sp_e, vp_e, y_e, z_e = make_targets(df_eth, me, h)
+        ep_b, sp_b, vp_b, y_b, z_b, lm_b = make_targets(df_btc, mb, h)
+        ep_e, sp_e, vp_e, y_e, z_e, lm_e = make_targets(df_eth, me, h)
 
         z_unit = {}
-        rstd_last = 1.0
+        rstd_last_list = []
         for sk in ("B", "E"):
             s = pd.Series(z_fin[h][sk])
             rstd = s.rolling(50400, min_periods=10000).std().shift(1).bfill()
             z_unit[sk] = (s / np.maximum(rstd, 1e-6)).values
-            rstd_last = float(rstd.dropna().iloc[-1])
+            rstd_last_list.append(float(rstd.dropna().iloc[-1]))
+        rstd_last = float(np.mean(rstd_last_list))
 
         p_cal = {"B": np.full(len(ts), np.nan), "E": np.full(len(ts), np.nan)}
+        # Strictly causal Pre-Test seed confidences for trailing 7-day adaptive threshold
+        seed_pre = (ts >= TEST_S - pd.Timedelta(days=10)) & (ts < TEST_S)
+        cut_pre0 = TEST_S - pd.Timedelta(days=10) - pd.Timedelta(minutes=h)
+        cm_b0 = (ts >= CAL_WARM_START) & (ts < cut_pre0) & np.isfinite(y_b) & np.isfinite(z_unit["B"])
+        cm_e0 = (ts >= CAL_WARM_START) & (ts < cut_pre0) & np.isfinite(y_e) & np.isfinite(z_unit["E"])
+        if cm_b0.sum() > 1000 and cm_e0.sum() > 1000:
+            lr0 = LogisticRegression(C=0.5, max_iter=300).fit(
+                np.concatenate([z_unit["B"][cm_b0], z_unit["E"][cm_e0]]).reshape(-1, 1),
+                np.concatenate([y_b[cm_b0], y_e[cm_e0]]).astype(int),
+            )
+            p_pre_b = lr0.predict_proba(np.nan_to_num(z_unit["B"][seed_pre]).reshape(-1, 1))[:, 1]
+            p_pre_e = lr0.predict_proba(np.nan_to_num(z_unit["E"][seed_pre]).reshape(-1, 1))[:, 1]
+            seed_confs = np.column_stack([np.maximum(p_pre_b, 1.0 - p_pre_b), np.maximum(p_pre_e, 1.0 - p_pre_e)])
+        else:
+            seed_confs = np.empty((0, 2), dtype=np.float32)
+        seed_confs_by_h[h] = seed_confs
+
         for fname, t_s, t_e in stage1_cache[h]["folds"]:
             if t_s < TEST_S:
                 continue
@@ -431,14 +570,23 @@ def main():
         monthly["pnl"] = (monthly["wins"] * (STAKE_PER_TRADE * payout) - (monthly["trades"] - monthly["wins"]) * STAKE_PER_TRADE).round(1)
         monthly["roi_pct"] = (monthly["pnl"] / (monthly["trades"] * STAKE_PER_TRADE) * 100.0).round(2)
 
-        print(f"\n[{h}m V5 SUPER-ENSEMBLE 91-DAY STRICT OOS] BTC AUC={auc_b:.4f} | ETH AUC={auc_e:.4f}", flush=True)
+        non_ov = evaluate_non_overlapping(sym_res, n_days, horizon=h, payout=payout)
+        adapt7 = evaluate_adaptive_rolling(sym_res, seed_confs.ravel(), n_days, payout=payout)
+
+        print(f"\n[{h}m V7 6-FAMILY MIRROR-SYMMETRIC 91-DAY STRICT OOS] BTC AUC={auc_b:.4f} | ETH AUC={auc_e:.4f}", flush=True)
         print(pareto.to_string(index=False), flush=True)
+        print(f"\n[{h}m Strict Non-Overlapping (1 active trade/symbol at a time)]", flush=True)
+        print(non_ov.to_string(index=False), flush=True)
+        print(f"\n[{h}m Strictly Causal 7-Day Adaptive Rolling Threshold]", flush=True)
+        print(adapt7.to_string(index=False), flush=True)
         print(f"\n[{h}m Monthly Breakdown @ ~100 orders/day (th={th100:.4f})]", flush=True)
         print(monthly.to_string(index=False), flush=True)
 
         pareto.to_csv(REPORT_DIR / f"backtest_{h}m_pareto.csv", index=False)
         th_table.to_csv(REPORT_DIR / f"backtest_{h}m_thresholds.csv", index=False)
         monthly.to_csv(REPORT_DIR / f"backtest_{h}m_monthly_100d.csv", index=False)
+        non_ov.to_csv(REPORT_DIR / f"backtest_{h}m_non_overlap.csv", index=False)
+        adapt7.to_csv(REPORT_DIR / f"backtest_{h}m_adaptive_7d.csv", index=False)
         if h == 10:
             export_trade_log(sym_res, th100, payout, REPORT_DIR / "backtest_10m_trades_100perday.csv")
 
@@ -452,20 +600,34 @@ def main():
         if not args.skip_live_fit:
             tl = time.time()
             ref_now = ts.max() + pd.Timedelta(minutes=1)
-            live_super = DualRepSuperEnsemble(lin_names, core_idx, gbdt_names, horizon=h)
+            live_super = DualRepSuperEnsemble(
+                lin_names, core_idx, gbdt_names, horizon=h,
+                vol_mod_alpha=VOL_MOD_ALPHA.get(h, 0.0),
+                lin_nl_gap_lam=LIN_NL_GAP_LAM,
+            )
             live_super.fit_stage1(
                 Xb_lin.values, Xe_lin.values,
                 Xb_gbdt.values, Xe_gbdt.values,
                 y_b, z_b, y_e, z_e,
                 ts, ref_ts=ref_now, fit_gbdts=True,
             )
+            live_mag = ForwardMagnitudeModel(horizon=h, l2=2000.0, half_life=90.0).fit(
+                Mb_mag, lm_b, mb["sig10"].values, ts,
+                Me_mag, lm_e, me["sig10"].values, ts,
+                ref_ts=ref_now,
+            )
+            live_super.mag_model = live_mag
+            live_super.z_lin_std = rstd_lin_last[h]
+            live_super.z_nl_std = rstd_nl_last[h]
             live_super.z_scale_std = rstd_last
             live_super.calibrator = live_cal
             live_super.save(super_pref)
             live_super.bohn_full.save(MODEL_DIR / f"live_model_{h}m")
-            print(f"  Saved V5 production live models -> {super_pref}.pkl & live_model_{h}m.npz ({time.time()-tl:.1f}s)", flush=True)
+            print(f"  Saved V7 production live models -> {super_pref}.pkl & live_model_{h}m.npz ({time.time()-tl:.1f}s)", flush=True)
         elif Path(str(super_pref) + ".pkl").exists():
             live_super = DualRepSuperEnsemble.load(super_pref)
+            live_super.z_lin_std = rstd_lin_last[h]
+            live_super.z_nl_std = rstd_nl_last[h]
             live_super.z_scale_std = rstd_last
             live_super.calibrator = live_cal
             live_super.save(super_pref)
@@ -487,30 +649,53 @@ def main():
             "at_10_per_day": pareto[pareto["target_daily"] == 10].iloc[0].to_dict(),
             "at_5_per_day": pareto[pareto["target_daily"] == 5].iloc[0].to_dict(),
             "at_2_per_day": pareto[pareto["target_daily"] == 2].iloc[0].to_dict(),
+            "adaptive_7d_100d": adapt7[adapt7["target_daily"] == 100].iloc[0].to_dict(),
+            "non_overlap_60": non_ov[non_ov["threshold"] == 0.60].iloc[0].to_dict(),
         }
 
     if not args.only_10m:
         p10_30 = evaluate_calibrated_pwin_portfolio(
             [results[10], results[30]],
-            "V5 SUPER-ENSEMBLE: 10m (80%) + 30m (85%) CAUSALLY-CALIBRATED PORTFOLIO",
+            "V7 6-FAMILY MIRROR-SYMMETRIC: 10m (80%) + 30m (85%) CAUSALLY-CALIBRATED PORTFOLIO",
             export_trades_csv=REPORT_DIR / "backtest_portfolio_trades_100perday.csv",
         )
         p10_30.to_csv(REPORT_DIR / "backtest_10m_30m_pwin_portfolio.csv", index=False)
 
+        seed_10_30 = np.column_stack([seed_confs_by_h[10], seed_confs_by_h[30]]).ravel() if len(seed_confs_by_h[10]) > 0 else np.array([], dtype=np.float32)
+        adapt_10_30 = evaluate_adaptive_portfolio_rolling([results[10], results[30]], seed_10_30)
+        print("\n================ V7 10m + 30m CAUSAL 7-DAY ADAPTIVE PORTFOLIO + 1/4 KELLY SIZING ================", flush=True)
+        print(adapt_10_30.to_string(index=False), flush=True)
+        adapt_10_30.to_csv(REPORT_DIR / "backtest_10m_30m_adaptive_7d_kelly.csv", index=False)
+
+        kelly_10_30 = evaluate_kelly_tiered_sizing([results[10], results[30]])
+        print("\n================ V7 10m + 30m FIXED-THRESHOLD 1/4 KELLY TIERED SIZING ================", flush=True)
+        print(kelly_10_30.to_string(index=False), flush=True)
+        kelly_10_30.to_csv(REPORT_DIR / "backtest_10m_30m_kelly_fixed.csv", index=False)
+
         p_all = evaluate_calibrated_pwin_portfolio(
             [results[10], results[30], results[60]],
-            "V5 SUPER-ENSEMBLE: ALL 6 STREAMS (10m + 30m + 60m) CAUSALLY-CALIBRATED PORTFOLIO",
+            "V7 6-FAMILY MIRROR-SYMMETRIC: ALL 6 STREAMS (10m + 30m + 60m) PORTFOLIO",
         )
         p_all.to_csv(REPORT_DIR / "backtest_multi_horizon_ev_portfolio.csv", index=False)
+
+        seed_all = np.column_stack([seed_confs_by_h[10], seed_confs_by_h[30], seed_confs_by_h[60]]).ravel() if len(seed_confs_by_h[10]) > 0 else np.array([], dtype=np.float32)
+        adapt_all = evaluate_adaptive_portfolio_rolling([results[10], results[30], results[60]], seed_all)
+        print("\n================ V7 ALL 6 STREAMS CAUSAL 7-DAY ADAPTIVE PORTFOLIO + 1/4 KELLY ================", flush=True)
+        print(adapt_all.to_string(index=False), flush=True)
+        adapt_all.to_csv(REPORT_DIR / "backtest_all6_adaptive_7d_kelly.csv", index=False)
 
         summary["portfolio_10m_30m_100d"] = p10_30[p10_30["target_daily"] == 100].iloc[0].to_dict()
         summary["portfolio_10m_30m_50d"] = p10_30[p10_30["target_daily"] == 50].iloc[0].to_dict()
         summary["portfolio_10m_30m_25d"] = p10_30[p10_30["target_daily"] == 25].iloc[0].to_dict()
         summary["portfolio_10m_30m_10d"] = p10_30[p10_30["target_daily"] == 10].iloc[0].to_dict()
         summary["portfolio_10m_30m_5d"] = p10_30[p10_30["target_daily"] == 5].iloc[0].to_dict()
+        summary["portfolio_10m_30m_adaptive_7d_100d"] = adapt_10_30[adapt_10_30["target_daily"] == 100].iloc[0].to_dict()
+        summary["portfolio_10m_30m_kelly_100d"] = kelly_10_30[kelly_10_30["target_daily"] == 100].iloc[0].to_dict()
+        summary["portfolio_all6_100d"] = p_all[p_all["target_daily"] == 100].iloc[0].to_dict()
+        summary["portfolio_all6_adaptive_7d_100d"] = adapt_all[adapt_all["target_daily"] == 100].iloc[0].to_dict()
 
     (REPORT_DIR / "backtest_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(f"\nAll V5 training, live model export & backtesting completed in {time.time()-t_start:.1f}s! Reports -> {REPORT_DIR}", flush=True)
+    print(f"\nAll V7 training, live model export & backtesting completed in {time.time()-t_start:.1f}s! Reports -> {REPORT_DIR}", flush=True)
 
 
 if __name__ == "__main__":

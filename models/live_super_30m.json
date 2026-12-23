@@ -1,7 +1,12 @@
 {
-  "model_type": "DualRepSuperEnsemble_V5",
+  "model_type": "DualRepSuperEnsemble_V7",
   "horizon": 30,
-  "n_lin_features": 397,
-  "n_core_features": 106,
-  "n_gbdt_features": 142
+  "n_lin_features": 441,
+  "n_core_features": 115,
+  "n_gbdt_features": 198,
+  "vol_mod_alpha": 0.2,
+  "lin_nl_gap_lam": 0.2,
+  "has_mag_model": true,
+  "has_antisym_mlp": true,
+  "mirror_symmetric_gbdt": true
 }

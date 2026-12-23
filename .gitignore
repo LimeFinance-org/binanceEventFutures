@@ -7,12 +7,12 @@ venv/
 *.egg-info/
 .pytest_cache/
 
-# Large downloaded datasets & OOF caches (regenerated via download_*.py / train_and_backtest.py)
+# Large downloaded datasets, 1s recordings & OOF caches
 data/
 *.parquet
-v5_stage1_oof_cache.pkl
+*_oof_cache.pkl
 
-# Live paper trading runtime logs
+# Live paper trading runtime logs & state
 paper_trading/
 *.log
 

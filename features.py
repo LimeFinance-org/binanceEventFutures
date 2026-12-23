@@ -1230,3 +1230,187 @@ def build_v5_spoof_free_gbdt_features(
         index=df_own.index,
         columns=df_all.columns,
     )
+
+
+def build_mpb_mtf_macro_features(
+    df_own: pd.DataFrame,
+    df_oth: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Strictly causal (<= t - 1) V6 upgrade features inspired by MPB-WebSocket-17 + Macro Multi-Timeframe structure:
+      1. Signed (44 purely antisymmetric zero-drift features for BOTH Linear Bohning & GBDT):
+         - MPB 3-Way Flow-Price Reaction Decomposition (Push / Diverge-Absorption / Stall-Iceberg) across 1m/5m/15m Fut+Spot + Cross 5m
+         - MPB Multi-Timeframe Rolling Candle Geometry (5m, 15m, 60m, 240m, 1440m vol-normalized 1-bar & 3-bar returns, signed efficiency, S/R position)
+         - Macro 1D & 3D Institutional Orderflow, VWAP distance, and explicit '顺大逆小' (1D flow x 4h pullback) interaction
+      2. Unsigned (12 symmetric regime conditioners ONLY for GBDT trees — keeps linear model 100% free of bull/bear intercept bias):
+         - Multi-timeframe relative candle ranges & unsigned trend efficiencies (5m..1440m), plus 1h/1d & 1d/7d volatility ratios
+    """
+    d = df_own.shift(1)
+    od = df_oth.reindex(df_own.index).shift(1)
+    ic = d["idx_close"].astype(np.float64)
+    ih = d["idx_high"].astype(np.float64)
+    il = d["idx_low"].astype(np.float64)
+    lp = np.log(np.maximum(ic, EPS))
+    r1 = lp.diff(1)
+    abs_r1 = r1.abs()
+
+    fqv = d["fut_quote_volume"].astype(np.float64)
+    fv = d["fut_volume"].astype(np.float64)
+    fsg = 2.0 * d["fut_taker_buy_quote_volume"].astype(np.float64) - fqv
+    sqv = d["spot_quote_volume"].astype(np.float64)
+    ssg = 2.0 * d["spot_taker_buy_quote_volume"].astype(np.float64) - sqv
+
+    ofqv = od["fut_quote_volume"].astype(np.float64)
+    ofsg = 2.0 * od["fut_taker_buy_quote_volume"].astype(np.float64) - ofqv
+    olp = np.log(np.maximum(od["idx_close"].astype(np.float64), EPS))
+
+    vol20 = np.maximum(r1.rolling(20, min_periods=10).std(), 1e-5)
+    vol60 = np.maximum(r1.rolling(60, min_periods=20).std(), 1e-5)
+    vol1440 = np.maximum(r1.rolling(1440, min_periods=180).std(), 1e-5)
+    vol7d = np.maximum(r1.rolling(10080, min_periods=1440).std(), 1e-5)
+    ovol20 = np.maximum(olp.diff(1).rolling(20, min_periods=10).std(), 1e-5)
+
+    signed = {}
+    unsigned = {}
+
+    # A. MPB 3-Way Flow-Price Reaction Decomposition (Push / Diverge-Absorption / Stall-Iceberg)
+    for w in (1, 5, 15):
+        norm_ret = (lp.diff(w) / (vol20 * np.sqrt(w))).clip(-8.0, 8.0)
+        for tag, sg, qv in (("fut", fsg, fqv), ("spot", ssg, sqv)):
+            fl = sg.rolling(w, min_periods=1).sum() / np.maximum(qv.rolling(w, min_periods=1).sum(), EPS)
+            resp = np.tanh(np.sign(fl) * norm_ret)
+            signed[f"fr_{tag}_push_{w}"] = fl * np.maximum(0.0, resp)
+            signed[f"fr_{tag}_diverge_{w}"] = fl * np.maximum(0.0, -resp)
+            signed[f"fr_{tag}_absorb_{w}"] = fl * (1.0 - np.abs(resp))
+
+    onorm5 = (olp.diff(5) / (ovol20 * np.sqrt(5.0))).clip(-8.0, 8.0)
+    ofl5 = ofsg.rolling(5, min_periods=1).sum() / np.maximum(ofqv.rolling(5, min_periods=1).sum(), EPS)
+    oresp5 = np.tanh(np.sign(ofl5) * onorm5)
+    signed["x_fr_fut_push_5"] = ofl5 * np.maximum(0.0, oresp5)
+    signed["x_fr_fut_diverge_5"] = ofl5 * np.maximum(0.0, -oresp5)
+    signed["x_fr_fut_absorb_5"] = ofl5 * (1.0 - np.abs(oresp5))
+
+    # B. Multi-Timeframe Rolling Candle Geometry & S/R (5m, 15m, 60m, 240m, 1440m)
+    for p in (5, 15, 60, 240, 1440):
+        ret_p = lp.diff(p)
+        ret_3p = lp.diff(3 * p)
+        hi_p = ih.rolling(p, min_periods=max(2, p // 2)).max()
+        lo_p = il.rolling(p, min_periods=max(2, p // 2)).min()
+        rng_p = np.log(np.maximum(hi_p, EPS) / np.maximum(lo_p, EPS))
+        path_3p = abs_r1.rolling(3 * p, min_periods=max(3, p)).sum()
+        eff_3p = (ret_3p.abs() / np.maximum(path_3p, 1e-8)).clip(0.0, 1.0)
+
+        signed[f"mtf_ret_{p}_vn"] = (ret_p / (vol60 * np.sqrt(p))).clip(-8.0, 8.0)
+        signed[f"mtf_ret3_{p}_vn"] = (ret_3p / (vol60 * np.sqrt(3.0 * p))).clip(-8.0, 8.0)
+        signed[f"mtf_signed_eff3_{p}"] = np.sign(ret_3p) * eff_3p
+        if p in (60, 240, 1440):
+            signed[f"mtf_sr_pos_{p}"] = ((ic - lo_p) / np.maximum(hi_p - lo_p, EPS) - 0.5).clip(-0.5, 0.5)
+
+        unsigned[f"sym_mtf_rng_{p}_rel"] = (rng_p / (vol60 * np.sqrt(p))).clip(0.0, 12.0)
+        unsigned[f"sym_mtf_eff3_{p}"] = eff_3p
+
+    # C. Macro 1D & 3D Institutional Orderflow, VWAP, and Volatility Regime
+    for w, tag in ((1440, "1d"), (4320, "3d")):
+        f_fl = fsg.rolling(w, min_periods=max(30, w // 4)).sum() / np.maximum(fqv.rolling(w, min_periods=max(30, w // 4)).sum(), EPS)
+        s_fl = ssg.rolling(w, min_periods=max(30, w // 4)).sum() / np.maximum(sqv.rolling(w, min_periods=max(30, w // 4)).sum(), EPS)
+        signed[f"mac_comb_flow_{tag}"] = 0.5 * (f_fl + s_fl)
+        vw = fqv.rolling(w, min_periods=max(30, w // 4)).sum() / np.maximum(fv.rolling(w, min_periods=max(30, w // 4)).sum(), EPS)
+        signed[f"mac_vs_fvwap_{tag}_vn"] = (np.log(np.maximum(ic, EPS) / np.maximum(vw, EPS)) / (vol1440 * np.sqrt(w))).clip(-8.0, 8.0)
+
+    signed["mtf_macro1d_x_rev4h"] = signed["mac_comb_flow_1d"] * (-signed["mtf_ret_240_vn"])
+    unsigned["sym_vol_ratio_1h_1d"] = (vol60 / vol1440).clip(0.15, 5.0)
+    unsigned["sym_vol_ratio_1d_7d"] = (vol1440 / vol7d).clip(0.25, 4.0)
+
+    def _clean(dct: dict) -> pd.DataFrame:
+        df_tmp = pd.DataFrame(dct, index=df_own.index, dtype=np.float32)
+        return pd.DataFrame(
+            np.nan_to_num(df_tmp.values, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32),
+            index=df_own.index,
+            columns=df_tmp.columns,
+        )
+
+    return _clean(signed), _clean(unsigned)
+
+
+def build_forward_magnitude_features(df_own: pd.DataFrame, meta_sig10: pd.Series) -> np.ndarray:
+    """
+    Strictly causal (<= t - 1) 25-feature HAR-RV + Diurnal UTC Volatility predictor matrix
+    for ForwardMagnitudeModel: predicts E[log(|ret_{t -> t+H}| + 1e-6)].
+    """
+    d = df_own.shift(1)
+    ic = d["idx_close"].astype(np.float64)
+    ih = d["idx_high"].astype(np.float64)
+    il = d["idx_low"].astype(np.float64)
+    r1 = np.log(np.maximum(ic, EPS)).diff(1)
+    pk1 = np.log(np.maximum(ih, EPS) / np.maximum(il, EPS)) / np.sqrt(4.0 * np.log(2.0))
+    vol60 = np.maximum(r1.rolling(60, min_periods=15).std(), 1e-5)
+    vol1440 = np.maximum(r1.rolling(1440, min_periods=180).std(), 1e-5)
+    vol7d = np.maximum(r1.rolling(10080, min_periods=1440).std(), 1e-5)
+
+    ts_l = pd.to_datetime(df_own["timestamp_utc"], utc=True)
+    mod = (ts_l.dt.hour * 60 + ts_l.dt.minute).astype(np.float64).values
+
+    cols = [
+        np.log(np.maximum(np.nan_to_num(meta_sig10.values.astype(np.float64), nan=1e-3), 1e-5)),
+        np.log(np.maximum(pk1.rolling(5, min_periods=2).mean().values, 1e-5)),
+        np.log(np.maximum(pk1.rolling(15, min_periods=5).mean().values, 1e-5)),
+        np.log(np.maximum(pk1.rolling(60, min_periods=15).mean().values, 1e-5)),
+        np.log(np.maximum(pk1.rolling(240, min_periods=45).mean().values, 1e-5)),
+        np.log(np.maximum(pk1.rolling(1440, min_periods=180).mean().values, 1e-5)),
+        np.log(np.maximum(np.sqrt((r1 ** 2).rolling(10, min_periods=5).mean().values), 1e-5)),
+        np.log(np.maximum(np.sqrt((r1 ** 2).rolling(60, min_periods=15).mean().values), 1e-5)),
+        (vol60 / vol1440).clip(0.15, 5.0).values,
+        (vol1440 / vol7d).clip(0.25, 4.0).values,
+        (ts_l.dt.dayofweek >= 5).astype(np.float64).values,
+    ]
+    for k in range(1, 7):
+        ang = 2.0 * np.pi * k * mod / 1440.0
+        cols.append(np.sin(ang))
+        cols.append(np.cos(ang))
+    cols.append(np.exp(-0.5 * (np.minimum(np.abs(mod - 810.0), np.abs(mod - 870.0)) / 18.0) ** 2))
+    cols.append(np.exp(-0.5 * (np.minimum(mod % 60.0, 60.0 - (mod % 60.0)) / 4.0) ** 2))
+
+    M = np.column_stack([np.nan_to_num(v, nan=0.0, posinf=0.0, neginf=0.0) for v in cols]).astype(np.float32)
+    return M
+
+
+def build_v6_linear_features(
+    sym: str,
+    df_own: pd.DataFrame,
+    df_oth: pd.DataFrame,
+    df_fund: pd.DataFrame | None = None,
+    df_mp: pd.DataFrame | None = None,
+    df_ext: pd.DataFrame | None = None,
+    df_s1: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, list[int], list[int]]:
+    """
+    V6 Representation A (441 directional features):
+      V5 397 features + 44 strictly antisymmetric MPB Flow-Price Reaction, Multi-Timeframe Rolling Candle/S&R,
+      and Macro 1D/3D Institutional Orderflow features.
+    """
+    X5, meta, _, core_idx = build_v5_linear_features(sym, df_own, df_oth, df_fund, df_mp, df_ext, df_s1)
+    signed_df, _ = build_mpb_mtf_macro_features(df_own, df_oth)
+    X_out = pd.concat([X5, signed_df], axis=1)
+    cols = list(X_out.columns)
+    lin_idx = list(range(len(cols)))
+    # Include the top signed MTF S/R & Flow-Divergence signals in Core-SNR specialist as well
+    extra_core_kw = ("mtf_sr_pos_", "mtf_ret_240_vn", "mtf_ret_1440_vn", "mtf_ret3_1440_vn", "fr_fut_diverge_5", "x_fr_fut_diverge_5", "mtf_macro1d_x_rev4h")
+    extra_core = [i for i in range(X5.shape[1], len(cols)) if any(cols[i].startswith(k) for k in extra_core_kw)]
+    return X_out, meta, lin_idx, sorted(set(core_idx + extra_core))
+
+
+def build_v6_spoof_free_gbdt_features(
+    sym: str,
+    df_own: pd.DataFrame,
+    df_oth: pd.DataFrame,
+    df_fund: pd.DataFrame | None = None,
+    df_mp: pd.DataFrame | None = None,
+    df_ext: pd.DataFrame | None = None,
+    df_s1: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """
+    V6 Representation B (198 Spoof-Free Bell-Depth + MPB Flow-Reaction + Multi-Timeframe Macro & Symmetric Regime features).
+    """
+    G5 = build_v5_spoof_free_gbdt_features(sym, df_own, df_oth, df_fund, df_mp, df_ext, df_s1)
+    signed_df, unsigned_df = build_mpb_mtf_macro_features(df_own, df_oth)
+    return pd.concat([G5, signed_df, unsigned_df], axis=1)
