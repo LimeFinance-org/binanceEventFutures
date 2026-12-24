@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hashlib
+import html as html_lib
 import json
 import os
 import time
@@ -56,8 +58,10 @@ from hub_store import HubStore
 BASE_DIR = Path(os.environ.get("LIME_HUB_DIR", Path(__file__).resolve().parent))
 DATA_DIR = BASE_DIR / "data"
 LOG_DIR = DATA_DIR / "logs"
+AVATAR_DIR = DATA_DIR / "avatars"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 LOG_DIR.mkdir(parents=True, exist_ok=True)
+AVATAR_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "hub.db"
 WARMUP_PATH = DATA_DIR / "warmup_1s.jsonl"
 ENGINE_CFG_PATH = BASE_DIR / "engine_config.json"
@@ -98,6 +102,56 @@ def load_telegram_alert_cfg() -> tuple[str, str, int]:
     return token, chat_id, remind_sec
 
 
+def load_telegram_order_cfg() -> tuple[str, str, int | None]:
+    token = os.environ.get("TG_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TG_ORDER_CHAT_ID", "").strip()
+    thread_raw = os.environ.get("TG_ORDER_THREAD_ID", "").strip()
+    if TG_ALERT_ENV_PATH.exists():
+        try:
+            for raw in TG_ALERT_ENV_PATH.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k, v = k.strip(), v.strip().strip('"').strip("'")
+                if k == "TG_BOT_TOKEN" and v:
+                    token = v
+                elif k == "TG_ORDER_CHAT_ID" and v:
+                    chat_id = v
+                elif k == "TG_ORDER_THREAD_ID" and v:
+                    thread_raw = v
+        except Exception:
+            pass
+    thread_id = int(thread_raw) if thread_raw and thread_raw.lstrip("-").isdigit() else None
+    return token, chat_id, thread_id
+
+
+async def send_telegram_order_html(session: aiohttp.ClientSession, html_text: str) -> bool:
+    token, chat_id, thread_id = load_telegram_order_cfg()
+    if not token or not chat_id:
+        return False
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload: dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": html_text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if thread_id is not None:
+        payload["message_thread_id"] = thread_id
+    try:
+        async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=10.0)) as resp:
+            if resp.status == 200:
+                print(f"[{utc_str(time.time())}] [TG ORDER] Pushed to chat={chat_id} thread={thread_id}", flush=True)
+                return True
+            body = await resp.text()
+            print(f"[{utc_str(time.time())}] [TG ORDER WARN] HTTP {resp.status}: {body[:160]}", flush=True)
+            return False
+    except Exception as exc:
+        print(f"[{utc_str(time.time())}] [TG ORDER ERR] {exc}", flush=True)
+        return False
+
+
 async def send_telegram_alert(session: aiohttp.ClientSession, text: str) -> bool:
     token, chat_id, _ = load_telegram_alert_cfg()
     if not token or not chat_id:
@@ -135,6 +189,8 @@ DEFAULT_ENGINE_CONFIG: dict[str, Any] = {
     "v7_min_threshold": 0.590,
     "shadow_1s_engine_enabled": True,
     "shadow_1s_threshold": 0.70,
+    "shadow_1s_min_lead_bps": 12.0,
+    "shadow_1s_max_ws_jitter_ms": 450,
     "shadow_1s_horizon_m": 10,
     "min_const_live": 5,
 }
@@ -201,6 +257,7 @@ class AccountRuntime:
         self._auth_alert_active: bool = False
         self._last_auth_alert_ts: float = 0.0
 
+        prev_state = self.store.get_kv(f"acc_state:{self.account_id}", {}) or {}
         self.auth_ok: bool = self.client.has_credentials
         self.auth_msg: str = "initializing" if self.client.has_credentials else "未配置凭证"
         self.account_state: dict[str, Any] = {
@@ -220,6 +277,11 @@ class AccountRuntime:
             "auth_ok": self.auth_ok,
             "auth_msg": self.auth_msg,
             "last_sync_ts": 0,
+            "avatar_source_url": str(prev_state.get("avatar_source_url") or ""),
+            "avatar_hash": str(prev_state.get("avatar_hash") or ""),
+            "avatar_file": str(prev_state.get("avatar_file") or ""),
+            "avatar_content_type": str(prev_state.get("avatar_content_type") or ""),
+            "binance_nickname": str(prev_state.get("binance_nickname") or ""),
         }
         self.avail_symbols: dict[str, dict[str, Any]] = {}
         self.ongoing_rows: list[dict[str, Any]] = []
@@ -230,6 +292,7 @@ class AccountRuntime:
         self.full_synced: bool = False
         self.last_closed_sync: float = 0.0
         self.last_avail_sync: float = 0.0
+        self.last_profile_sync: float = 0.0
         self.last_hist_min: int = -1
 
     def update_config(self, acc: dict[str, Any]) -> None:
@@ -245,6 +308,7 @@ class AccountRuntime:
             self.auth_ok = True
             self.auth_msg = "credential_updated"
             self.full_synced = False
+            self.last_profile_sync = 0.0
             self._last_auth_alert_ts = 0.0
         elif not new_tok:
             self.auth_ok = False
@@ -315,6 +379,57 @@ class AccountRuntime:
                     asyncio.create_task(self._notify_auth_expired(where, str(exc), is_reminder=is_rem))
         else:
             print(f"[{utc_str(now)}] [{self.slug}][API WARN] {where}: {exc}", flush=True)
+
+    async def sync_profile(self) -> None:
+        if not self.client.has_credentials:
+            return
+        try:
+            prof = await self.client.get_user_profile()
+            avatar_src = str(prof.get("avatar") or "").strip()
+            nick = str(prof.get("displayName") or "").strip()
+            if nick:
+                self.account_state["binance_nickname"] = nick
+            if avatar_src and avatar_src.startswith("https://"):
+                av_hash = hashlib.sha1(avatar_src.encode("utf-8")).hexdigest()[:12]
+                cur_file = str(self.account_state.get("avatar_file") or "")
+                need_dl = (
+                    av_hash != self.account_state.get("avatar_hash")
+                    or not cur_file
+                    or not (AVATAR_DIR / cur_file).exists()
+                )
+                if need_dl:
+                    async with self.session.get(avatar_src, timeout=aiohttp.ClientTimeout(total=10.0)) as resp:
+                        if resp.status == 200:
+                            raw = await resp.read()
+                            if 64 <= len(raw) <= 3 * 1024 * 1024:
+                                ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                                if "png" in ctype or avatar_src.lower().endswith(".png"):
+                                    ctype, ext = "image/png", "png"
+                                elif "webp" in ctype or avatar_src.lower().endswith(".webp"):
+                                    ctype, ext = "image/webp", "webp"
+                                else:
+                                    ctype, ext = "image/jpeg", "jpg"
+                                fname = f"acc_{self.account_id}_{av_hash}.{ext}"
+                                fpath = AVATAR_DIR / fname
+                                tmp_path = AVATAR_DIR / f".{fname}.tmp"
+                                tmp_path.write_bytes(raw)
+                                os.replace(tmp_path, fpath)
+                                for old in AVATAR_DIR.glob(f"acc_{self.account_id}_*"):
+                                    if old.name != fname:
+                                        try:
+                                            old.unlink()
+                                        except Exception:
+                                            pass
+                                self.account_state["avatar_source_url"] = avatar_src
+                                self.account_state["avatar_hash"] = av_hash
+                                self.account_state["avatar_file"] = fname
+                                self.account_state["avatar_content_type"] = ctype
+                                print(f"[{utc_str(time.time())}] [{self.slug}][AVATAR] Cached {fname} ({len(raw)}B)", flush=True)
+            self._persist_kv()
+            self.last_profile_sync = time.time()
+        except Exception as exc:
+            self.last_profile_sync = time.time() - 21000.0  # retry in ~10m on transient failure
+            print(f"[{utc_str(time.time())}] [{self.slug}][PROFILE WARN] {exc}", flush=True)
 
     async def sync_available_symbols(self) -> None:
         if not self.client.has_credentials:
@@ -662,7 +777,16 @@ class AccountRuntime:
             asyncio.create_task(
                 self._post_place_reconcile(pid, engine, symbol, direction, horizon_m, score, lead_bps, before_ids)
             )
-            return {"account": self.slug, "accepted": True, "latency_ms": round(lat_ms, 1), "placement_id": pid}
+            return {
+                "account": self.slug,
+                "account_id": self.account_id,
+                "name": self.name,
+                "order_amount": order_amt,
+                "payout_ratio": payout,
+                "accepted": True,
+                "latency_ms": round(lat_ms, 1),
+                "placement_id": pid,
+            }
         except Exception as exc:
             if res_token in self.pending_reservations:
                 self.pending_reservations.remove(res_token)
@@ -695,6 +819,7 @@ class MultiAccountHub:
         self.v7_status: dict[str, Any] = {"ready": False, "updated_ts": 0}
         self.last_sig_info: dict[str, dict[str, Any]] = {}
         self.last_near_log_1s: dict[str, int] = {"btc": -10**9, "eth": -10**9}
+        self.last_low_lead_log_1s: dict[str, int] = {"btc": -10**9, "eth": -10**9}
         self.last_global_1s_emit: dict[str, int] = {"btc": -10**9, "eth": -10**9}
         self.started_ts: int = int(time.time())
 
@@ -758,15 +883,29 @@ class MultiAccountHub:
         ]
         raw_results = await asyncio.gather(*coros, return_exceptions=True)
         results: list[dict[str, Any]] = []
+        placed_items: list[tuple[AccountRuntime, dict[str, Any]]] = []
         placed = 0
-        for r in raw_results:
+        for rt, r in zip(rts, raw_results):
             if isinstance(r, Exception):
                 results.append({"accepted": False, "reason": str(r)})
             else:
                 results.append(r)
                 if r.get("accepted"):
                     placed += 1
+                    placed_items.append((rt, r))
         fanout_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        if placed_items and self.session is not None:
+            asyncio.create_task(
+                self._notify_tg_new_order(
+                    engine=engine,
+                    symbol=symbol,
+                    direction=direction,
+                    horizon_m=horizon_m,
+                    score=score,
+                    idx_price=idx_price,
+                    placed_items=placed_items,
+                )
+            )
         return {
             "ok": True,
             "engine": engine,
@@ -775,6 +914,105 @@ class MultiAccountHub:
             "fanout_ms": fanout_ms,
             "results": results,
         }
+
+    async def _notify_tg_new_order(
+        self,
+        *,
+        engine: str,
+        symbol: str,
+        direction: str,
+        horizon_m: int,
+        score: float,
+        idx_price: float,
+        placed_items: list[tuple[AccountRuntime, dict[str, Any]]],
+    ) -> None:
+        if self.session is None:
+            return
+        try:
+            # Wait briefly so Binance ongoing-order sync captures the exact locked openPrice & openTime
+            await asyncio.sleep(1.5)
+            now_ts = time.time()
+            is_long = str(direction).upper() == "LONG"
+            dir_icon = "🟢" if is_long else "🔴"
+            dir_cn = "看涨 LONG" if is_long else "看跌 SHORT"
+            short_eng = "V7.1六家族" if engine == "bot_v7" else "1s影子"
+            eng_name = "V7.1 六家族" if engine == "bot_v7" else "1s 影子指数"
+            payout_pct = int(round(float(placed_items[0][1].get("payout_ratio") or (0.80 if horizon_m == 10 else 0.85)) * 100))
+
+            # Try to read exact locked open_price / open_ts / expire_ts from the freshest ongoing order
+            lock_px = idx_price
+            open_ts = now_ts
+            expire_ts = now_ts + horizon_m * 60.0
+            for rt, _ in placed_items:
+                matched = [
+                    o for o in rt.ongoing_rows
+                    if o.get("symbol") == symbol
+                    and o.get("direction") == str(direction).upper()
+                    and abs(float(o.get("open_ts") or 0.0) - now_ts) <= 30.0
+                ]
+                if matched:
+                    newest = max(matched, key=lambda x: float(x.get("open_ts") or 0.0))
+                    if newest.get("open_price"):
+                        lock_px = float(newest["open_price"])
+                    if newest.get("open_ts"):
+                        open_ts = float(newest["open_ts"])
+                    if newest.get("expire_ts"):
+                        expire_ts = float(newest["expire_ts"])
+                    break
+
+            open_str = cn_str(open_ts)
+            exp_hm = datetime.fromtimestamp(expire_ts, tz=TZ_CN).strftime("%H:%M:%S")
+            px_str = f"{lock_px:,.2f}" if lock_px and lock_px > 0 else "--"
+            if engine == "bot_v7":
+                sig_str = f"置信度 <code>{score * 100:.1f}%</code>"
+            else:
+                sig_str = f"信号强度 <code>{'+' if score >= 0 else ''}{score:.2f}</code>"
+
+            acc_tags = " · ".join(
+                f"<b>{html_lib.escape(rt.name)}</b> ({float(r.get('order_amount') or 5.0):.0f}U)"
+                for rt, r in placed_items
+            )
+
+            lines = [
+                f"{dir_icon} <b>[{short_eng}] 实盘新单 · {html_lib.escape(symbol)} {dir_cn}</b>",
+                f"📌 引擎：<code>{eng_name}</code> · <b>{int(horizon_m)}m</b>（赔率 {payout_pct}%）",
+                f"🕒 开仓：<code>{open_str}</code> → 结算 <code>{exp_hm}</code>",
+                f"💲 锁仓指数价：<code>{px_str}</code> · {sig_str}",
+                f"⚡ 成交账户：{acc_tags}",
+                "",
+                "🏆 <b>实盘战绩（上一单 &amp; 累计）</b>",
+            ]
+
+            for rt, _ in placed_items:
+                deployed_at = float(rt.acc.get("deployed_at_ts") or 0.0)
+                settled = self.store.get_settled_orders(rt.account_id, min_open_ts=deployed_at, limit=1000)
+                name_esc = html_lib.escape(rt.name)
+                if not settled:
+                    lines.append(f"• <b>{name_esc}</b>：暂无已结算订单")
+                    continue
+                total = len(settled)
+                wins = sum(1 for x in settled if str(x.get("result") or "").upper() == "ITM")
+                losses = total - wins
+                cum_pnl = sum(float(x.get("pnl") or 0.0) for x in settled)
+                wr = (wins / total * 100.0) if total > 0 else 0.0
+                last_o = settled[0]
+                l_win = str(last_o.get("result") or "").upper() == "ITM"
+                l_pnl = float(last_o.get("pnl") or 0.0)
+                l_sym = str(last_o.get("symbol") or "").replace("USDT", "")
+                l_dir = "多" if str(last_o.get("direction") or "").upper() == "LONG" else "空"
+                l_tag = "✅" if l_win else "❌"
+                l_pnl_s = f"{'+' if l_pnl >= 0 else ''}{l_pnl:.2f}U"
+                c_pnl_s = f"{'+' if cum_pnl >= 0 else ''}{cum_pnl:.2f}U"
+                lines.append(
+                    f"• <b>{name_esc}</b>：上单 {l_tag} {l_sym}{l_dir} <code>{l_pnl_s}</code>"
+                    f"｜累计 <b>{wr:.1f}%</b>（{wins}胜/{losses}负）<code>{c_pnl_s}</code>"
+                )
+
+            lines.append("")
+            lines.append('🔗 <a href="https://www.limefinance.org/live">查看 LimeFinance 实盘监控面板</a>')
+            await send_telegram_order_html(self.session, "\n".join(lines))
+        except Exception as exc:
+            print(f"[{utc_str(time.time())}] [TG ORDER NOTIFY ERR] {exc}", flush=True)
 
     async def start_internal_gateway(self) -> web.AppRunner:
         async def handle_signal(request: web.Request) -> web.Response:
@@ -827,6 +1065,7 @@ class MultiAccountHub:
             async def _quick_sync():
                 await asyncio.gather(
                     *(rt.sync_available_symbols() for rt in self.runtimes.values() if not rt.avail_symbols),
+                    *(rt.sync_profile() for rt in self.runtimes.values() if rt.last_profile_sync == 0.0),
                     *(rt.sync_fast() for rt in self.runtimes.values()),
                     return_exceptions=True,
                 )
@@ -924,6 +1163,8 @@ class MultiAccountHub:
                             init_tasks.append(rt.sync_available_symbols())
                         if not rt.full_synced:
                             init_tasks.append(rt.sync_closed_full(max_pages=10))
+                        if rt.last_profile_sync == 0.0 or (now - rt.last_profile_sync) >= 21600.0:
+                            init_tasks.append(rt.sync_profile())
                     if init_tasks:
                         await asyncio.gather(*init_tasks, return_exceptions=True)
 
@@ -978,98 +1219,174 @@ class MultiAccountHub:
             ]
 
             await asyncio.sleep(4.0)
-            last_sec = int(time.time())
+            state.mark_event = asyncio.Event()
+            # Track the latest evaluated Binance @markPrice@1s integer second per asset
+            # so evaluation triggers the exact millisecond a fresh index tick arrives
+            # (eliminating stale t-1 index race conditions and cutting lock lag from +2s -> +1s).
+            last_eval_sec: dict[str, int] = {
+                "btc": int(state.fut_idx_event_sec.get("btc") or 0),
+                "eth": int(state.fut_idx_event_sec.get("eth") or 0),
+            }
+            delta_ring: dict[str, deque[int]] = {"btc": deque(maxlen=60), "eth": deque(maxlen=60)}
+            last_ring_sec = int(time.time())
             last_mkt_write = 0.0
             last_warmup_save = time.time()
             last_hb = time.time()
 
             try:
                 while True:
+                    try:
+                        await asyncio.wait_for(state.mark_event.wait(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        pass
+                    state.mark_event.clear()
+
                     now = time.time()
+                    now_ms = int(now * 1000)
                     cur_sec = int(now)
-                    if cur_sec > last_sec:
-                        last_sec = cur_sec
+                    cfg = self.engine_cfg
+                    thr = float(cfg.get("shadow_1s_threshold") or 0.70)
+                    min_lead_bps = float(cfg.get("shadow_1s_min_lead_bps") if cfg.get("shadow_1s_min_lead_bps") is not None else 12.0)
+                    max_ws_jitter_ms = int(cfg.get("shadow_1s_max_ws_jitter_ms") or 450)
+                    min_live = int(cfg.get("min_const_live") or 5)
+                    h_1s = int(cfg.get("shadow_1s_horizon_m") or 10)
+                    s1_global_on = bool(cfg.get("shadow_1s_engine_enabled", True))
+
+                    # Event-driven per-asset 1s evaluation right upon @markPrice@1s arrival
+                    for a, sym in (("btc", "BTCUSDT"), ("eth", "ETHUSDT")):
+                        ev_sec = int(state.fut_idx_event_sec.get(a) or 0)
+                        if ev_sec <= 0 or ev_sec <= last_eval_sec[a]:
+                            continue
+                        last_eval_sec[a] = ev_sec
+
+                        recv_ms = int(state.fut_idx_recv_ms.get(a) or now_ms)
+                        e_ms = int(state.fut_idx_ms.get(a) or (ev_sec * 1000))
+                        e_delta_ms = recv_ms - e_ms
+                        delta_ring[a].append(e_delta_ms)
+                        base_delta_ms = min(delta_ring[a])
+                        ws_jitter_ms = max(0, (now_ms - e_ms) - base_delta_ms)
+                        recv_age_ms = max(0, now_ms - recv_ms)
+
+                        row_a = state.snapshot_row(ev_sec)
+                        sig = trackers[a].step(row_a)
+                        if sig is None:
+                            continue
+                        sig["ws_jitter_ms"] = ws_jitter_ms
+                        sig["recv_age_ms"] = recv_age_ms
+                        sig["e_delta_ms"] = e_delta_ms
+                        self.last_sig_info[a] = sig
+
+                        if s1_global_on and sig["n_live"] >= min_live and abs(sig["score"]) >= thr:
+                            direction = "LONG" if sig["score"] >= 0.0 else "SHORT"
+                            signed_lead_bps = sig["lead_bps"] if direction == "LONG" else -sig["lead_bps"]
+
+                            if len(delta_ring[a]) < 3 or recv_age_ms > 350 or ws_jitter_ms > max_ws_jitter_ms:
+                                if len(delta_ring[a]) >= 3 and (ev_sec - self.last_low_lead_log_1s[a]) >= 10:
+                                    self.last_low_lead_log_1s[a] = ev_sec
+                                    det = f"recv_age={recv_age_ms}ms ws_jitter={ws_jitter_ms}ms>{max_ws_jitter_ms}ms"
+                                    append_1s_audit(now, sym, direction, sig, thr, "SKIP_STALE_WS", det)
+                                    print(
+                                        f"[{utc_str(now)}] [1s SKIP_STALE_WS] {sym} {direction:5s} "
+                                        f"score={sig['score']:+.2f} lead={sig['lead_bps']:+.1f}bp | {det}",
+                                        flush=True,
+                                    )
+                            elif signed_lead_bps < min_lead_bps:
+                                if (ev_sec - self.last_low_lead_log_1s[a]) >= 10:
+                                    self.last_low_lead_log_1s[a] = ev_sec
+                                    det = f"signed_lead={signed_lead_bps:+.2f}bp<{min_lead_bps:.1f}bp jitter={ws_jitter_ms}ms"
+                                    append_1s_audit(now, sym, direction, sig, thr, "SKIP_LOW_LEAD", det)
+                                    print(
+                                        f"[{utc_str(now)}] [1s SKIP_LOW_LEAD] {sym} {direction:5s} "
+                                        f"score={sig['score']:+.2f} lead={sig['lead_bps']:+.1f}bp (min={min_lead_bps:.1f}bp) "
+                                        f"ws_delta={e_delta_ms}ms jitter={ws_jitter_ms}ms",
+                                        flush=True,
+                                    )
+                            elif (ev_sec - self.last_global_1s_emit[a]) >= 3:
+                                # Debounce global dispatch per 3s (per-account cooldown is strictly independent!)
+                                self.last_global_1s_emit[a] = ev_sec
+
+                                async def _fanout_1s(
+                                    sym_v=sym,
+                                    dir_v=direction,
+                                    sig_v=dict(sig),
+                                    h_v=h_1s,
+                                    thr_v=thr,
+                                    ts_v=now,
+                                    j_ms=ws_jitter_ms,
+                                    ed_ms=e_delta_ms,
+                                ):
+                                    res = await self.dispatch_signal_parallel(
+                                        engine="bot_1s",
+                                        symbol=sym_v,
+                                        direction=dir_v,
+                                        horizon_m=h_v,
+                                        score=sig_v["score"],
+                                        lead_bps=sig_v["lead_bps"],
+                                        med_bps=sig_v["med_bps"],
+                                        perp_bps=sig_v["perp_bps"],
+                                        n_live=sig_v["n_live"],
+                                        idx_price=sig_v["idx"],
+                                    )
+                                    act = f"PLACED({res.get('placed', 0)}/{res.get('dispatched', 0)})"
+                                    det = f"fanout={res.get('fanout_ms', 0)}ms ws_delta={ed_ms}ms jitter={j_ms}ms"
+                                    append_1s_audit(ts_v, sym_v, dir_v, sig_v, thr_v, act, det)
+
+                                asyncio.create_task(_fanout_1s())
+                        elif sig["n_live"] >= min_live and abs(sig["score"]) >= max(0.45, thr - 0.10) and (ev_sec - self.last_near_log_1s[a]) >= 30:
+                            self.last_near_log_1s[a] = ev_sec
+                            direction = "LONG" if sig["score"] >= 0.0 else "SHORT"
+                            append_1s_audit(now, sym, direction, sig, thr, "NEAR_THRESHOLD", f"ws_delta={e_delta_ms}ms")
+
+                    # Record one synchronized 1s snapshot per second for warmup persistence
+                    both_sec = min(last_eval_sec["btc"], last_eval_sec["eth"])
+                    if both_sec > last_ring_sec:
+                        last_ring_sec = both_sec
+                        ring.append(state.snapshot_row(both_sec))
+                    elif cur_sec > last_ring_sec + 1:
+                        last_ring_sec = cur_sec
+                        ring.append(state.snapshot_row(cur_sec))
+
+                    if now - last_mkt_write >= 2.0:
+                        last_mkt_write = now
                         row = state.snapshot_row(cur_sec)
-                        ring.append(row)
+                        self.store.set_kv("market", {
+                            "ts": cur_sec,
+                            "btc_idx": None if not np.isfinite(row["btc_idx"]) else round(float(row["btc_idx"]), 4),
+                            "eth_idx": None if not np.isfinite(row["eth_idx"]) else round(float(row["eth_idx"]), 4),
+                            "btc_n_live": int(row["btc_n_const_live"]),
+                            "eth_n_live": int(row["eth_n_const_live"]),
+                            "btc_score": round(float(self.last_sig_info.get("btc", {}).get("score", 0.0)), 4),
+                            "eth_score": round(float(self.last_sig_info.get("eth", {}).get("score", 0.0)), 4),
+                            "v7_ready": bool(self.v7_status.get("ready", False)),
+                            "v7_threshold_pct": self.v7_status.get("threshold_pct"),
+                            "v7_top_conf_pct": self.v7_status.get("top_conf_pct"),
+                            "v7_eval_ms": self.v7_status.get("eval_ms"),
+                            "v7_updated_ts": self.v7_status.get("updated_ts", 0),
+                            "shadow_1s_threshold": thr,
+                            "shadow_1s_min_lead_bps": min_lead_bps,
+                            "uptime_sec": cur_sec - self.started_ts,
+                        })
 
-                        cfg = self.engine_cfg
-                        thr = float(cfg.get("shadow_1s_threshold") or 0.70)
-                        min_live = int(cfg.get("min_const_live") or 5)
-                        h_1s = int(cfg.get("shadow_1s_horizon_m") or 10)
-                        s1_global_on = bool(cfg.get("shadow_1s_engine_enabled", True))
+                    if now - last_warmup_save >= 120.0:
+                        last_warmup_save = now
+                        save_warmup_jsonl(WARMUP_PATH, list(ring))
 
-                        for a, sym in (("btc", "BTCUSDT"), ("eth", "ETHUSDT")):
-                            sig = trackers[a].step(row)
-                            if sig is None:
-                                continue
-                            self.last_sig_info[a] = sig
-                            if s1_global_on and sig["n_live"] >= min_live and abs(sig["score"]) >= thr:
-                                # Debounce global dispatch per second (per-account cooldown is strictly independent!)
-                                if (cur_sec - self.last_global_1s_emit[a]) >= 3:
-                                    self.last_global_1s_emit[a] = cur_sec
-                                    direction = "LONG" if sig["score"] >= 0.0 else "SHORT"
-
-                                    async def _fanout_1s(sym_v=sym, dir_v=direction, sig_v=dict(sig), h_v=h_1s, thr_v=thr, sec_v=cur_sec):
-                                        res = await self.dispatch_signal_parallel(
-                                            engine="bot_1s",
-                                            symbol=sym_v,
-                                            direction=dir_v,
-                                            horizon_m=h_v,
-                                            score=sig_v["score"],
-                                            lead_bps=sig_v["lead_bps"],
-                                            med_bps=sig_v["med_bps"],
-                                            perp_bps=sig_v["perp_bps"],
-                                            n_live=sig_v["n_live"],
-                                            idx_price=sig_v["idx"],
-                                        )
-                                        act = f"PLACED({res.get('placed', 0)}/{res.get('dispatched', 0)})"
-                                        det = f"fanout={res.get('fanout_ms', 0)}ms"
-                                        append_1s_audit(float(sec_v), sym_v, dir_v, sig_v, thr_v, act, det)
-
-                                    asyncio.create_task(_fanout_1s())
-                            elif sig["n_live"] >= min_live and abs(sig["score"]) >= max(0.45, thr - 0.10) and (cur_sec - self.last_near_log_1s[a]) >= 30:
-                                self.last_near_log_1s[a] = cur_sec
-                                direction = "LONG" if sig["score"] >= 0.0 else "SHORT"
-                                append_1s_audit(float(cur_sec), sym, direction, sig, thr, "NEAR_THRESHOLD")
-
-                        if now - last_mkt_write >= 2.0:
-                            last_mkt_write = now
-                            self.store.set_kv("market", {
-                                "ts": cur_sec,
-                                "btc_idx": None if not np.isfinite(row["btc_idx"]) else round(float(row["btc_idx"]), 4),
-                                "eth_idx": None if not np.isfinite(row["eth_idx"]) else round(float(row["eth_idx"]), 4),
-                                "btc_n_live": int(row["btc_n_const_live"]),
-                                "eth_n_live": int(row["eth_n_const_live"]),
-                                "btc_score": round(float(self.last_sig_info.get("btc", {}).get("score", 0.0)), 4),
-                                "eth_score": round(float(self.last_sig_info.get("eth", {}).get("score", 0.0)), 4),
-                                "v7_ready": bool(self.v7_status.get("ready", False)),
-                                "v7_threshold_pct": self.v7_status.get("threshold_pct"),
-                                "v7_top_conf_pct": self.v7_status.get("top_conf_pct"),
-                                "v7_eval_ms": self.v7_status.get("eval_ms"),
-                                "v7_updated_ts": self.v7_status.get("updated_ts", 0),
-                                "shadow_1s_threshold": thr,
-                                "uptime_sec": cur_sec - self.started_ts,
-                            })
-
-                        if now - last_warmup_save >= 120.0:
-                            last_warmup_save = now
-                            save_warmup_jsonl(WARMUP_PATH, list(ring))
-
-                        if now - last_hb >= 60.0:
-                            last_hb = now
-                            b_px = row["btc_idx"] if np.isfinite(row["btc_idx"]) else 0.0
-                            e_px = row["eth_idx"] if np.isfinite(row["eth_idx"]) else 0.0
-                            acc_summary = " | ".join(
-                                f"{rt.slug}:{'ON' if rt.acc.get('enabled') else 'OFF'}(bal={rt.effective_balance():.1f}U,open={len(rt.ongoing_rows)},v7={int(rt.acc.get('v7_enabled',0))},1s={int(rt.is_shadow_1s_unlocked())})"
-                                for rt in self.runtimes.values()
-                            )
-                            print(
-                                f"[{utc_str(now)}] [HUB HB] BTC={b_px:.2f}({row['btc_n_const_live']}/8) ETH={e_px:.2f}({row['eth_n_const_live']}/8) "
-                                f"| V7={self.v7_status.get('threshold_pct', '-')}% | {acc_summary}",
-                                flush=True,
-                            )
-
-                    await asyncio.sleep(0.08)
+                    if now - last_hb >= 60.0:
+                        last_hb = now
+                        row = state.snapshot_row(cur_sec)
+                        b_px = row["btc_idx"] if np.isfinite(row["btc_idx"]) else 0.0
+                        e_px = row["eth_idx"] if np.isfinite(row["eth_idx"]) else 0.0
+                        b_lag = int(self.last_sig_info.get("btc", {}).get("e_delta_ms", 0))
+                        e_lag = int(self.last_sig_info.get("eth", {}).get("e_delta_ms", 0))
+                        acc_summary = " | ".join(
+                            f"{rt.slug}:{'ON' if rt.acc.get('enabled') else 'OFF'}(bal={rt.effective_balance():.1f}U,open={len(rt.ongoing_rows)},v7={int(rt.acc.get('v7_enabled',0))},1s={int(rt.is_shadow_1s_unlocked())})"
+                            for rt in self.runtimes.values()
+                        )
+                        print(
+                            f"[{utc_str(now)}] [HUB HB] BTC={b_px:.2f}({row['btc_n_const_live']}/8,{b_lag}ms) ETH={e_px:.2f}({row['eth_n_const_live']}/8,{e_lag}ms) "
+                            f"| 1s>={thr:.2f}&{min_lead_bps:.0f}bp | V7={self.v7_status.get('threshold_pct', '-')}% | {acc_summary}",
+                            flush=True,
+                        )
             finally:
                 save_warmup_jsonl(WARMUP_PATH, list(ring))
                 await gw_runner.cleanup()

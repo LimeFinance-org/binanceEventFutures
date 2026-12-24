@@ -35,8 +35,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     v7_enabled INTEGER NOT NULL DEFAULT 1,
     v7_horizons TEXT NOT NULL DEFAULT '[10,30,60]',
     v7_cooldown_sec INTEGER NOT NULL DEFAULT 120,
-    shadow_1s_enabled INTEGER NOT NULL DEFAULT 0,
-    shadow_1s_unlock_balance REAL NOT NULL DEFAULT 0.0,
+    shadow_1s_enabled INTEGER NOT NULL DEFAULT 1,
+    shadow_1s_unlock_balance REAL NOT NULL DEFAULT 5.0,
     shadow_1s_cooldown_sec INTEGER NOT NULL DEFAULT 180,
     symbols TEXT NOT NULL DEFAULT '["BTCUSDT","ETHUSDT"]',
     max_open_orders INTEGER NOT NULL DEFAULT 5,
@@ -336,8 +336,8 @@ class HubStore:
         order_amount = max(5.0, float(data.get("order_amount", existing["order_amount"] if existing else 5.0)))
         v7_enabled = 1 if bool(data.get("v7_enabled", existing["v7_enabled"] if existing else True)) else 0
         v7_cd = max(10, int(data.get("v7_cooldown_sec", existing["v7_cooldown_sec"] if existing else 120)))
-        s1_enabled = 1 if bool(data.get("shadow_1s_enabled", existing["shadow_1s_enabled"] if existing else False)) else 0
-        s1_unlock = max(0.0, float(data.get("shadow_1s_unlock_balance", existing["shadow_1s_unlock_balance"] if existing else 0.0)))
+        s1_enabled = 1 if bool(data.get("shadow_1s_enabled", existing["shadow_1s_enabled"] if existing else True)) else 0
+        s1_unlock = max(0.0, float(data.get("shadow_1s_unlock_balance", existing["shadow_1s_unlock_balance"] if existing else 5.0)))
         s1_cd = max(10, int(data.get("shadow_1s_cooldown_sec", existing["shadow_1s_cooldown_sec"] if existing else 180)))
         max_open = max(1, min(10, int(data.get("max_open_orders", existing["max_open_orders"] if existing else 5))))
         max_sym = max(1, min(10, int(data.get("max_open_per_symbol", existing["max_open_per_symbol"] if existing else 5))))

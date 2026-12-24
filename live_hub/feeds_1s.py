@@ -28,6 +28,9 @@ class Shadow1sFeedState:
         self.fut_idx: dict[str, float] = {"btc": np.nan, "eth": np.nan}
         self.fut_mark: dict[str, float] = {"btc": np.nan, "eth": np.nan}
         self.fut_idx_ms: dict[str, int] = {"btc": 0, "eth": 0}
+        self.fut_idx_recv_ms: dict[str, int] = {"btc": 0, "eth": 0}
+        self.fut_idx_event_sec: dict[str, int] = {"btc": 0, "eth": 0}
+        self.mark_event: asyncio.Event | None = None
         self.venues = ALL_GAP_VENUES + ("cb_usd",)
         self.mid: dict[tuple[str, str], float] = {(v, a): np.nan for v in self.venues for a in ("btc", "eth")}
         self.upd_ms: dict[tuple[str, str], int] = {(v, a): 0 for v in self.venues for a in ("btc", "eth")}
@@ -193,9 +196,15 @@ async def ws_binance_futures_mark(session: aiohttp.ClientSession, state: Shadow1
                     sym = str(data.get("s", "")).upper()
                     a = "eth" if sym.startswith("ETH") else ("btc" if sym.startswith("BTC") else "")
                     if a:
+                        now_ms = int(time.time() * 1000)
+                        e_ms = int(data.get("E") or now_ms)
                         state.fut_idx[a] = float(data.get("i", "nan"))
                         state.fut_mark[a] = float(data.get("p", "nan"))
-                        state.fut_idx_ms[a] = int(data.get("E", int(time.time() * 1000)))
+                        state.fut_idx_ms[a] = e_ms
+                        state.fut_idx_recv_ms[a] = now_ms
+                        state.fut_idx_event_sec[a] = e_ms // 1000
+                        if state.mark_event is not None:
+                            state.mark_event.set()
         except asyncio.CancelledError:
             raise
         except Exception as e:

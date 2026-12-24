@@ -136,6 +136,14 @@ class BinanceEventClient:
         res = await self._req("POST", "/bapi/futures/v1/private/future/event-contract/query-user-setting")
         return res.get("data") or {}
 
+    async def get_user_profile(self) -> dict[str, Any]:
+        res = await self._req(
+            "POST",
+            "/bapi/apex/v2/private/apex/user/current/profile/external/query",
+            json_body={"bizCode": "com_app"},
+        )
+        return res.get("data") or {}
+
     async def get_available_symbols(self) -> list[dict[str, Any]]:
         res = await self._req("GET", "/bapi/futures/v1/private/future/event-contract/available-symbol")
         data = res.get("data")

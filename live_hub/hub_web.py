@@ -10,6 +10,7 @@ LimeEvent Multi-Account Web Server & Admin Panel (`https://event-live.limefinanc
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -31,7 +32,9 @@ from hub_store import HubStore
 
 BASE_DIR = Path(os.environ.get("LIME_HUB_DIR", Path(__file__).resolve().parent))
 DB_PATH = BASE_DIR / "data" / "hub.db"
+AVATAR_DIR = BASE_DIR / "data" / "avatars"
 STATIC_DIR = BASE_DIR / "static"
+PUBLIC_API_ORIGIN = os.environ.get("LIME_HUB_PUBLIC_ORIGIN", "https://event-live.limefinance.org").rstrip("/")
 ENGINE_CFG_PATH = BASE_DIR / "engine_config.json"
 ADMIN_AUTH_ENV = BASE_DIR / "admin_auth.env"
 GATEWAY_URL = f"http://127.0.0.1:{int(os.environ.get('LIME_HUB_GATEWAY_PORT', '8788'))}"
@@ -205,21 +208,31 @@ def strategy_label(acc: dict[str, Any]) -> str:
     return " + ".join(parts) if parts else "暂停"
 
 
-def build_public_account_summary(store: HubStore, acc: dict[str, Any]) -> dict[str, Any]:
+def build_public_account_summary(
+    store: HubStore,
+    acc: dict[str, Any],
+    *,
+    return_details: bool = False,
+) -> Any:
     aid = int(acc["id"])
     rt = store.get_kv(f"acc_state:{aid}", {}) or {}
     ong = (store.get_kv(f"acc_ongoing:{aid}", {}) or {}).get("rows") or []
     deployed_at = float(acc.get("deployed_at_ts") or 0.0)
     settled = store.get_settled_orders(aid, min_open_ts=deployed_at, limit=1000)
     init_bal = float(acc.get("initial_balance") or 0.0)
-    stats, _ = compute_stats(settled, initial_balance=init_bal)
+    stats, cum_by_id = compute_stats(settled, initial_balance=init_bal)
     eff_bal = float(rt.get("effective_balance_usdt") or rt.get("wallet_usdt") or 0.0)
     event_pnl = stats["pnl"]
     event_equity = round((init_bal + event_pnl) if init_bal > 0 else event_pnl, 2)
-    return {
+    av_hash = str(rt.get("avatar_hash") or "")
+    av_file = str(rt.get("avatar_file") or "")
+    avatar_url = f"{PUBLIC_API_ORIGIN}/api/avatar/{acc['slug']}?v={av_hash}" if (av_hash and av_file) else ""
+    summary = {
         "id": aid,
         "slug": acc["slug"],
         "name": acc["name"],
+        "avatar_url": avatar_url,
+        "binance_nickname": str(rt.get("binance_nickname") or ""),
         "enabled": bool(acc["enabled"]),
         "visible": bool(acc["visible"]),
         "initial_balance": init_bal,
@@ -246,6 +259,9 @@ def build_public_account_summary(store: HubStore, acc: dict[str, Any]) -> dict[s
         "roi_pct": stats["roi_pct"],
         "deployed_at_ts": deployed_at,
     }
+    if return_details:
+        return summary, rt, ong, settled, stats, cum_by_id
+    return summary
 
 
 def build_public_state(store: HubStore, account_key: str = "") -> dict[str, Any]:
@@ -253,7 +269,6 @@ def build_public_state(store: HubStore, account_key: str = "") -> dict[str, Any]
     market = store.get_kv("market", {}) or {}
     v7_rt = store.get_kv("v7_runtime", {}) or {}
     visible_accs = store.list_accounts(include_creds=False, only_visible=True)
-    summaries = [build_public_account_summary(store, a) for a in visible_accs]
 
     if not visible_accs:
         return {
@@ -283,13 +298,23 @@ def build_public_state(store: HubStore, account_key: str = "") -> dict[str, Any]
 
     aid = int(target["id"])
     deployed_at = float(target.get("deployed_at_ts") or 0.0)
-    rt = store.get_kv(f"acc_state:{aid}", {}) or {}
-    ong_kv = store.get_kv(f"acc_ongoing:{aid}", {}) or {}
-    raw_ongoing = [o for o in (ong_kv.get("rows") or []) if float(o.get("open_ts") or 0) >= deployed_at]
-    settled_rows = store.get_settled_orders(aid, min_open_ts=deployed_at, limit=1000)
-
     init_bal = float(target.get("initial_balance") or 0.0)
-    stats, cum_by_id = compute_stats(settled_rows, initial_balance=init_bal)
+    summaries = []
+    rt: dict[str, Any] = {}
+    ong_all: list[dict[str, Any]] = []
+    settled_rows: list[dict[str, Any]] = []
+    stats: dict[str, Any] = {}
+    cum_by_id: dict[int, dict[str, float]] = {}
+    selected_summary: dict[str, Any] | None = None
+    for a in visible_accs:
+        if int(a["id"]) == aid:
+            s, rt, ong_all, settled_rows, stats, cum_by_id = build_public_account_summary(store, a, return_details=True)
+            selected_summary = s
+            summaries.append(s)
+        else:
+            summaries.append(build_public_account_summary(store, a))
+
+    raw_ongoing = [o for o in ong_all if float(o.get("open_ts") or 0) >= deployed_at]
     today_cut = utc8_today_start(now)
     today_rows = [r for r in settled_rows if float(r.get("open_ts") or 0) >= today_cut]
     today_stats, _ = compute_stats(today_rows, initial_balance=init_bal)
@@ -373,7 +398,8 @@ def build_public_state(store: HubStore, account_key: str = "") -> dict[str, Any]
         step = (len(history_series) - 1) / 719.0
         history_series = [history_series[round(i * step)] for i in range(720)]
 
-    selected_summary = next((s for s in summaries if s["id"] == aid), summaries[0])
+    if selected_summary is None:
+        selected_summary = summaries[0]
     return {
         "ok": True,
         "server_ts": now,
@@ -417,6 +443,8 @@ def make_app(store: HubStore) -> web.Application:
         resp = await handler(request)
         if request.path.startswith("/api/"):
             for k, v in cors_headers(request, public=True).items():
+                if k == "Cache-Control" and request.path.startswith("/api/avatar/"):
+                    continue
                 resp.headers[k] = v
         return resp
 
@@ -436,7 +464,40 @@ def make_app(store: HubStore) -> web.Application:
         )
         return hashlib.sha256(ip[:128].encode("utf-8")).hexdigest()
 
+    public_cache: dict[str, tuple[float, bytes, bytes]] = {}
+    PUBLIC_CACHE_TTL_SEC = 1.5
+
+    def invalidate_public_cache() -> None:
+        public_cache.clear()
+
+    def send_cached_json(request: web.Request, cache_key: str, builder) -> web.Response:
+        now_m = time.monotonic()
+        entry = public_cache.get(cache_key)
+        if entry is None or (now_m - entry[0]) >= PUBLIC_CACHE_TTL_SEC:
+            raw = json.dumps(builder(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            gz = gzip.compress(raw, compresslevel=5) if len(raw) >= 512 else b""
+            if len(public_cache) > 64:
+                public_cache.clear()
+            entry = (now_m, raw, gz)
+            public_cache[cache_key] = entry
+        _, raw, gz = entry
+        ae = request.headers.get("Accept-Encoding", "")
+        if gz and "gzip" in ae.lower():
+            return web.Response(
+                body=gz,
+                content_type="application/json",
+                charset="utf-8",
+                headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+            )
+        return web.Response(
+            body=raw,
+            content_type="application/json",
+            charset="utf-8",
+            headers={"Vary": "Accept-Encoding"},
+        )
+
     async def notify_trader_reload() -> None:
+        invalidate_public_cache()
         try:
             async with aiohttp.ClientSession() as sess:
                 async with sess.post(f"{GATEWAY_URL}/internal/reload", timeout=aiohttp.ClientTimeout(total=3.0)):
@@ -458,6 +519,8 @@ def make_app(store: HubStore) -> web.Application:
             "v7_min_threshold": 0.590,
             "shadow_1s_engine_enabled": True,
             "shadow_1s_threshold": 0.70,
+            "shadow_1s_min_lead_bps": 12.0,
+            "shadow_1s_max_ws_jitter_ms": 450,
             "shadow_1s_horizon_m": 10,
             "min_const_live": 5,
         }
@@ -480,13 +543,55 @@ def make_app(store: HubStore) -> web.Application:
         return web.json_response({"ok": True, "ts": int(time.time()), "service": "lime-event-hub"})
 
     async def handle_public_accounts(request: web.Request) -> web.Response:
-        accs = store.list_accounts(include_creds=False, only_visible=True)
-        payload = [build_public_account_summary(store, a) for a in accs]
-        return web.json_response({"ok": True, "server_ts": int(time.time()), "accounts": payload, "users": payload})
+        def _build() -> dict[str, Any]:
+            accs = store.list_accounts(include_creds=False, only_visible=True)
+            payload = [build_public_account_summary(store, a) for a in accs]
+            return {"ok": True, "server_ts": int(time.time()), "accounts": payload, "users": payload}
+        return send_cached_json(request, "accounts", _build)
+
+    avatar_mem_cache: dict[str, tuple[bytes, str, str]] = {}
+
+    async def handle_public_avatar(request: web.Request) -> web.StreamResponse:
+        slug = (request.match_info.get("slug") or "").strip()
+        if not slug:
+            return web.Response(status=404)
+        accs = store.list_accounts(include_creds=False)
+        target = next((a for a in accs if a["slug"] == slug or str(a["id"]) == slug), None)
+        if not target:
+            return web.Response(status=404)
+        aid = int(target["id"])
+        rt = store.get_kv(f"acc_state:{aid}", {}) or {}
+        av_file = str(rt.get("avatar_file") or "").strip()
+        ctype = str(rt.get("avatar_content_type") or "image/jpeg")
+        if not av_file or "/" in av_file or "\\" in av_file or ".." in av_file:
+            return web.Response(status=404)
+        cached = avatar_mem_cache.get(av_file)
+        if cached is None:
+            fpath = AVATAR_DIR / av_file
+            if not fpath.is_file():
+                return web.Response(status=404)
+            raw = fpath.read_bytes()
+            etag = f'W/"{hashlib.sha1(raw).hexdigest()[:16]}"'
+            if len(avatar_mem_cache) > 64:
+                avatar_mem_cache.clear()
+            cached = (raw, ctype, etag)
+            avatar_mem_cache[av_file] = cached
+        raw, ctype, etag = cached
+        has_v = bool(request.query.get("v"))
+        cc = "public, max-age=604800, immutable" if has_v else "public, max-age=3600, stale-while-revalidate=86400"
+        hdrs = {
+            "Cache-Control": cc,
+            "ETag": etag,
+            "Access-Control-Allow-Origin": "*",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if request.headers.get("If-None-Match") == etag:
+            return web.Response(status=304, headers=hdrs)
+        return web.Response(body=raw, content_type=ctype, headers=hdrs)
 
     async def handle_public_state(request: web.Request) -> web.Response:
         acc_key = (request.query.get("account") or request.query.get("user") or "").strip()
-        return web.json_response(build_public_state(store, acc_key))
+        return send_cached_json(request, f"state:{acc_key}", lambda: build_public_state(store, acc_key))
 
     # ---- Admin Routes (Same TOTP secret & login flow as Live /admin) ----
 
@@ -540,11 +645,15 @@ def make_app(store: HubStore) -> web.Application:
             ong = (store.get_kv(f"acc_ongoing:{aid}", {}) or {}).get("rows") or []
             settled = store.get_settled_orders(aid, min_open_ts=float(a.get("deployed_at_ts") or 0.0), limit=1000)
             stats, _ = compute_stats(settled, initial_balance=float(a.get("initial_balance") or 0.0))
+            av_hash = str(rt.get("avatar_hash") or "")
+            av_file = str(rt.get("avatar_file") or "")
             enriched.append({
                 **a,
                 "runtime": {
                     "auth_ok": bool(rt.get("auth_ok", False)),
                     "auth_msg": str(rt.get("auth_msg") or ""),
+                    "avatar_url": f"{PUBLIC_API_ORIGIN}/api/avatar/{a['slug']}?v={av_hash}" if (av_hash and av_file) else "",
+                    "binance_nickname": str(rt.get("binance_nickname") or ""),
                     "wallet_usdt": float(rt.get("wallet_usdt") or 0.0),
                     "available_usdt": float(rt.get("available_usdt") or 0.0),
                     "effective_balance_usdt": float(rt.get("effective_balance_usdt") or 0.0),
@@ -652,10 +761,10 @@ def make_app(store: HubStore) -> web.Application:
             for k in ("global_trading_enabled", "v7_engine_enabled", "shadow_1s_engine_enabled"):
                 if k in body:
                     cfg[k] = bool(body[k])
-            for k in ("v7_adaptive_daily", "shadow_1s_horizon_m", "min_const_live"):
+            for k in ("v7_adaptive_daily", "shadow_1s_horizon_m", "min_const_live", "shadow_1s_max_ws_jitter_ms"):
                 if k in body:
                     cfg[k] = int(body[k])
-            for k in ("v7_threshold", "v7_min_threshold", "shadow_1s_threshold"):
+            for k in ("v7_threshold", "v7_min_threshold", "shadow_1s_threshold", "shadow_1s_min_lead_bps"):
                 if k in body:
                     cfg[k] = float(body[k])
             ENGINE_CFG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
@@ -672,6 +781,7 @@ def make_app(store: HubStore) -> web.Application:
     app.router.add_get("/api/accounts", handle_public_accounts)
     app.router.add_get("/api/users", handle_public_accounts)
     app.router.add_get("/api/state", handle_public_state)
+    app.router.add_get("/api/avatar/{slug}", handle_public_avatar)
 
     app.router.add_get("/admin", handle_admin_page)
     app.router.add_get("/admin/", handle_admin_page)
