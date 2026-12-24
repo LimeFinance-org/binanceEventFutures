@@ -183,6 +183,7 @@ async def run_1s_paper_trader(
     payout = PAYOUT_BY_HORIZON.get(horizon_sec // 60, 0.80)
     trades_csv = OUT_DIR / "shadow_1s_paper_trades.csv"
     summary_json = OUT_DIR / "shadow_1s_live_summary.json"
+    live_state_json = OUT_DIR / "shadow_1s_live_state.json"
 
     if not trades_csv.exists():
         with open(trades_csv, "w", newline="", encoding="utf-8") as f:
@@ -271,8 +272,50 @@ async def run_1s_paper_trader(
         os.replace(tmp, summary_json)
 
     start_sec = int(time.time())
+    clock_offset_sec = 0.0
     connector = aiohttp.TCPConnector(limit=64, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as session:
+        try:
+            t0 = time.time()
+            async with session.get("https://fapi.binance.com/fapi/v1/time", proxy=proxy, timeout=aiohttp.ClientTimeout(total=6)) as r:
+                if r.status == 200:
+                    js = await r.json()
+                    clock_offset_sec = 0.5 * (t0 + time.time()) - float(js["serverTime"]) / 1000.0
+                    print(f"  Clock Sync : Local - Binance offset = {clock_offset_sec:+.2f}s (compensated for live dashboard)", flush=True)
+        except Exception:
+            pass
+
+        def write_live_state(cur_sec: int, row: dict):
+            try:
+                srv_sec = int(round(cur_sec - clock_offset_sec))
+                pend_out = []
+                for tr in pending:
+                    pend_out.append({
+                        "id": tr.get("order_id", ""),
+                        "symbol": tr["symbol"],
+                        "horizon_m": horizon_sec // 60,
+                        "direction": tr["direction"],
+                        "stake": base_stake,
+                        "entry_ts": int(round(tr["entry_sec"] - clock_offset_sec)),
+                        "settle_ts": int(round(tr["settle_sec"] - clock_offset_sec)),
+                        "entry_px": float(tr["ep_0s"]),
+                        "score": round(float(tr["score"]), 4),
+                        "lead_bps": round(float(tr["lead_bps"]), 2),
+                    })
+                payload = {
+                    "updated_ts": srv_sec,
+                    "btc_idx": float(row["btc_idx"]) if np.isfinite(row.get("btc_idx", np.nan)) else None,
+                    "eth_idx": float(row["eth_idx"]) if np.isfinite(row.get("eth_idx", np.nan)) else None,
+                    "btc_n_const_live": int(row.get("btc_n_const_live", 0)),
+                    "eth_n_const_live": int(row.get("eth_n_const_live", 0)),
+                    "pending": pend_out,
+                }
+                tmp = live_state_json.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(payload), encoding="utf-8")
+                os.replace(tmp, live_state_json)
+            except Exception:
+                pass
+
         tasks = [
             asyncio.create_task(ws_binance_futures_market(session, state, proxy)),
             asyncio.create_task(ws_binance_spot(session, state, proxy)),
@@ -286,10 +329,11 @@ async def run_1s_paper_trader(
             asyncio.create_task(poll_mexc_bbo(session, state, proxy)),
         ]
 
-        # Wait up to 8s for initial WS quotes to arrive before opening trades
+        # Wait up to 6s for initial WS quotes to arrive before opening trades
         await asyncio.sleep(6.0)
         last_sec = int(time.time())
         last_hb = time.time()
+        last_state_write = 0.0
 
         try:
             while True:
@@ -356,6 +400,8 @@ async def run_1s_paper_trader(
                                     flush=True,
                                 )
                                 write_summary(cur_sec)
+                                write_live_state(cur_sec, row)
+                                last_state_write = now
 
                     # Fill +1s and +2s entry prices and settle matured trades at cur_sec >= settle_sec + 2
                     still_pending = []
@@ -420,6 +466,11 @@ async def run_1s_paper_trader(
                     pending = still_pending
                     if settled_any:
                         write_summary(cur_sec)
+                        write_live_state(cur_sec, row)
+                        last_state_write = now
+                    elif now - last_state_write >= 4.0:
+                        write_live_state(cur_sec, row)
+                        last_state_write = now
 
                     if now - last_hb >= 60.0:
                         last_hb = now

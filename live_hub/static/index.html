@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LimeEvent Live · 币安事件合约多账户实盘监控 | LimeFinance</title>
+<link rel="icon" type="image/png" href="/logo.png">
+<style>
+*{margin:0;padding:0;box-sizing:border-box;-webkit-font-smoothing:antialiased}
+:root{
+  --lime:#1cbf61;--green:#00d68f;--green-soft:rgba(0,214,143,.14);--green-b:rgba(0,214,143,.32);
+  --red:#ff3b5c;--red-soft:rgba(255,59,92,.14);--red-b:rgba(255,59,92,.32);
+  --bg:#050706;--card:rgba(14,18,16,.78);--bdr:rgba(255,255,255,.09);
+  --txt:#fff;--txt2:rgba(255,255,255,.72);--txt3:rgba(255,255,255,.48);
+}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
+  color:var(--txt);background:var(--bg);min-height:100vh;overflow-x:hidden;
+  background-image:
+    radial-gradient(ellipse 70% 50% at 50% 0%, rgba(28,191,97,.14), transparent 70%),
+    radial-gradient(ellipse 45% 40% at 90% 18%, rgba(45,212,191,.08), transparent 60%);
+}
+.wrap{max-width:1240px;margin:0 auto;padding:0 18px 48px}
+header{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  min-height:66px;padding:10px 0;border-bottom:1px solid var(--bdr);margin-bottom:20px;
+}
+.brand{display:flex;align-items:center;gap:8px;text-decoration:none;color:#fff;font-weight:800;font-size:18px;white-space:nowrap}
+.brand img{width:30px;height:30px;object-fit:contain;filter:drop-shadow(0 0 10px rgba(34,197,94,.4))}
+.brand .accent{color:#22c55e}
+.pill-live{font-size:11px;font-weight:800;padding:3px 9px;border-radius:999px;background:rgba(34,197,94,.16);color:#4ade80;border:1px solid rgba(34,197,94,.35);white-space:nowrap}
+.nav-links{display:flex;align-items:center;gap:14px;font-size:13px;font-weight:600;white-space:nowrap}
+.nav-links a{color:var(--txt3);text-decoration:none;transition:color .2s}
+.nav-links a:hover,.nav-links a.active{color:var(--lime)}
+
+/* Account Switcher */
+.acc-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:18px}
+.acc-pill{
+  display:inline-flex;align-items:center;gap:8px;padding:9px 15px;border-radius:999px;
+  background:rgba(255,255,255,.04);border:1px solid var(--bdr);color:var(--txt2);
+  font-size:13px;font-weight:700;cursor:pointer;transition:all .2s;
+}
+.acc-pill:hover{border-color:rgba(34,197,94,.45);color:#fff}
+.acc-pill.active{background:rgba(28,191,97,.16);border-color:rgba(34,197,94,.55);color:#4ade80;box-shadow:0 0 20px rgba(28,191,97,.18)}
+.acc-pill .strat{font-size:10.5px;padding:2px 6px;border-radius:999px;background:rgba(255,255,255,.08);color:var(--txt2)}
+.acc-pill.active .strat{background:rgba(34,197,94,.22);color:#86efac}
+
+/* KPI Grid */
+.kpi-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:18px}
+.kpi{
+  background:var(--card);border:1px solid var(--bdr);border-radius:16px;padding:16px 18px;
+  backdrop-filter:blur(14px);
+}
+.kpi-top{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12px;color:var(--txt3);margin-bottom:8px;font-weight:600}
+.kpi-val{font-size:24px;font-weight:800;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}
+.kpi-sub{font-size:11.5px;color:var(--txt3);margin-top:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.pos{color:var(--green)}.neg{color:var(--red)}
+
+/* Chart */
+.panel{background:var(--card);border:1px solid var(--bdr);border-radius:16px;padding:16px 18px;margin-bottom:18px;backdrop-filter:blur(14px)}
+.panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.panel-title{font-size:15px;font-weight:700;display:flex;align-items:center;gap:8px}
+.count-tag{font-size:11.5px;padding:2px 8px;border-radius:999px;background:rgba(34,197,94,.16);color:#4ade80;font-weight:700}
+#equitySvg{width:100%;height:auto;display:block}
+
+/* Ongoing Cards */
+.ongoing-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:12px}
+.ong-card{
+  background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.1);border-radius:14px;padding:14px 16px;
+}
+.ong-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+.sym{font-weight:800;font-size:15px;display:flex;align-items:center;gap:6px}
+.dir{font-size:11px;font-weight:800;padding:2px 7px;border-radius:6px}
+.dir.LONG{background:var(--green-soft);color:var(--green);border:1px solid var(--green-b)}
+.dir.SHORT{background:var(--red-soft);color:var(--red);border:1px solid var(--red-b)}
+.src-tag{font-size:10.5px;font-weight:700;padding:2px 6px;border-radius:6px;background:rgba(56,189,248,.14);color:#7dd3fc}
+.src-tag.manual{background:rgba(255,255,255,.08);color:var(--txt2)}
+.timer{font-family:ui-monospace,monospace;font-size:16px;font-weight:800;color:#4ade80}
+.ong-meta{display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:12px;color:var(--txt3)}
+.ong-meta strong{display:block;color:#fff;font-family:ui-monospace,monospace;font-size:13px;margin-top:2px}
+.empty-box{text-align:center;padding:26px 14px;color:var(--txt3);font-size:13px}
+
+/* Filter + Toggle */
+.controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.seg{display:inline-flex;background:rgba(255,255,255,.05);border:1px solid var(--bdr);border-radius:999px;padding:2px}
+.seg button{
+  border:0;background:transparent;color:var(--txt3);padding:5px 11px;border-radius:999px;
+  font-size:12px;font-weight:700;cursor:pointer;
+}
+.seg button.active{background:rgba(34,197,94,.2);color:#4ade80}
+
+/* Settled Table & Cards */
+.tbl{width:100%;border-collapse:collapse;font-size:13px}
+.tbl th,.tbl td{padding:11px 10px;text-align:left;border-bottom:1px solid rgba(255,255,255,.06);white-space:nowrap}
+.tbl th{font-size:11.5px;color:var(--txt3);font-weight:600}
+.tbl tr.win-row{background:rgba(0,214,143,.065)}
+.tbl tr.loss-row{background:rgba(255,255,255,.02)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}
+.stamp{
+  display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;
+  font-size:11px;font-weight:900;margin-right:5px;vertical-align:middle;
+}
+.stamp.win{background:rgba(0,214,143,.2);color:#00d68f;border:1px solid rgba(0,214,143,.45)}
+.stamp.loss{background:rgba(255,59,92,.18);color:#ff3b5c;border:1px solid rgba(255,59,92,.4)}
+
+.cards-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:10px}
+.ord-card{border-radius:14px;padding:13px 15px;border:1px solid var(--bdr)}
+.ord-card.win{background:rgba(0,214,143,.09);border-color:rgba(0,214,143,.26)}
+.ord-card.loss{background:rgba(255,255,255,.035);border-color:rgba(255,255,255,.09)}
+.ord-card-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+.ord-card-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px;font-size:12px;color:var(--txt3)}
+.ord-card-grid strong{color:#fff;font-family:ui-monospace,monospace}
+
+@media (max-width:960px){.kpi-grid{grid-template-columns:repeat(2,1fr)}}
+@media (max-width:640px){
+  .wrap{padding:0 12px 36px}
+  .brand{font-size:16px;gap:7px}
+  .brand img{width:26px;height:26px}
+  .pill-live{font-size:10px;padding:2px 7px}
+  .nav-links{gap:10px;font-size:12px}
+  .kpi-val{font-size:19px}
+  .tbl{font-size:11.5px}
+  .tbl th,.tbl td{padding:8px 5px}
+  .tbl th:nth-child(3),.tbl td:nth-child(3),
+  .tbl th:nth-child(5),.tbl td:nth-child(5),
+  .tbl th:nth-child(6),.tbl td:nth-child(6),
+  .tbl th:nth-child(8),.tbl td:nth-child(8){display:none}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <a class="brand" href="/">
+      <img src="/logo.png" alt="LimeFinance">
+      <span>Lime<span class="accent">Event</span></span>
+      <span class="pill-live">多账户实盘</span>
+    </a>
+    <nav class="nav-links">
+      <a href="https://www.limefinance.org/" target="_blank" rel="noopener">Home</a>
+      <a href="https://www.limefinance.org/live" target="_blank" rel="noopener">Live</a>
+      <a href="/" class="active">Event</a>
+      <a href="/admin">Admin</a>
+    </nav>
+  </header>
+
+  <div class="acc-bar" id="accBar"></div>
+
+  <div class="kpi-grid" id="kpiGrid"></div>
+
+  <div class="panel" id="chartPanel" style="display:none">
+    <div class="panel-head">
+      <div class="panel-title">事件合约盈亏趋势</div>
+      <div class="mono" id="chartSummary" style="font-size:13px;font-weight:700"></div>
+    </div>
+    <svg id="equitySvg" viewBox="0 0 800 190" preserveAspectRatio="xMidYMid meet"></svg>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <div class="panel-title">进行中订单 <span class="count-tag" id="ongCount">0</span></div>
+      <div class="mono" id="mktLine" style="font-size:12px;color:var(--txt3)"></div>
+    </div>
+    <div id="ongoingWrap"></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <div class="panel-title">历史已结算订单 <span class="count-tag" id="setCount">0</span></div>
+      <div class="controls">
+        <div class="seg" id="symFilter">
+          <button class="active" data-v="ALL">全部币种</button>
+          <button data-v="BTCUSDT">BTC</button>
+          <button data-v="ETHUSDT">ETH</button>
+        </div>
+        <div class="seg" id="dirFilter">
+          <button class="active" data-v="ALL">全部方向</button>
+          <button data-v="LONG">看涨</button>
+          <button data-v="SHORT">看跌</button>
+        </div>
+        <div class="seg" id="viewSwitch">
+          <button class="active" data-v="list">列表</button>
+          <button data-v="card">卡片</button>
+        </div>
+      </div>
+    </div>
+    <div id="settledWrap"></div>
+  </div>
+</div>
+
+<script>
+let stateData = null;
+let selectedSlug = new URLSearchParams(location.search).get('account') || new URLSearchParams(location.search).get('user') || '';
+let symF = 'ALL', dirF = 'ALL';
+let viewMode = window.innerWidth < 680 ? 'card' : 'list';
+
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function fmtTs(ts){
+  if(!ts) return '—';
+  const d = new Date((Number(ts)+8*3600)*1000);
+  const p = n => String(n).padStart(2,'0');
+  return `${p(d.getUTCMonth()+1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+}
+function fmtPx(px, sym){
+  if(px == null) return '—';
+  return Number(px).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2});
+}
+function srcLabel(s){
+  if(s === 'bot_v7') return '<span class="src-tag">V7 机器</span>';
+  if(s === 'bot_1s' || s === 'bot') return '<span class="src-tag">1s 机器</span>';
+  return '<span class="src-tag manual">手动</span>';
+}
+
+document.querySelectorAll('#viewSwitch button').forEach(b => b.classList.toggle('active', b.dataset.v === viewMode));
+document.getElementById('symFilter').addEventListener('click', e => {
+  const b = e.target.closest('button'); if(!b) return;
+  symF = b.dataset.v;
+  document.querySelectorAll('#symFilter button').forEach(x => x.classList.toggle('active', x===b));
+  renderSettled();
+});
+document.getElementById('dirFilter').addEventListener('click', e => {
+  const b = e.target.closest('button'); if(!b) return;
+  dirF = b.dataset.v;
+  document.querySelectorAll('#dirFilter button').forEach(x => x.classList.toggle('active', x===b));
+  renderSettled();
+});
+document.getElementById('viewSwitch').addEventListener('click', e => {
+  const b = e.target.closest('button'); if(!b) return;
+  viewMode = b.dataset.v;
+  document.querySelectorAll('#viewSwitch button').forEach(x => x.classList.toggle('active', x===b));
+  renderSettled();
+});
+
+function switchAccount(slug){
+  selectedSlug = slug;
+  const u = new URL(location.href);
+  u.searchParams.set('account', slug);
+  history.replaceState(null, '', u.toString());
+  fetchState();
+}
+
+async function fetchState(){
+  try{
+    const qs = selectedSlug ? ('?account=' + encodeURIComponent(selectedSlug)) : '';
+    const r = await fetch('/api/state' + qs, {cache:'no-store'});
+    const j = await r.json();
+    if(!j.ok) return;
+    stateData = j;
+    if(j.selected) selectedSlug = j.selected;
+    renderAll();
+  }catch(e){}
+}
+
+function renderAll(){
+  const d = stateData;
+  if(!d) return;
+  const accs = d.accounts || [];
+  const bar = document.getElementById('accBar');
+  if(!accs.length){
+    bar.innerHTML = '<div style="color:var(--txt3);font-size:13px">暂无可见账户，请前往 <a href="/admin" style="color:#4ade80">Admin</a> 添加实盘账户。</div>';
+    document.getElementById('kpiGrid').innerHTML = '';
+    document.getElementById('ongoingWrap').innerHTML = '<div class="empty-box">暂无数据</div>';
+    document.getElementById('settledWrap').innerHTML = '<div class="empty-box">暂无数据</div>';
+    return;
+  }
+  bar.innerHTML = accs.map(a => `
+    <button class="acc-pill${a.slug===selectedSlug?' active':''}" onclick="switchAccount('${esc(a.slug)}')">
+      <span>${esc(a.name)}</span>
+      <span class="strat">${esc(a.strategy_label)}</span>
+      <span class="mono" style="font-size:11.5px;opacity:.85">${Number(a.effective_balance_usdt||0).toFixed(1)}U</span>
+    </button>
+  `).join('');
+
+  const acc = d.account || accs[0];
+  const st = d.stats || {};
+  const mkt = d.market || {};
+  const initBal = Number(acc.initial_balance || 0);
+  const effBal = Number(acc.effective_balance_usdt || 0);
+  const pnl = Number(st.pnl || 0);
+  const roi = Number(st.roi_pct || 0);
+  const pnlCls = pnl >= 0 ? 'pos' : 'neg';
+  const roiCls = roi >= 0 ? 'pos' : 'neg';
+  const streak = st.streak || {};
+
+  document.getElementById('kpiGrid').innerHTML = `
+    <div class="kpi">
+      <div class="kpi-top"><span>U 本位账户余额</span><span>初始 ${initBal.toFixed(2)} U</span></div>
+      <div class="kpi-val">${effBal.toFixed(2)} <span style="font-size:12px;color:var(--txt3)">USDT</span></div>
+      <div class="kpi-sub">可用 ${Number(acc.available_usdt||0).toFixed(2)} U · 每单 ${Number(acc.order_amount||5).toFixed(0)} U</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-top"><span>整体胜率</span><span>${st.wins||0} 胜 / ${st.losses||0} 负</span></div>
+      <div class="kpi-val ${Number(st.win_rate_pct||0)>=55.56?'pos':'neg'}">${Number(st.win_rate_pct||0).toFixed(2)}%</div>
+      <div class="kpi-sub">最大连胜 ${streak.max_win||0} · 最大连败 ${streak.max_loss||0}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-top"><span>已实现盈亏</span><span class="${roiCls}">${roi>=0?'+':''}${roi.toFixed(2)}%</span></div>
+      <div class="kpi-val ${pnlCls}">${pnl>=0?'+':''}${pnl.toFixed(2)} <span style="font-size:12px;color:var(--txt3)">U</span></div>
+      <div class="kpi-sub">最大回撤 -${Number(st.max_dd||0).toFixed(2)} U</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-top"><span>BTC / ETH 胜率</span><span>分币种</span></div>
+      <div class="kpi-val" style="font-size:20px">${Number(st.btc?.wr||0).toFixed(1)}% / ${Number(st.eth?.wr||0).toFixed(1)}%</div>
+      <div class="kpi-sub">BTC ${st.btc?.n||0} 单 · ETH ${st.eth?.n||0} 单</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-top"><span>运行策略</span><span>${acc.enabled?'自动实盘':'已暂停'}</span></div>
+      <div class="kpi-val" style="font-size:20px">${esc(acc.strategy_label)}</div>
+      <div class="kpi-sub">V7:${acc.v7_enabled?'开':'关'} · 1s:${acc.shadow_1s_enabled?(acc.shadow_1s_unlocked?'已解锁':'待解锁'):'关'}</div>
+    </div>
+  `;
+
+  document.getElementById('mktLine').textContent =
+    `BTC $${fmtPx(mkt.btc_idx)} · ETH $${fmtPx(mkt.eth_idx)} · ${mkt.btc_n_live||0}/8 成分所`;
+
+  renderChart(d.balance_history || [], initBal, pnl, roi);
+  renderOngoing();
+  renderSettled();
+}
+
+function renderChart(hist, initBal, eventPnl, eventRoi){
+  const panel = document.getElementById('chartPanel');
+  if(!hist || hist.length < 2){ panel.style.display = 'none'; return; }
+  panel.style.display = 'block';
+  const W=800, H=190, PL=54, PR=14, PT=18, PB=26;
+  const pw=W-PL-PR, ph=H-PT-PB;
+  const vals = hist.map(x => Number(x.balance||0));
+  const base = initBal > 0 ? initBal : 0;
+  const lo = Math.min(...vals, base) * 0.995;
+  const hi = Math.max(...vals, base) * 1.005;
+  const rng = Math.max(hi - lo, 0.5);
+  const xs = vals.map((_, i) => PL + (i / (vals.length - 1)) * pw);
+  const ys = vals.map(v => PT + ph - ((v - lo) / rng) * ph);
+  const baseY = PT + ph - ((base - lo) / rng) * ph;
+  const path = xs.map((x, i) => `${i===0?'M':'L'}${x.toFixed(1)},${ys[i].toFixed(1)}`).join(' ');
+  const area = `${path} L${xs[xs.length-1].toFixed(1)},${(PT+ph).toFixed(1)} L${xs[0].toFixed(1)},${(PT+ph).toFixed(1)} Z`;
+  const diff = Number(eventPnl || 0);
+  const up = diff >= 0;
+  const col = up ? '#00d68f' : '#ff3b5c';
+  const pct = initBal > 0 ? (diff / initBal * 100) : Number(eventRoi || 0);
+  const sumEl = document.getElementById('chartSummary');
+  sumEl.className = 'mono ' + (diff >= 0 ? 'pos' : 'neg');
+  sumEl.textContent = `${diff>=0?'+':''}${diff.toFixed(2)} USDT (${pct>=0?'+':''}${pct.toFixed(2)}%)`;
+
+  document.getElementById('equitySvg').innerHTML = `
+    <defs><linearGradient id="eqG" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="${col}" stop-opacity=".28"/><stop offset="100%" stop-color="${col}" stop-opacity="0"/>
+    </linearGradient></defs>
+    <line x1="${PL}" x2="${W-PR}" y1="${baseY.toFixed(1)}" y2="${baseY.toFixed(1)}" stroke="rgba(255,255,255,.22)" stroke-dasharray="4 4"/>
+    <text x="${PL-6}" y="${(PT+8).toFixed(1)}" text-anchor="end" fill="#8fa399" font-size="10">${hi.toFixed(1)}</text>
+    <text x="${PL-6}" y="${(PT+ph).toFixed(1)}" text-anchor="end" fill="#8fa399" font-size="10">${lo.toFixed(1)}</text>
+    <path d="${area}" fill="url(#eqG)"/>
+    <path d="${path}" fill="none" stroke="${col}" stroke-width="2.2" stroke-linecap="round"/>
+    <circle cx="${xs[xs.length-1].toFixed(1)}" cy="${ys[ys.length-1].toFixed(1)}" r="4" fill="#fff" stroke="${col}" stroke-width="2.5"/>
+    <text x="${PL}" y="${H-6}" fill="#8fa399" font-size="10">${esc((hist[0].time||'').slice(5,16))}</text>
+    <text x="${W-PR}" y="${H-6}" text-anchor="end" fill="#8fa399" font-size="10">${esc((hist[hist.length-1].time||'').slice(5,16))}</text>
+  `;
+}
+
+function renderOngoing(){
+  const d = stateData;
+  if(!d) return;
+  const rows = d.ongoing || [];
+  const mkt = d.market || {};
+  document.getElementById('ongCount').textContent = rows.length;
+  const wrap = document.getElementById('ongoingWrap');
+  if(!rows.length){
+    wrap.innerHTML = '<div class="empty-box">当前无进行中订单，共享双策略引擎正在实时监控行情…</div>';
+    return;
+  }
+  const nowSec = Date.now() / 1000;
+  wrap.innerHTML = `<div class="ongoing-grid">${rows.map(o => {
+    const left = Math.max(0, Math.round((o.expire_ts||0) - nowSec));
+    const mm = String(Math.floor(left/60)).padStart(2,'0');
+    const ss = String(left%60).padStart(2,'0');
+    const curPx = o.symbol === 'BTCUSDT' ? mkt.btc_idx : mkt.eth_idx;
+    const openPx = o.open_price;
+    let floating = '—', flCls = '';
+    if(curPx && openPx){
+      const winNow = o.direction === 'LONG' ? (curPx > openPx) : (curPx < openPx);
+      const bp = ((curPx - openPx) / openPx * 10000);
+      floating = `${winNow?'领先':'落后'} (${bp>=0?'+':''}${bp.toFixed(1)} bp)`;
+      flCls = winNow ? 'pos' : 'neg';
+    }
+    return `<div class="ong-card">
+      <div class="ong-head">
+        <div class="sym">${esc(o.symbol)} <span class="dir ${esc(o.direction)}">${o.direction==='LONG'?'看涨':'看跌'}</span> ${srcLabel(o.source)}</div>
+        <div class="timer">${mm}:${ss}</div>
+      </div>
+      <div class="ong-meta">
+        <div>开仓指数价<strong>${fmtPx(openPx, o.symbol)}</strong></div>
+        <div>实时指数价<strong class="${flCls}">${fmtPx(curPx, o.symbol)}</strong></div>
+        <div>投入 / 周期<strong>${Number(o.order_amount||5).toFixed(0)} U · ${o.horizon_m}m</strong></div>
+        <div>当前状态<strong class="${flCls}">${floating}</strong></div>
+      </div>
+    </div>`;
+  }).join('')}</div>`;
+}
+
+function renderSettled(){
+  const d = stateData;
+  if(!d) return;
+  const rows = (d.settled || []).filter(r =>
+    (symF === 'ALL' || r.symbol === symF) && (dirF === 'ALL' || r.direction === dirF)
+  );
+  document.getElementById('setCount').textContent = rows.length;
+  const wrap = document.getElementById('settledWrap');
+  if(!rows.length){
+    wrap.innerHTML = '<div class="empty-box">暂无已结算订单</div>';
+    return;
+  }
+  if(viewMode === 'card'){
+    wrap.innerHTML = `<div class="cards-grid">${rows.map(r => `
+      <div class="ord-card ${r.win?'win':'loss'}">
+        <div class="ord-card-top">
+          <div class="sym">
+            <span class="stamp ${r.win?'win':'loss'}">${r.win?'✓':'✕'}</span>
+            ${esc(r.symbol)} <span class="dir ${esc(r.direction)}">${r.direction==='LONG'?'看涨':'看跌'}</span>
+            ${srcLabel(r.source)}
+          </div>
+          <span class="mono ${r.win?'pos':'neg'}" style="font-weight:800">${r.pnl>=0?'+':''}${Number(r.pnl).toFixed(2)} U</span>
+        </div>
+        <div class="ord-card-grid">
+          <div>时间 <strong>${fmtTs(r.open_ts)}</strong></div>
+          <div>周期/金额 <strong>${r.horizon_m}m · ${Number(r.order_amount).toFixed(0)}U</strong></div>
+          <div>开仓价 <strong>${fmtPx(r.open_price)}</strong></div>
+          <div>结算价 <strong>${fmtPx(r.close_price)}</strong></div>
+          <div>累计盈利 <strong class="${r.cum_pnl>=0?'pos':'neg'}">${r.cum_pnl>=0?'+':''}${Number(r.cum_pnl).toFixed(2)} U</strong></div>
+          <div>累计胜率 <strong>${Number(r.cum_wr_pct).toFixed(1)}%</strong></div>
+        </div>
+      </div>`).join('')}</div>`;
+    return;
+  }
+  wrap.innerHTML = `<table class="tbl">
+    <thead><tr><th>下单时间</th><th>币种</th><th>周期</th><th>方向</th><th>来源</th><th>开仓 -> 结算</th><th>盈亏</th><th>累计盈利 / 胜率</th></tr></thead>
+    <tbody>${rows.map(r => `
+      <tr class="${r.win?'win-row':'loss-row'}">
+        <td class="mono">${fmtTs(r.open_ts)}</td>
+        <td><strong>${esc(r.symbol)}</strong></td>
+        <td class="mono">${r.horizon_m}m</td>
+        <td><span class="dir ${esc(r.direction)}">${r.direction==='LONG'?'看涨':'看跌'}</span></td>
+        <td>${srcLabel(r.source)}</td>
+        <td class="mono">${fmtPx(r.open_price)} → ${fmtPx(r.close_price)}</td>
+        <td class="mono ${r.win?'pos':'neg'}" style="font-weight:800"><span class="stamp ${r.win?'win':'loss'}">${r.win?'✓':'✕'}</span>${r.pnl>=0?'+':''}${Number(r.pnl).toFixed(2)} U</td>
+        <td class="mono"><span class="${r.cum_pnl>=0?'pos':'neg'}">${r.cum_pnl>=0?'+':''}${Number(r.cum_pnl).toFixed(2)}U</span> · ${Number(r.cum_wr_pct).toFixed(1)}%</td>
+      </tr>`).join('')}</tbody>
+  </table>`;
+}
+
+fetchState();
+setInterval(() => { if(!document.hidden) fetchState(); }, 3000);
+setInterval(() => { if(stateData && (stateData.ongoing||[]).length) renderOngoing(); }, 1000);
+</script>
+</body>
+</html>

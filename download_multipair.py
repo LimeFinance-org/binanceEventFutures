@@ -6,8 +6,7 @@ Fast multi-threaded downloader for Multi-Pair Spot/Futures Basket & Mark Open (2
 Saves compact float32 parquet to data/cache/multipair_1m.parquet (~25 MB).
 """
 import sys, time
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, r"C:\Users\baby\Desktop\事件合约\py_event_contract")
 
 import pandas as pd
 from config import CACHE_DIR

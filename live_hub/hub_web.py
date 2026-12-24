@@ -1,0 +1,699 @@
+"""
+LimeEvent Multi-Account Web Server & Admin Panel (`https://event-live.limefinance.org`).
+- Public Read-Only CORS-enabled API (`/api/accounts`, `/api/users`, `/api/state`, `/api/health`)
+  consumed by both the standalone dashboard (`/`) and `https://www.limefinance.org/live`.
+  Strictly ZERO secrets or credentials exposed on any public route.
+- Admin Backend (`/admin` & `/admin/api/*`) protected by the EXACT same Google Authenticator TOTP
+  secret (`ADMIN_TOTP_SECRET`), 12-hour HMAC cookie (`admin_token`), and 8-per-IP / 30-global
+  15-minute login rate limiter as `https://www.limefinance.org/live/admin`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+
+from hub_crypto import (
+    load_admin_totp_secret,
+    make_admin_token,
+    totp_verify,
+    verify_admin_token,
+)
+from hub_store import HubStore
+
+BASE_DIR = Path(os.environ.get("LIME_HUB_DIR", Path(__file__).resolve().parent))
+DB_PATH = BASE_DIR / "data" / "hub.db"
+STATIC_DIR = BASE_DIR / "static"
+ENGINE_CFG_PATH = BASE_DIR / "engine_config.json"
+ADMIN_AUTH_ENV = BASE_DIR / "admin_auth.env"
+GATEWAY_URL = f"http://127.0.0.1:{int(os.environ.get('LIME_HUB_GATEWAY_PORT', '8788'))}"
+HOST = os.environ.get("LIME_HUB_WEB_HOST", "127.0.0.1")
+PORT = int(os.environ.get("LIME_HUB_WEB_PORT", "8787"))
+
+ADMIN_LOGIN_WINDOW_SEC = 900
+ADMIN_LOGIN_PER_IP_LIMIT = 8
+ADMIN_LOGIN_GLOBAL_LIMIT = 30
+
+ALLOWED_CORS_ORIGINS = {
+    "https://www.limefinance.org",
+    "https://limefinance.org",
+    "https://event-live.limefinance.org",
+    "https://event.limefinance.org",
+}
+
+
+def utc8_today_start(now_sec: int) -> int:
+    tz_offset = 8 * 3600
+    return ((now_sec + tz_offset) // 86400) * 86400 - tz_offset
+
+
+def compute_stats(rows: list[dict[str, Any]], initial_balance: float = 0.0) -> tuple[dict[str, Any], dict[int, dict[str, float]]]:
+    wins = losses = ties = 0
+    pnl_sum = 0.0
+    stake_sum = 0.0
+    btc_n = btc_w = eth_n = eth_w = 0
+    long_n = long_w = short_n = short_w = 0
+    v7_n = v7_w = s1_n = s1_w = man_n = man_w = 0
+    cur_streak = 0
+    cur_streak_type = ""
+    max_win_streak = 0
+    max_loss_streak = 0
+    peak = 0.0
+    max_dd = 0.0
+    running = 0.0
+
+    chrono = list(reversed(rows))
+    equity: list[dict[str, Any]] = []
+    cum_by_id: dict[int, dict[str, float]] = {}
+
+    for i, r in enumerate(chrono):
+        res = str(r.get("result") or "").upper()
+        p = float(r.get("pnl") or 0.0)
+        st = float(r.get("order_amount") or 5.0)
+        is_win = res == "ITM"
+        is_tie = res == "TIE"
+
+        if is_win:
+            wins += 1
+        elif is_tie:
+            ties += 1
+        else:
+            losses += 1
+
+        pnl_sum += p
+        stake_sum += st
+        running += p
+        if running > peak:
+            peak = running
+        if peak - running > max_dd:
+            max_dd = peak - running
+
+        denom = wins + losses
+        cum_roi_pct = round((running / initial_balance) * 100.0, 2) if initial_balance > 0 else (round((running / stake_sum) * 100.0, 2) if stake_sum > 0 else 0.0)
+        cum_wr_pct = round((wins / denom) * 100.0, 2) if denom > 0 else 0.0
+        oid = int(r.get("order_id") or r.get("id") or i)
+        cum_by_id[oid] = {
+            "cum_pnl": round(running, 2),
+            "cum_roi_pct": cum_roi_pct,
+            "cum_wr_pct": cum_wr_pct,
+        }
+
+        sym = str(r.get("symbol") or "").upper()
+        if sym == "BTCUSDT":
+            btc_n += 1
+            if is_win:
+                btc_w += 1
+        elif sym == "ETHUSDT":
+            eth_n += 1
+            if is_win:
+                eth_w += 1
+
+        direction = str(r.get("direction") or "").upper()
+        if direction == "LONG":
+            long_n += 1
+            if is_win:
+                long_w += 1
+        else:
+            short_n += 1
+            if is_win:
+                short_w += 1
+
+        src = str(r.get("source") or "account")
+        if src == "bot_v7":
+            v7_n += 1
+            if is_win:
+                v7_w += 1
+        elif src in ("bot_1s", "bot"):
+            s1_n += 1
+            if is_win:
+                s1_w += 1
+        else:
+            man_n += 1
+            if is_win:
+                man_w += 1
+
+        if not is_tie:
+            st_type = "WIN" if is_win else "LOSS"
+            if st_type == cur_streak_type:
+                cur_streak += 1
+            else:
+                cur_streak_type = st_type
+                cur_streak = 1
+            if cur_streak_type == "WIN" and cur_streak > max_win_streak:
+                max_win_streak = cur_streak
+            elif cur_streak_type == "LOSS" and cur_streak > max_loss_streak:
+                max_loss_streak = cur_streak
+
+        equity.append({
+            "n": i + 1,
+            "ts": int(r.get("open_ts") or 0),
+            "sym": sym,
+            "dir": direction,
+            "res": "WIN" if is_win else ("TIE" if is_tie else "LOSS"),
+            "pnl": round(p, 2),
+            "cum": round(running, 2),
+            "balance": round((initial_balance + running) if initial_balance > 0 else running, 2),
+        })
+
+    total = wins + losses + ties
+    denom_all = wins + losses
+    roi_pct = round((pnl_sum / initial_balance) * 100.0, 2) if initial_balance > 0 else (round((pnl_sum / stake_sum) * 100.0, 2) if stake_sum > 0 else 0.0)
+    stats = {
+        "total": total,
+        "wins": wins,
+        "losses": losses,
+        "ties": ties,
+        "win_rate_pct": round((wins / denom_all) * 100.0, 2) if denom_all > 0 else 0.0,
+        "pnl": round(pnl_sum, 2),
+        "stake_sum": round(stake_sum, 2),
+        "roi_pct": roi_pct,
+        "max_dd": round(max_dd, 2),
+        "btc": {"n": btc_n, "wins": btc_w, "wr": round((btc_w / btc_n) * 100.0, 2) if btc_n > 0 else 0.0},
+        "eth": {"n": eth_n, "wins": eth_w, "wr": round((eth_w / eth_n) * 100.0, 2) if eth_n > 0 else 0.0},
+        "long": {"n": long_n, "wins": long_w, "wr": round((long_w / long_n) * 100.0, 2) if long_n > 0 else 0.0},
+        "short": {"n": short_n, "wins": short_w, "wr": round((short_w / short_n) * 100.0, 2) if short_n > 0 else 0.0},
+        "by_strategy": {
+            "v7": {"n": v7_n, "wins": v7_w, "wr": round((v7_w / v7_n) * 100.0, 2) if v7_n > 0 else 0.0},
+            "shadow_1s": {"n": s1_n, "wins": s1_w, "wr": round((s1_w / s1_n) * 100.0, 2) if s1_n > 0 else 0.0},
+            "manual": {"n": man_n, "wins": man_w, "wr": round((man_w / man_n) * 100.0, 2) if man_n > 0 else 0.0},
+        },
+        "streak": {
+            "type": cur_streak_type,
+            "count": cur_streak,
+            "max_win": max_win_streak,
+            "max_loss": max_loss_streak,
+        },
+        "equity": equity,
+    }
+    return stats, cum_by_id
+
+
+def strategy_label(acc: dict[str, Any]) -> str:
+    parts = []
+    if acc.get("v7_enabled"):
+        parts.append("V7.1")
+    if acc.get("shadow_1s_enabled"):
+        parts.append("1s")
+    return " + ".join(parts) if parts else "暂停"
+
+
+def build_public_account_summary(store: HubStore, acc: dict[str, Any]) -> dict[str, Any]:
+    aid = int(acc["id"])
+    rt = store.get_kv(f"acc_state:{aid}", {}) or {}
+    ong = (store.get_kv(f"acc_ongoing:{aid}", {}) or {}).get("rows") or []
+    deployed_at = float(acc.get("deployed_at_ts") or 0.0)
+    settled = store.get_settled_orders(aid, min_open_ts=deployed_at, limit=1000)
+    init_bal = float(acc.get("initial_balance") or 0.0)
+    stats, _ = compute_stats(settled, initial_balance=init_bal)
+    eff_bal = float(rt.get("effective_balance_usdt") or rt.get("wallet_usdt") or 0.0)
+    event_pnl = stats["pnl"]
+    event_equity = round((init_bal + event_pnl) if init_bal > 0 else event_pnl, 2)
+    return {
+        "id": aid,
+        "slug": acc["slug"],
+        "name": acc["name"],
+        "enabled": bool(acc["enabled"]),
+        "visible": bool(acc["visible"]),
+        "initial_balance": init_bal,
+        "order_amount": float(acc["order_amount"]),
+        "v7_enabled": bool(acc["v7_enabled"]),
+        "v7_horizons": acc["v7_horizons"],
+        "shadow_1s_enabled": bool(acc["shadow_1s_enabled"]),
+        "shadow_1s_unlock_balance": float(acc["shadow_1s_unlock_balance"]),
+        "shadow_1s_unlocked": bool(rt.get("shadow_1s_unlocked", False)),
+        "strategy_label": strategy_label(acc),
+        "wallet_usdt": float(rt.get("wallet_usdt") or 0.0),
+        "available_usdt": float(rt.get("available_usdt") or 0.0),
+        "effective_balance_usdt": eff_bal,
+        "event_equity": event_equity,
+        "auth_ok": bool(rt.get("auth_ok", False)),
+        "last_sync_ts": int(rt.get("last_sync_ts") or 0),
+        "ongoing_count": len(ong),
+        "settled_count": stats["total"],
+        "wins": stats["wins"],
+        "losses": stats["losses"],
+        "win_rate_pct": stats["win_rate_pct"],
+        "pnl": event_pnl,
+        "realized_pnl": event_pnl,
+        "roi_pct": stats["roi_pct"],
+        "deployed_at_ts": deployed_at,
+    }
+
+
+def build_public_state(store: HubStore, account_key: str = "") -> dict[str, Any]:
+    now = int(time.time())
+    market = store.get_kv("market", {}) or {}
+    v7_rt = store.get_kv("v7_runtime", {}) or {}
+    visible_accs = store.list_accounts(include_creds=False, only_visible=True)
+    summaries = [build_public_account_summary(store, a) for a in visible_accs]
+
+    if not visible_accs:
+        return {
+            "ok": True,
+            "server_ts": now,
+            "accounts": [],
+            "selected": None,
+            "account": None,
+            "market": market,
+            "v7_runtime": v7_rt,
+            "ongoing": [],
+            "settled": [],
+            "stats": compute_stats([], 0.0)[0],
+            "today_stats": compute_stats([], 0.0)[0],
+            "balance_history": [],
+        }
+
+    # Resolve selected account (default to first visible account)
+    target = None
+    if account_key:
+        for a in visible_accs:
+            if a["slug"] == account_key or a["name"] == account_key or str(a["id"]) == account_key:
+                target = a
+                break
+    if target is None:
+        target = visible_accs[0]
+
+    aid = int(target["id"])
+    deployed_at = float(target.get("deployed_at_ts") or 0.0)
+    rt = store.get_kv(f"acc_state:{aid}", {}) or {}
+    ong_kv = store.get_kv(f"acc_ongoing:{aid}", {}) or {}
+    raw_ongoing = [o for o in (ong_kv.get("rows") or []) if float(o.get("open_ts") or 0) >= deployed_at]
+    settled_rows = store.get_settled_orders(aid, min_open_ts=deployed_at, limit=1000)
+
+    init_bal = float(target.get("initial_balance") or 0.0)
+    stats, cum_by_id = compute_stats(settled_rows, initial_balance=init_bal)
+    today_cut = utc8_today_start(now)
+    today_rows = [r for r in settled_rows if float(r.get("open_ts") or 0) >= today_cut]
+    today_stats, _ = compute_stats(today_rows, initial_balance=init_bal)
+
+    clean_settled = []
+    for r in settled_rows:
+        oid = int(r["order_id"])
+        cum = cum_by_id.get(oid, {})
+        res_u = str(r.get("result") or "").upper()
+        clean_settled.append({
+            "id": oid,
+            "symbol": r["symbol"],
+            "direction": r["direction"],
+            "horizon_m": int(r["horizon_m"]),
+            "order_amount": float(r["order_amount"]),
+            "payout_ratio": float(r["payout_ratio"]),
+            "open_ts": float(r["open_ts"]),
+            "expire_ts": float(r["expire_ts"]),
+            "open_price": r["open_price"],
+            "close_price": r["close_price"],
+            "settlement_amount": r["settlement_amount"],
+            "pnl": float(r["pnl"] or 0.0),
+            "result": res_u,
+            "win": res_u == "ITM",
+            "source": r["source"],
+            "score": r["signal_score"],
+            "lead_bps": r["lead_bps"],
+            "cum_pnl": cum.get("cum_pnl", 0.0),
+            "cum_roi_pct": cum.get("cum_roi_pct", 0.0),
+            "cum_wr_pct": cum.get("cum_wr_pct", 0.0),
+        })
+
+    # Build pure Event Contract equity curve strictly from settled event-contract orders
+    # since deployed_at_ts — completely isolated from regular U-M futures PnL & transfers.
+    base_b = round(init_bal, 2) if init_bal > 0 else 0.0
+    history_series: list[dict[str, Any]] = []
+    if settled_rows:
+        chrono_settled = sorted(
+            settled_rows,
+            key=lambda x: (float(x.get("expire_ts") or x.get("open_ts") or 0.0), int(x.get("order_id") or 0)),
+        )
+        first_pt_ts = int(float(chrono_settled[0].get("expire_ts") or chrono_settled[0].get("open_ts") or now))
+        start_ts = int(deployed_at) if deployed_at > 0 else int(float(chrono_settled[0].get("open_ts") or first_pt_ts))
+        if start_ts > first_pt_ts:
+            start_ts = int(float(chrono_settled[0].get("open_ts") or first_pt_ts))
+        history_series.append({
+            "ts": start_ts,
+            "time": datetime.fromtimestamp(start_ts + 8 * 3600, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            "balance": base_b,
+            "pnl": 0.0,
+            "wallet": base_b,
+        })
+        run_pnl = 0.0
+        for r in chrono_settled:
+            run_pnl += float(r.get("pnl") or 0.0)
+            pt_ts = int(float(r.get("expire_ts") or r.get("open_ts") or start_ts))
+            val = round(base_b + run_pnl, 2)
+            pnl_r = round(run_pnl, 2)
+            if history_series and history_series[-1]["ts"] == pt_ts:
+                history_series[-1]["balance"] = val
+                history_series[-1]["pnl"] = pnl_r
+                history_series[-1]["wallet"] = val
+            else:
+                history_series.append({
+                    "ts": pt_ts,
+                    "time": datetime.fromtimestamp(pt_ts + 8 * 3600, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                    "balance": val,
+                    "pnl": pnl_r,
+                    "wallet": val,
+                })
+        if history_series and now > history_series[-1]["ts"] + 60:
+            last = history_series[-1]
+            history_series.append({
+                "ts": now,
+                "time": datetime.fromtimestamp(now + 8 * 3600, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                "balance": last["balance"],
+                "pnl": last["pnl"],
+                "wallet": last["wallet"],
+            })
+    if len(history_series) > 720:
+        step = (len(history_series) - 1) / 719.0
+        history_series = [history_series[round(i * step)] for i in range(720)]
+
+    selected_summary = next((s for s in summaries if s["id"] == aid), summaries[0])
+    return {
+        "ok": True,
+        "server_ts": now,
+        "accounts": summaries,
+        "selected": selected_summary["slug"],
+        "account": {
+            **selected_summary,
+            "max_open_orders": int(rt.get("max_open_orders") or target.get("max_open_orders") or 5),
+            "actual_daily_loss": float(rt.get("actual_daily_loss") or 0.0),
+            "max_daily_loss": float(rt.get("max_daily_loss") or target.get("max_daily_loss_usdt") or 100.0),
+            "auth_msg": str(rt.get("auth_msg") or ""),
+            "notes": str(target.get("notes") or ""),
+        },
+        "market": market,
+        "v7_runtime": v7_rt,
+        "ongoing": raw_ongoing,
+        "settled": clean_settled,
+        "stats": stats,
+        "today_stats": today_stats,
+        "balance_history": history_series,
+    }
+
+
+def make_app(store: HubStore) -> web.Application:
+    def cors_headers(request: web.Request, *, public: bool = True) -> dict[str, str]:
+        origin = request.headers.get("Origin", "")
+        hdrs = {
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        }
+        if public:
+            hdrs["Access-Control-Allow-Origin"] = origin if origin in ALLOWED_CORS_ORIGINS else "*"
+            hdrs["Access-Control-Allow-Methods"] = "GET, OPTIONS"
+            hdrs["Access-Control-Allow-Headers"] = "Content-Type"
+        return hdrs
+
+    @web.middleware
+    async def cors_middleware(request: web.Request, handler):
+        if request.method == "OPTIONS" and request.path.startswith("/api/"):
+            return web.Response(status=204, headers=cors_headers(request, public=True))
+        resp = await handler(request)
+        if request.path.startswith("/api/"):
+            for k, v in cors_headers(request, public=True).items():
+                resp.headers[k] = v
+        return resp
+
+    def get_totp_secret() -> str:
+        return load_admin_totp_secret(ADMIN_AUTH_ENV)
+
+    def is_admin(request: web.Request) -> bool:
+        secret = get_totp_secret()
+        token = request.cookies.get("admin_token", "")
+        return verify_admin_token(secret, token)
+
+    def client_ip_hash(request: web.Request) -> str:
+        ip = (
+            request.headers.get("CF-Connecting-IP")
+            or request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+            or (request.remote or "unknown")
+        )
+        return hashlib.sha256(ip[:128].encode("utf-8")).hexdigest()
+
+    async def notify_trader_reload() -> None:
+        try:
+            async with aiohttp.ClientSession() as sess:
+                async with sess.post(f"{GATEWAY_URL}/internal/reload", timeout=aiohttp.ClientTimeout(total=3.0)):
+                    pass
+        except Exception:
+            pass
+
+    def load_engine_cfg() -> dict[str, Any]:
+        if ENGINE_CFG_PATH.exists():
+            try:
+                return json.loads(ENGINE_CFG_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return {
+            "global_trading_enabled": True,
+            "v7_engine_enabled": True,
+            "v7_adaptive_daily": 100,
+            "v7_threshold": 0.598,
+            "v7_min_threshold": 0.590,
+            "shadow_1s_engine_enabled": True,
+            "shadow_1s_threshold": 0.70,
+            "shadow_1s_horizon_m": 10,
+            "min_const_live": 5,
+        }
+
+    # ---- Public Routes ----
+
+    async def handle_index(request: web.Request) -> web.Response:
+        p = STATIC_DIR / "index.html"
+        if not p.exists():
+            return web.Response(text="Dashboard UI not installed", status=500)
+        return web.Response(text=p.read_text(encoding="utf-8"), content_type="text/html", charset="utf-8", headers={"Cache-Control": "no-store"})
+
+    async def handle_logo(request: web.Request) -> web.StreamResponse:
+        p = STATIC_DIR / "logo.png"
+        if p.exists():
+            return web.FileResponse(p, headers={"Cache-Control": "public, max-age=86400"})
+        return web.Response(status=404)
+
+    async def handle_health(request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "ts": int(time.time()), "service": "lime-event-hub"})
+
+    async def handle_public_accounts(request: web.Request) -> web.Response:
+        accs = store.list_accounts(include_creds=False, only_visible=True)
+        payload = [build_public_account_summary(store, a) for a in accs]
+        return web.json_response({"ok": True, "server_ts": int(time.time()), "accounts": payload, "users": payload})
+
+    async def handle_public_state(request: web.Request) -> web.Response:
+        acc_key = (request.query.get("account") or request.query.get("user") or "").strip()
+        return web.json_response(build_public_state(store, acc_key))
+
+    # ---- Admin Routes (Same TOTP secret & login flow as Live /admin) ----
+
+    async def handle_admin_page(request: web.Request) -> web.Response:
+        p = STATIC_DIR / "admin.html"
+        if not p.exists():
+            return web.Response(text="Admin UI not installed", status=500)
+        return web.Response(text=p.read_text(encoding="utf-8"), content_type="text/html", charset="utf-8", headers={"Cache-Control": "no-store"})
+
+    async def handle_admin_login(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "请求格式错误"}, status=400)
+        ip_cnt = store.increment_rate_limit("ip:" + client_ip_hash(request), ADMIN_LOGIN_WINDOW_SEC)
+        gl_cnt = store.increment_rate_limit("global:login", ADMIN_LOGIN_WINDOW_SEC)
+        if ip_cnt > ADMIN_LOGIN_PER_IP_LIMIT:
+            return web.json_response({"ok": False, "error": "验证码尝试次数过多，请 15 分钟后再试"}, status=429)
+        if gl_cnt > ADMIN_LOGIN_GLOBAL_LIMIT:
+            return web.json_response({"ok": False, "error": "后台登录尝试过多，已暂停 15 分钟，请稍后再试"}, status=429)
+        secret = get_totp_secret()
+        code = str(body.get("code") or "").strip()
+        if not secret or not totp_verify(secret, code):
+            return web.json_response({"ok": False, "error": "验证码错误"}, status=401)
+        token = make_admin_token(secret)
+        resp = web.json_response({"ok": True})
+        resp.set_cookie(
+            "admin_token",
+            token,
+            max_age=43200,
+            path="/",
+            httponly=True,
+            samesite="Lax",
+            secure=(request.headers.get("X-Forwarded-Proto") == "https" or request.scheme == "https"),
+        )
+        return resp
+
+    async def handle_admin_logout(request: web.Request) -> web.Response:
+        resp = web.json_response({"ok": True})
+        resp.del_cookie("admin_token", path="/")
+        return resp
+
+    async def handle_admin_list_accounts(request: web.Request) -> web.Response:
+        if not is_admin(request):
+            return web.json_response({"error": "未登录"}, status=401)
+        accs = store.list_accounts(include_creds=True)
+        enriched = []
+        for a in accs:
+            aid = int(a["id"])
+            rt = store.get_kv(f"acc_state:{aid}", {}) or {}
+            ong = (store.get_kv(f"acc_ongoing:{aid}", {}) or {}).get("rows") or []
+            settled = store.get_settled_orders(aid, min_open_ts=float(a.get("deployed_at_ts") or 0.0), limit=1000)
+            stats, _ = compute_stats(settled, initial_balance=float(a.get("initial_balance") or 0.0))
+            enriched.append({
+                **a,
+                "runtime": {
+                    "auth_ok": bool(rt.get("auth_ok", False)),
+                    "auth_msg": str(rt.get("auth_msg") or ""),
+                    "wallet_usdt": float(rt.get("wallet_usdt") or 0.0),
+                    "available_usdt": float(rt.get("available_usdt") or 0.0),
+                    "effective_balance_usdt": float(rt.get("effective_balance_usdt") or 0.0),
+                    "shadow_1s_unlocked": bool(rt.get("shadow_1s_unlocked", False)),
+                    "ongoing_count": len(ong),
+                    "last_sync_ts": int(rt.get("last_sync_ts") or 0),
+                },
+                "stats": {
+                    "total": stats["total"],
+                    "wins": stats["wins"],
+                    "losses": stats["losses"],
+                    "win_rate_pct": stats["win_rate_pct"],
+                    "pnl": stats["pnl"],
+                },
+            })
+        return web.json_response({
+            "ok": True,
+            "accounts": enriched,
+            "engine_config": load_engine_cfg(),
+            "market": store.get_kv("market", {}) or {},
+            "v7_runtime": store.get_kv("v7_runtime", {}) or {},
+            "recent_signals": store.get_recent_signals(limit=30),
+        })
+
+    async def handle_admin_upsert_account(request: web.Request) -> web.Response:
+        if not is_admin(request):
+            return web.json_response({"error": "未登录"}, status=401)
+        try:
+            body = await request.json()
+            acc = store.upsert_account(body)
+            await notify_trader_reload()
+            return web.json_response({"ok": True, "account": acc})
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=500)
+
+    async def handle_admin_toggle_account(request: web.Request) -> web.Response:
+        if not is_admin(request):
+            return web.json_response({"error": "未登录"}, status=401)
+        try:
+            body = await request.json()
+            key = body.get("id") or body.get("slug") or body.get("name")
+            field = str(body.get("field") or "enabled")
+            val = body.get("value")
+            acc = store.toggle_account_field(key, field, value=val if val is not None else None)
+            await notify_trader_reload()
+            return web.json_response({"ok": True, "account": acc})
+        except (ValueError, KeyError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    async def handle_admin_reorder(request: web.Request) -> web.Response:
+        if not is_admin(request):
+            return web.json_response({"error": "未登录"}, status=401)
+        try:
+            body = await request.json()
+            store.reorder_accounts(int(body["from"]), int(body["to"]))
+            await notify_trader_reload()
+            return web.json_response({"ok": True})
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    async def handle_admin_delete(request: web.Request) -> web.Response:
+        if not is_admin(request):
+            return web.json_response({"error": "未登录"}, status=401)
+        try:
+            body = await request.json()
+            key = body.get("id") or body.get("slug") or body.get("name")
+            ok = store.delete_account(key)
+            await notify_trader_reload()
+            return web.json_response({"ok": ok})
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    async def handle_admin_reset_start(request: web.Request) -> web.Response:
+        if not is_admin(request):
+            return web.json_response({"error": "未登录"}, status=401)
+        try:
+            body = await request.json()
+            key = body.get("id") or body.get("slug") or body.get("name")
+            acc = store.reset_account_start(key)
+            await notify_trader_reload()
+            return web.json_response({"ok": True, "account": acc})
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    async def handle_admin_test_creds(request: web.Request) -> web.Response:
+        if not is_admin(request):
+            return web.json_response({"error": "未登录"}, status=401)
+        try:
+            body = await request.json()
+            async with aiohttp.ClientSession() as sess:
+                async with sess.post(f"{GATEWAY_URL}/internal/test-creds", json=body, timeout=aiohttp.ClientTimeout(total=12.0)) as r:
+                    data = await r.json()
+                    return web.json_response(data, status=r.status)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=502)
+
+    async def handle_admin_engine_config(request: web.Request) -> web.Response:
+        if not is_admin(request):
+            return web.json_response({"error": "未登录"}, status=401)
+        try:
+            body = await request.json()
+            cfg = load_engine_cfg()
+            for k in ("global_trading_enabled", "v7_engine_enabled", "shadow_1s_engine_enabled"):
+                if k in body:
+                    cfg[k] = bool(body[k])
+            for k in ("v7_adaptive_daily", "shadow_1s_horizon_m", "min_const_live"):
+                if k in body:
+                    cfg[k] = int(body[k])
+            for k in ("v7_threshold", "v7_min_threshold", "shadow_1s_threshold"):
+                if k in body:
+                    cfg[k] = float(body[k])
+            ENGINE_CFG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            await notify_trader_reload()
+            return web.json_response({"ok": True, "engine_config": cfg})
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    app = web.Application(middlewares=[cors_middleware])
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/logo.png", handle_logo)
+    app.router.add_get("/favicon.ico", handle_logo)
+    app.router.add_get("/api/health", handle_health)
+    app.router.add_get("/api/accounts", handle_public_accounts)
+    app.router.add_get("/api/users", handle_public_accounts)
+    app.router.add_get("/api/state", handle_public_state)
+
+    app.router.add_get("/admin", handle_admin_page)
+    app.router.add_get("/admin/", handle_admin_page)
+    app.router.add_post("/admin/api/login", handle_admin_login)
+    app.router.add_post("/admin/api/logout", handle_admin_logout)
+    app.router.add_get("/admin/api/accounts", handle_admin_list_accounts)
+    app.router.add_post("/admin/api/accounts", handle_admin_upsert_account)
+    app.router.add_post("/admin/api/accounts/toggle", handle_admin_toggle_account)
+    app.router.add_post("/admin/api/accounts/reorder", handle_admin_reorder)
+    app.router.add_post("/admin/api/accounts/delete", handle_admin_delete)
+    app.router.add_post("/admin/api/accounts/reset-start", handle_admin_reset_start)
+    app.router.add_post("/admin/api/test-creds", handle_admin_test_creds)
+    app.router.add_post("/admin/api/engine-config", handle_admin_engine_config)
+    return app
+
+
+def main() -> None:
+    store = HubStore(DB_PATH)
+    app = make_app(store)
+    print(f"LimeEvent Multi-Account Web & Admin listening on http://{HOST}:{PORT}", flush=True)
+    web.run_app(app, host=HOST, port=PORT, access_log=None)
+
+
+if __name__ == "__main__":
+    main()

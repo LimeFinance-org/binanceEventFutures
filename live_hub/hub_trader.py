@@ -1,0 +1,1093 @@
+"""
+LimeEvent Multi-Account Zero-Delay Parallel Execution Hub & Shared 1s Shadow Engine.
+
+Architecture:
+  - Single shared 8-constituent + @markPrice@1s WebSocket feed (`feeds_1s.py`) running 24/7.
+  - Continuous 1s Shadow-Index physics signal detector (`bot_1s`) in-process.
+  - Loopback zero-delay signal gateway (`http://127.0.0.1:8788/internal/signal`) receiving
+    signals from the shared V7 6-Family engine (`hub_v7_engine.py`).
+  - Multi-Account Runtime Pool (`AccountRuntime` per configured account in `hub.db`):
+      * Hot-reloaded instantaneously via `/internal/reload` whenever the Admin panel changes
+        credentials, switches, stake, or strategy selections — zero service restart needed.
+      * Every account keeps warm keep-alive TLS connections to www.binance.com (~22ms RTT).
+      * When ANY signal fires (V7 or 1s Shadow), ALL eligible accounts execute concurrently via
+        `asyncio.gather(*tasks, return_exceptions=True)` on the exact same event-loop tick —
+        strictly ZERO sequential delay between accounts!
+      * Each account has completely independent risk limits, cooldown timers, balance checks,
+        capital unlock gates (`shadow_1s_unlock_balance`), and 5-order cap.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import json
+import os
+import time
+from collections import deque
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+import numpy as np
+
+from binance_event_client import AuthExpiredError, BinanceApiError, BinanceEventClient
+from feeds_1s import (
+    OnlineAssetTracker,
+    Shadow1sFeedState,
+    load_warmup_jsonl,
+    poll_mexc_bbo,
+    save_warmup_jsonl,
+    utc_str,
+    ws_binance_futures_mark,
+    ws_binance_spot,
+    ws_bitget,
+    ws_bybit,
+    ws_coinbase,
+    ws_gateio,
+    ws_kucoin,
+    ws_okx,
+)
+from hub_crypto import normalize_credentials
+from hub_store import HubStore
+
+BASE_DIR = Path(os.environ.get("LIME_HUB_DIR", Path(__file__).resolve().parent))
+DATA_DIR = BASE_DIR / "data"
+LOG_DIR = DATA_DIR / "logs"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = DATA_DIR / "hub.db"
+WARMUP_PATH = DATA_DIR / "warmup_1s.jsonl"
+ENGINE_CFG_PATH = BASE_DIR / "engine_config.json"
+TG_ALERT_ENV_PATH = BASE_DIR / "telegram_alert.env"
+GATEWAY_HOST = "127.0.0.1"
+GATEWAY_PORT = int(os.environ.get("LIME_HUB_GATEWAY_PORT", "8788"))
+TZ_CN = timezone(timedelta(hours=8))
+
+
+def cn_str(ts: float | None = None) -> str:
+    t = time.time() if ts is None else float(ts)
+    return datetime.fromtimestamp(t, tz=TZ_CN).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def load_telegram_alert_cfg() -> tuple[str, str, int]:
+    token = os.environ.get("TG_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TG_ALERT_CHAT_ID", "").strip()
+    remind_sec = int(os.environ.get("TG_ALERT_REMIND_SEC", "1800") or "1800")
+    if TG_ALERT_ENV_PATH.exists():
+        try:
+            for raw in TG_ALERT_ENV_PATH.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k, v = k.strip(), v.strip().strip('"').strip("'")
+                if k == "TG_BOT_TOKEN" and v:
+                    token = v
+                elif k == "TG_ALERT_CHAT_ID" and v:
+                    chat_id = v
+                elif k == "TG_ALERT_REMIND_SEC" and v:
+                    try:
+                        remind_sec = max(60, int(v))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    return token, chat_id, remind_sec
+
+
+async def send_telegram_alert(session: aiohttp.ClientSession, text: str) -> bool:
+    token, chat_id, _ = load_telegram_alert_cfg()
+    if not token or not chat_id:
+        return False
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+    try:
+        async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=10.0)) as resp:
+            if resp.status == 200:
+                print(f"[{utc_str(time.time())}] [TG ALERT] Sent to chat_id={chat_id}", flush=True)
+                return True
+            body = await resp.text()
+            print(f"[{utc_str(time.time())}] [TG ALERT WARN] HTTP {resp.status}: {body[:160]}", flush=True)
+            return False
+    except Exception as exc:
+        print(f"[{utc_str(time.time())}] [TG ALERT ERR] {exc}", flush=True)
+        return False
+
+HORIZON_MAP = {
+    10: "TEN_MINUTE",
+    30: "THIRTY_MINUTE",
+    60: "ONE_HOUR",
+    1440: "ONE_DAY",
+}
+
+DEFAULT_ENGINE_CONFIG: dict[str, Any] = {
+    "global_trading_enabled": True,
+    "v7_engine_enabled": True,
+    "v7_adaptive_daily": 100,
+    "v7_threshold": 0.598,
+    "v7_min_threshold": 0.590,
+    "shadow_1s_engine_enabled": True,
+    "shadow_1s_threshold": 0.70,
+    "shadow_1s_horizon_m": 10,
+    "min_const_live": 5,
+}
+
+
+def load_engine_config() -> dict[str, Any]:
+    if not ENGINE_CFG_PATH.exists():
+        cfg = dict(DEFAULT_ENGINE_CONFIG)
+        ENGINE_CFG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        return cfg
+    try:
+        raw = json.loads(ENGINE_CFG_PATH.read_text(encoding="utf-8"))
+        cfg = dict(DEFAULT_ENGINE_CONFIG)
+        cfg.update(raw)
+        return cfg
+    except Exception:
+        return dict(DEFAULT_ENGINE_CONFIG)
+
+
+def append_1s_audit(
+    ts: float,
+    symbol: str,
+    direction: str,
+    sig: dict[str, Any],
+    threshold: float,
+    action: str,
+    detail: str = "",
+) -> None:
+    try:
+        day = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+        p = LOG_DIR / f"shadow_1s_audit_{day}.csv"
+        new_file = not p.exists()
+        with p.open("a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            if new_file:
+                w.writerow([
+                    "time_utc", "symbol", "direction", "idx_price", "score",
+                    "lead_bps", "med_bps", "perp_bps", "sig10_bps", "n_live",
+                    "threshold", "action", "detail",
+                ])
+            w.writerow([
+                utc_str(ts), symbol, direction, f"{sig.get('idx', 0.0):.4f}",
+                f"{sig.get('score', 0.0):+.4f}", f"{sig.get('lead_bps', 0.0):+.2f}",
+                f"{sig.get('med_bps', 0.0):+.2f}", f"{sig.get('perp_bps', 0.0):+.2f}",
+                f"{sig.get('sig10_bps', 0.0):.2f}", int(sig.get("n_live", 0)),
+                f"{threshold:.3f}", action, detail[:240],
+            ])
+    except Exception:
+        pass
+
+
+class AccountRuntime:
+    """Independent per-account runtime holding live balances, open orders, cooldowns, and Binance client."""
+
+    def __init__(self, acc: dict[str, Any], store: HubStore, session: aiohttp.ClientSession):
+        self.store = store
+        self.session = session
+        self.acc: dict[str, Any] = acc
+        self.account_id: int = int(acc["id"])
+        self.slug: str = str(acc["slug"])
+        self.name: str = str(acc["name"])
+        self.client = BinanceEventClient(acc.get("creds") or {}, session)
+        self.trade_lock = asyncio.Lock()
+        self._auth_alert_active: bool = False
+        self._last_auth_alert_ts: float = 0.0
+
+        self.auth_ok: bool = self.client.has_credentials
+        self.auth_msg: str = "initializing" if self.client.has_credentials else "未配置凭证"
+        self.account_state: dict[str, Any] = {
+            "account_id": self.account_id,
+            "slug": self.slug,
+            "name": self.name,
+            "wallet_usdt": 0.0,
+            "available_usdt": 0.0,
+            "margin_usdt": 0.0,
+            "unrealized_profit": 0.0,
+            "effective_balance_usdt": 0.0,
+            "max_open_orders": 5,
+            "max_daily_loss": 200.0,
+            "actual_daily_loss": 0.0,
+            "cooling_end_ts": None,
+            "registered": True,
+            "auth_ok": self.auth_ok,
+            "auth_msg": self.auth_msg,
+            "last_sync_ts": 0,
+        }
+        self.avail_symbols: dict[str, dict[str, Any]] = {}
+        self.ongoing_rows: list[dict[str, Any]] = []
+        self.prev_ongoing_ids: set[int] = set()
+        self.pending_reservations: list[dict[str, Any]] = []
+        self.last_fire_v7: dict[tuple[str, int], float] = {}
+        self.last_fire_1s: dict[str, float] = {}
+        self.full_synced: bool = False
+        self.last_closed_sync: float = 0.0
+        self.last_avail_sync: float = 0.0
+        self.last_hist_min: int = -1
+
+    def update_config(self, acc: dict[str, Any]) -> None:
+        old_tok = (self.acc.get("creds") or {}).get("x_token")
+        new_tok = (acc.get("creds") or {}).get("x_token")
+        self.acc = acc
+        self.slug = str(acc["slug"])
+        self.name = str(acc["name"])
+        self.account_state["slug"] = self.slug
+        self.account_state["name"] = self.name
+        self.client.update_credentials(acc.get("creds") or {})
+        if new_tok and new_tok != old_tok:
+            self.auth_ok = True
+            self.auth_msg = "credential_updated"
+            self.full_synced = False
+            self._last_auth_alert_ts = 0.0
+        elif not new_tok:
+            self.auth_ok = False
+            self.auth_msg = "未配置凭证"
+            self.account_state["auth_ok"] = False
+            self.account_state["auth_msg"] = self.auth_msg
+            self._persist_kv()
+
+    def effective_balance(self) -> float:
+        ongoing_locked = sum(float(x.get("order_amount") or 0.0) for x in self.ongoing_rows)
+        return round(float(self.account_state.get("wallet_usdt") or 0.0) + ongoing_locked, 4)
+
+    def is_shadow_1s_unlocked(self) -> bool:
+        if not bool(self.acc.get("shadow_1s_enabled", False)):
+            return False
+        unlock_thr = float(self.acc.get("shadow_1s_unlock_balance") or 0.0)
+        if unlock_thr <= 0.0:
+            return True
+        return self.effective_balance() > unlock_thr
+
+    def _persist_kv(self) -> None:
+        self.account_state["effective_balance_usdt"] = self.effective_balance()
+        self.account_state["shadow_1s_unlocked"] = self.is_shadow_1s_unlocked()
+        self.store.set_kv(f"acc_state:{self.account_id}", self.account_state)
+
+    async def _notify_auth_expired(self, where: str, err_detail: str, is_reminder: bool = False) -> None:
+        tag = "🔁 凭证仍未恢复提醒" if is_reminder else "⚠️ 事件合约凭证失效告警"
+        run_status = "自动下单中（已暂停下单，等待更新凭证）" if self.acc.get("enabled", True) else "当前已暂停下单"
+        msg = (
+            f"{tag}\n\n"
+            f"账户：{self.name} (/{self.slug})\n"
+            f"状态：{run_status}\n"
+            f"触发接口：{where}\n"
+            f"原因：{err_detail[:220]}\n"
+            f"时间：{cn_str()} (UTC+8)\n\n"
+            f"请前往后台更新币安凭证：\n"
+            f"https://www.limefinance.org/live/admin"
+        )
+        await send_telegram_alert(self.session, msg)
+
+    async def _notify_auth_recovered(self) -> None:
+        eff = self.effective_balance()
+        avail = float(self.account_state.get("available_usdt") or 0.0)
+        msg = (
+            f"✅ 事件合约凭证已恢复正常\n\n"
+            f"账户：{self.name} (/{self.slug})\n"
+            f"当前权益：{eff:.2f} USDT（可用 {avail:.2f} U）\n"
+            f"时间：{cn_str()} (UTC+8)"
+        )
+        await send_telegram_alert(self.session, msg)
+
+    def _handle_api_err(self, where: str, exc: Exception) -> None:
+        now = int(time.time())
+        if isinstance(exc, AuthExpiredError):
+            self.auth_ok = False
+            self.auth_msg = f"凭证已失效 ({exc})"
+            self.account_state["auth_ok"] = False
+            self.account_state["auth_msg"] = self.auth_msg
+            self._persist_kv()
+            print(f"[{utc_str(now)}] [{self.slug}][AUTH ERROR] {where}: {exc}", flush=True)
+            if self.client.has_credentials:
+                _, _, remind_sec = load_telegram_alert_cfg()
+                now_f = time.time()
+                if (not self._auth_alert_active) or ((now_f - self._last_auth_alert_ts) >= remind_sec):
+                    is_rem = self._auth_alert_active
+                    self._auth_alert_active = True
+                    self._last_auth_alert_ts = now_f
+                    asyncio.create_task(self._notify_auth_expired(where, str(exc), is_reminder=is_rem))
+        else:
+            print(f"[{utc_str(now)}] [{self.slug}][API WARN] {where}: {exc}", flush=True)
+
+    async def sync_available_symbols(self) -> None:
+        if not self.client.has_credentials:
+            return
+        try:
+            items = await self.client.get_available_symbols()
+            parsed: dict[str, dict[str, Any]] = {}
+            for it in items:
+                sym = str(it.get("symbolName") or "").upper()
+                ratios: dict[str, dict[str, float]] = {}
+                for r in it.get("symbolRatioList") or []:
+                    inc = str(r.get("timeIncrement") or "")
+                    ratios[inc] = {
+                        "LONG": float(r.get("payoutRatioLong") or 0.80),
+                        "SHORT": float(r.get("payoutRatioShort") or 0.80),
+                    }
+                parsed[sym] = {
+                    "min": float(it.get("minOrderAmount") or 5.0),
+                    "max": float(it.get("maxOrderAmount") or 100.0),
+                    "tick": float(it.get("orderAmountTickSize") or 1.0),
+                    "ratios": ratios,
+                }
+            self.avail_symbols = parsed
+            self.last_avail_sync = time.time()
+        except Exception as exc:
+            self._handle_api_err("available-symbol", exc)
+
+    async def sync_closed_full(self, max_pages: int = 10) -> int:
+        if not self.client.has_credentials:
+            return 0
+        total_upserted = 0
+        try:
+            for page in range(1, max_pages + 1):
+                data = await self.client.get_closed_orders(page=page, rows=50)
+                rows = data.get("rows") or []
+                if not rows:
+                    break
+                total_upserted += self.store.upsert_closed_orders(self.account_id, rows)
+                total = int(data.get("total") or 0)
+                if page * 50 >= total or len(rows) < 50:
+                    break
+            self.full_synced = True
+            self.last_closed_sync = time.time()
+            print(f"[{utc_str(time.time())}] [{self.slug}][SYNC] Full closed sync: {total_upserted} orders", flush=True)
+        except Exception as exc:
+            self._handle_api_err("closed-full", exc)
+        return total_upserted
+
+    async def sync_closed_recent(self) -> None:
+        if not self.client.has_credentials:
+            return
+        try:
+            data = await self.client.get_closed_orders(page=1, rows=30)
+            rows = data.get("rows") or []
+            if rows:
+                self.store.upsert_closed_orders(self.account_id, rows)
+            self.last_closed_sync = time.time()
+        except Exception as exc:
+            self._handle_api_err("closed-recent", exc)
+
+    async def sync_fast(self) -> list[dict[str, Any]]:
+        if not self.client.has_credentials:
+            self.auth_ok = False
+            self.auth_msg = "未配置凭证"
+            self.account_state["auth_ok"] = False
+            self.account_state["auth_msg"] = self.auth_msg
+            self._persist_kv()
+            return []
+        now = int(time.time())
+        try:
+            bal, setting, ong_data = await asyncio.gather(
+                self.client.get_futures_balance("USDT"),
+                self.client.get_user_setting(),
+                self.client.get_ongoing_orders(page=1, rows=20),
+            )
+            self.auth_ok = True
+            self.auth_msg = "ok"
+            if bal:
+                self.account_state["wallet_usdt"] = round(float(bal.get("walletBalance") or 0.0), 4)
+                self.account_state["available_usdt"] = round(float(bal.get("availableBalance") or 0.0), 4)
+                self.account_state["margin_usdt"] = round(float(bal.get("marginBalance") or 0.0), 4)
+                self.account_state["unrealized_profit"] = round(float(bal.get("unrealizedProfit") or 0.0), 4)
+            if setting:
+                self.account_state["max_open_orders"] = int(setting.get("maxOpenOrderCount") or 5)
+                self.account_state["max_daily_loss"] = float(setting.get("maxDailyLoss") or 200.0)
+                self.account_state["actual_daily_loss"] = float(setting.get("actualDailyLoss") or 0.0)
+                cool_end = setting.get("coolingEndTime")
+                self.account_state["cooling_end_ts"] = int(cool_end / 1000) if cool_end else None
+                self.account_state["registered"] = bool(setting.get("registered", True))
+
+            res_block = ong_data.get("result") or {}
+            rows = res_block.get("rows") or []
+            server_ms = int(ong_data.get("serverTime") or int(time.time() * 1000))
+            open_ids = self.store.sync_ongoing_orders(self.account_id, rows)
+            src_map = self.store.get_order_sources(self.account_id, open_ids)
+
+            ongoing_clean = []
+            for o in rows:
+                oid = int(o["id"])
+                inc_ms = int(o.get("timeIncrements") or 600000)
+                open_ts = float(o.get("openTime") or 0) / 1000.0
+                src_info = src_map.get(oid, {})
+                ongoing_clean.append({
+                    "id": oid,
+                    "symbol": str(o.get("symbolName") or "").upper(),
+                    "direction": str(o.get("direction") or "").upper(),
+                    "order_amount": float(o.get("orderAmount") or 5.0),
+                    "payout_ratio": float(o.get("payoutRatio") or 0.80),
+                    "horizon_m": max(1, int(round(inc_ms / 60000.0))),
+                    "open_ts": open_ts,
+                    "expire_ts": open_ts + inc_ms / 1000.0,
+                    "open_price": float(o["openPrice"]) if o.get("openPrice") is not None else None,
+                    "status": str(o.get("status") or "OPEN"),
+                    "source": src_info.get("source") or "account",
+                    "score": src_info.get("score"),
+                    "lead_bps": src_info.get("lead_bps"),
+                })
+
+            cur_ids = set(open_ids)
+            disappeared = self.prev_ongoing_ids - cur_ids
+            self.prev_ongoing_ids = cur_ids
+            self.ongoing_rows = ongoing_clean
+
+            self.account_state["auth_ok"] = True
+            self.account_state["auth_msg"] = "ok"
+            self.account_state["last_sync_ts"] = now
+            sync_cutoff = time.time() - 0.15
+            self.pending_reservations = [r for r in self.pending_reservations if r["ts"] > sync_cutoff]
+            self._persist_kv()
+            if self._auth_alert_active:
+                self._auth_alert_active = False
+                self._last_auth_alert_ts = 0.0
+                asyncio.create_task(self._notify_auth_recovered())
+            self.store.set_kv(f"acc_ongoing:{self.account_id}", {
+                "server_ts": round(server_ms / 1000.0, 3),
+                "updated_ts": now,
+                "rows": ongoing_clean,
+            })
+
+            # Record 1-minute equity history point for trend chart
+            cur_min_ts = (now // 60) * 60
+            if cur_min_ts > self.last_hist_min:
+                self.last_hist_min = cur_min_ts
+                ongoing_amt = sum(float(x.get("order_amount") or 0.0) for x in ongoing_clean)
+                eff = self.effective_balance()
+                init_bal = float(self.acc.get("initial_balance") or 0.0)
+                settled_pnl = round(eff - init_bal, 4) if init_bal > 0 else 0.0
+                self.store.record_balance_point(
+                    self.account_id,
+                    cur_min_ts,
+                    float(self.account_state.get("wallet_usdt") or 0.0),
+                    ongoing_amt,
+                    eff,
+                    settled_pnl,
+                )
+
+            if disappeared:
+                await asyncio.sleep(0.4)
+                await self.sync_closed_recent()
+            return ongoing_clean
+        except Exception as exc:
+            self._handle_api_err("sync-fast", exc)
+            return self.ongoing_rows
+
+    def _get_payout_ratio(self, symbol: str, direction: str, time_inc: str) -> float:
+        info = self.avail_symbols.get(symbol.upper())
+        if info:
+            r = info.get("ratios", {}).get(time_inc, {}).get(direction.upper())
+            if r and r > 0:
+                return float(r)
+        return 0.80 if time_inc == "TEN_MINUTE" else 0.85
+
+    async def _post_place_reconcile(
+        self,
+        pid: int,
+        engine: str,
+        symbol: str,
+        direction: str,
+        horizon_m: int,
+        score: float,
+        lead_bps: float,
+        before_ids: set[int],
+    ) -> None:
+        try:
+            await asyncio.sleep(0.25)
+            updated = await self.sync_fast()
+            matched = False
+            for row in updated:
+                oid = int(row["id"])
+                if oid not in before_ids and row["symbol"] == symbol and row["direction"] == direction and int(row["horizon_m"]) == int(horizon_m):
+                    self.store.mark_order_as_bot(self.account_id, oid, score, lead_bps, engine=engine)
+                    self.store.update_placement_order_id(pid, oid)
+                    row["source"] = engine
+                    row["score"] = score
+                    row["lead_bps"] = lead_bps
+                    matched = True
+                    break
+            if matched:
+                self.store.set_kv(f"acc_ongoing:{self.account_id}", {
+                    "server_ts": time.time(),
+                    "updated_ts": int(time.time()),
+                    "rows": updated,
+                })
+        finally:
+            self.pending_reservations = [r for r in self.pending_reservations if r.get("pid") != pid]
+
+    async def try_place_order(
+        self,
+        *,
+        engine: str,
+        symbol: str,
+        direction: str,
+        horizon_m: int,
+        score: float,
+        lead_bps: float = 0.0,
+        med_bps: float = 0.0,
+        perp_bps: float = 0.0,
+        n_live: int = 8,
+        idx_price: float = 0.0,
+    ) -> dict[str, Any]:
+        """Zero-delay per-account eligibility check and concurrent Binance place-order."""
+        t0 = time.perf_counter()
+        now_f = time.time()
+        cur_sec = int(now_f)
+        acc = self.acc
+        symbol = symbol.upper()
+        direction = direction.upper()
+
+        if not bool(acc.get("enabled", False)):
+            return {"account": self.slug, "accepted": False, "reason": "account_disabled"}
+        if symbol not in (acc.get("symbols") or ["BTCUSDT", "ETHUSDT"]):
+            return {"account": self.slug, "accepted": False, "reason": "symbol_disabled"}
+
+        if engine == "bot_v7":
+            if not bool(acc.get("v7_enabled", False)):
+                return {"account": self.slug, "accepted": False, "reason": "v7_disabled"}
+            if int(horizon_m) not in (acc.get("v7_horizons") or [10, 30, 60]):
+                return {"account": self.slug, "accepted": False, "reason": f"horizon_{horizon_m}m_disabled"}
+            cd_sec = int(acc.get("v7_cooldown_sec") or 120)
+            if (now_f - self.last_fire_v7.get((symbol, int(horizon_m)), 0.0)) < cd_sec:
+                return {"account": self.slug, "accepted": False, "reason": f"cooldown({cd_sec}s)"}
+        elif engine == "bot_1s":
+            if not bool(acc.get("shadow_1s_enabled", False)):
+                return {"account": self.slug, "accepted": False, "reason": "shadow_1s_disabled"}
+            unlock_thr = float(acc.get("shadow_1s_unlock_balance") or 0.0)
+            eff_bal = self.effective_balance()
+            if unlock_thr > 0.0 and eff_bal <= unlock_thr:
+                self.store.log_signal(
+                    account_id=self.account_id, ts=float(cur_sec), engine=engine, symbol=symbol,
+                    direction=direction, horizon_m=horizon_m, score=score, lead_bps=lead_bps,
+                    med_bps=med_bps, perp_bps=perp_bps, n_live=n_live, idx_price=idx_price,
+                    action="SKIP_GATE", detail=f"eff_bal={eff_bal:.2f}<={unlock_thr:.0f}U",
+                )
+                return {"account": self.slug, "accepted": False, "reason": f"gate({eff_bal:.2f}<={unlock_thr:.0f}U)"}
+            cd_sec = int(acc.get("shadow_1s_cooldown_sec") or 180)
+            if (now_f - self.last_fire_1s.get(symbol, 0.0)) < cd_sec:
+                return {"account": self.slug, "accepted": False, "reason": f"cooldown({cd_sec}s)"}
+
+        order_amt = float(acc.get("order_amount") or 5.0)
+        time_inc = HORIZON_MAP.get(int(horizon_m), "TEN_MINUTE")
+        payout = self._get_payout_ratio(symbol, direction, time_inc)
+
+        async with self.trade_lock:
+            reason = ""
+            if not self.client.has_credentials:
+                reason = "no_credentials"
+            elif not self.auth_ok:
+                reason = "auth_expired"
+            elif not self.account_state.get("registered", True):
+                reason = "account_not_registered"
+            elif self.account_state.get("cooling_end_ts") and cur_sec < int(self.account_state["cooling_end_ts"]):
+                reason = "binance_cooling_period"
+            else:
+                self.pending_reservations = [r for r in self.pending_reservations if now_f - r["ts"] < 15.0]
+                res_usdt = sum(float(r["amt"]) for r in self.pending_reservations)
+                in_flt_tot = len(self.pending_reservations)
+                in_flt_sym = sum(1 for r in self.pending_reservations if r["symbol"] == symbol)
+                avail_eff = float(self.account_state.get("available_usdt") or 0.0) - res_usdt
+                max_open_eff = int(self.account_state.get("max_open_orders") or 5)
+                open_total = len(self.ongoing_rows) + in_flt_tot
+                daily_loss = float(self.account_state.get("actual_daily_loss") or 0.0)
+                binance_max_dl = float(self.account_state.get("max_daily_loss") or 0.0)
+                sym_info = self.avail_symbols.get(symbol)
+                if open_total >= max_open_eff:
+                    reason = f"max_open_reached({open_total}>={max_open_eff})"
+                elif avail_eff < order_amt:
+                    reason = f"insufficient_balance({avail_eff:.2f}<{order_amt:.2f})"
+                elif binance_max_dl > 0 and daily_loss >= binance_max_dl:
+                    reason = f"binance_daily_loss_limit({daily_loss:.2f}>={binance_max_dl:.2f})"
+                elif sym_info and (order_amt < sym_info["min"] or order_amt > sym_info["max"]):
+                    reason = f"amount_out_of_bounds({order_amt})"
+
+            if reason:
+                self.store.log_signal(
+                    account_id=self.account_id, ts=float(cur_sec), engine=engine, symbol=symbol,
+                    direction=direction, horizon_m=horizon_m, score=score, lead_bps=lead_bps,
+                    med_bps=med_bps, perp_bps=perp_bps, n_live=n_live, idx_price=idx_price,
+                    action="SKIP_RISK", detail=reason,
+                )
+                print(f"[{utc_str(cur_sec)}] [{self.slug}][RISK SKIP:{engine}] {symbol} {horizon_m}m {direction} | {reason}", flush=True)
+                return {"account": self.slug, "accepted": False, "reason": reason}
+
+            before_ids = {int(x["id"]) for x in self.ongoing_rows}
+            res_token = {"ts": time.time(), "amt": order_amt, "symbol": symbol, "pid": None}
+            self.pending_reservations.append(res_token)
+
+        # Fire place-order IMMEDIATELY with ZERO delay!
+        try:
+            res = await self.client.place_order(
+                symbol_name=symbol,
+                direction=direction,
+                order_amount=order_amt,
+                time_increments=time_inc,
+                payout_ratio=payout,
+                wallet_type="UM",
+            )
+            lat_ms = (time.perf_counter() - t0) * 1000.0
+            # Update cooldown ONLY on confirmed acceptance!
+            if engine == "bot_v7":
+                self.last_fire_v7[(symbol, int(horizon_m))] = time.time()
+            elif engine == "bot_1s":
+                self.last_fire_1s[symbol] = time.time()
+
+            pid = self.store.log_placement(
+                account_id=self.account_id, ts=float(time.time()), engine=engine,
+                symbol=symbol, direction=direction, horizon_m=horizon_m,
+                order_amount=order_amt, payout_ratio=payout,
+                score=score, lead_bps=lead_bps, med_bps=med_bps, perp_bps=perp_bps,
+                n_live=n_live, idx_price=idx_price, rtt_ms=round(lat_ms, 1),
+                success=True, code=str(res.get("code") or "000000"), message=f"ok ({lat_ms:.0f}ms)",
+            )
+            res_token["pid"] = pid
+            res_token["ts"] = time.time()
+            self.store.log_signal(
+                account_id=self.account_id, ts=float(cur_sec), engine=engine, symbol=symbol,
+                direction=direction, horizon_m=horizon_m, score=score, lead_bps=lead_bps,
+                med_bps=med_bps, perp_bps=perp_bps, n_live=n_live, idx_price=idx_price,
+                action="PLACED", detail=f"{order_amt:.0f}U payout={payout} rtt={lat_ms:.0f}ms",
+            )
+            print(
+                f"[{utc_str(time.time())}] [{self.slug}][PLACED:{engine}] {symbol} {horizon_m}m {direction:5s} "
+                f"{order_amt:.0f}U ({payout*100:.0f}%) | score={score:.4f} | rtt={lat_ms:.0f}ms",
+                flush=True,
+            )
+            asyncio.create_task(
+                self._post_place_reconcile(pid, engine, symbol, direction, horizon_m, score, lead_bps, before_ids)
+            )
+            return {"account": self.slug, "accepted": True, "latency_ms": round(lat_ms, 1), "placement_id": pid}
+        except Exception as exc:
+            if res_token in self.pending_reservations:
+                self.pending_reservations.remove(res_token)
+            code = exc.code if isinstance(exc, BinanceApiError) else ("401" if isinstance(exc, AuthExpiredError) else "ERR")
+            self.store.log_placement(
+                account_id=self.account_id, ts=float(time.time()), engine=engine,
+                symbol=symbol, direction=direction, horizon_m=horizon_m,
+                order_amount=order_amt, payout_ratio=payout,
+                score=score, lead_bps=lead_bps, med_bps=med_bps, perp_bps=perp_bps,
+                n_live=n_live, idx_price=idx_price, rtt_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                success=False, code=str(code), message=str(exc)[:240],
+            )
+            self.store.log_signal(
+                account_id=self.account_id, ts=float(cur_sec), engine=engine, symbol=symbol,
+                direction=direction, horizon_m=horizon_m, score=score, lead_bps=lead_bps,
+                med_bps=med_bps, perp_bps=perp_bps, n_live=n_live, idx_price=idx_price,
+                action="FAIL", detail=str(exc)[:240],
+            )
+            self._handle_api_err(f"place-order:{engine}", exc)
+            return {"account": self.slug, "accepted": False, "reason": str(exc)[:200]}
+
+
+class MultiAccountHub:
+    def __init__(self, store: HubStore):
+        self.store = store
+        self.engine_cfg: dict[str, Any] = load_engine_config()
+        self.runtimes: dict[int, AccountRuntime] = {}
+        self.session: aiohttp.ClientSession | None = None
+        self.feed_state: Shadow1sFeedState | None = None
+        self.v7_status: dict[str, Any] = {"ready": False, "updated_ts": 0}
+        self.last_sig_info: dict[str, dict[str, Any]] = {}
+        self.last_near_log_1s: dict[str, int] = {"btc": -10**9, "eth": -10**9}
+        self.last_global_1s_emit: dict[str, int] = {"btc": -10**9, "eth": -10**9}
+        self.started_ts: int = int(time.time())
+
+    def reload_accounts_from_db(self) -> int:
+        assert self.session is not None
+        rows = self.store.list_accounts(include_creds=True)
+        seen: set[int] = set()
+        for acc in rows:
+            aid = int(acc["id"])
+            seen.add(aid)
+            if aid in self.runtimes:
+                self.runtimes[aid].update_config(acc)
+            else:
+                rt = AccountRuntime(acc, self.store, self.session)
+                self.runtimes[aid] = rt
+                print(f"[{utc_str(time.time())}] [HUB] Loaded account id={aid} slug={acc['slug']} enabled={acc['enabled']} v7={acc['v7_enabled']} 1s={acc['shadow_1s_enabled']}", flush=True)
+        for dead_id in list(self.runtimes.keys()):
+            if dead_id not in seen:
+                print(f"[{utc_str(time.time())}] [HUB] Removed account id={dead_id}", flush=True)
+                del self.runtimes[dead_id]
+        return len(self.runtimes)
+
+    async def dispatch_signal_parallel(
+        self,
+        *,
+        engine: str,
+        symbol: str,
+        direction: str,
+        horizon_m: int,
+        score: float,
+        lead_bps: float = 0.0,
+        med_bps: float = 0.0,
+        perp_bps: float = 0.0,
+        n_live: int = 8,
+        idx_price: float = 0.0,
+    ) -> dict[str, Any]:
+        """Fan-out a detected signal to ALL eligible accounts simultaneously via asyncio.gather."""
+        t0 = time.perf_counter()
+        self.engine_cfg = load_engine_config()
+        if not bool(self.engine_cfg.get("global_trading_enabled", True)):
+            return {"ok": True, "dispatched": 0, "placed": 0, "reason": "global_paused", "results": []}
+
+        rts = list(self.runtimes.values())
+        if not rts:
+            return {"ok": True, "dispatched": 0, "placed": 0, "results": []}
+
+        coros = [
+            rt.try_place_order(
+                engine=engine,
+                symbol=symbol,
+                direction=direction,
+                horizon_m=horizon_m,
+                score=score,
+                lead_bps=lead_bps,
+                med_bps=med_bps,
+                perp_bps=perp_bps,
+                n_live=n_live,
+                idx_price=idx_price,
+            )
+            for rt in rts
+        ]
+        raw_results = await asyncio.gather(*coros, return_exceptions=True)
+        results: list[dict[str, Any]] = []
+        placed = 0
+        for r in raw_results:
+            if isinstance(r, Exception):
+                results.append({"accepted": False, "reason": str(r)})
+            else:
+                results.append(r)
+                if r.get("accepted"):
+                    placed += 1
+        fanout_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return {
+            "ok": True,
+            "engine": engine,
+            "dispatched": len(rts),
+            "placed": placed,
+            "fanout_ms": fanout_ms,
+            "results": results,
+        }
+
+    async def start_internal_gateway(self) -> web.AppRunner:
+        async def handle_signal(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response({"ok": False, "reason": "bad_json"}, status=400)
+            res = await self.dispatch_signal_parallel(
+                engine=str(body.get("engine") or "bot_v7"),
+                symbol=str(body.get("symbol") or ""),
+                direction=str(body.get("direction") or ""),
+                horizon_m=int(body.get("horizon_m") or 10),
+                score=float(body.get("score") or 0.0),
+                lead_bps=float(body.get("lead_bps") or 0.0),
+                med_bps=float(body.get("med_bps") or 0.0),
+                perp_bps=float(body.get("perp_bps") or 0.0),
+                n_live=int(body.get("n_live") or 8),
+                idx_price=float(body.get("idx_price") or 0.0),
+            )
+            return web.json_response(res)
+
+        async def handle_v7_status(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+                body["updated_ts"] = int(time.time())
+                self.v7_status = body
+                self.store.set_kv("v7_runtime", body)
+            except Exception:
+                return web.json_response({"ok": False}, status=400)
+            return web.json_response({"ok": True})
+
+        async def handle_bbo(request: web.Request) -> web.Response:
+            fs = self.feed_state
+            if fs is None:
+                return web.json_response({"ok": False, "mids": {}})
+            now_ms = int(time.time() * 1000)
+            mids: dict[str, float] = {}
+            for ws_v, ext_k in (("cb_usd", "cb"), ("okx", "okx"), ("kc", "kc"), ("bg", "bg")):
+                for a in ("btc", "eth"):
+                    px = fs.mid.get((ws_v, a), np.nan)
+                    upd = fs.upd_ms.get((ws_v, a), 0)
+                    if np.isfinite(px) and upd > 0 and (now_ms - upd) <= 30000:
+                        mids[f"{ext_k}_{a}"] = float(px)
+            return web.json_response({"ok": True, "mids": mids})
+
+        async def handle_reload(request: web.Request) -> web.Response:
+            self.engine_cfg = load_engine_config()
+            n = self.reload_accounts_from_db()
+            # Trigger immediate background sync for any newly added / updated account
+            async def _quick_sync():
+                await asyncio.gather(
+                    *(rt.sync_available_symbols() for rt in self.runtimes.values() if not rt.avail_symbols),
+                    *(rt.sync_fast() for rt in self.runtimes.values()),
+                    return_exceptions=True,
+                )
+            asyncio.create_task(_quick_sync())
+            return web.json_response({"ok": True, "accounts": n})
+
+        async def handle_test_creds(request: web.Request) -> web.Response:
+            assert self.session is not None
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response({"ok": False, "error": "无效 JSON"}, status=400)
+            creds = normalize_credentials(body.get("creds") if "creds" in body else body)
+            if not creds.get("x_token") and body.get("account_id"):
+                existing = self.store.get_account(int(body["account_id"]), include_creds=True)
+                if existing:
+                    creds = existing.get("creds") or {}
+            if not creds.get("x_token"):
+                return web.json_response({"ok": False, "error": "缺少 x-token 凭证"}, status=400)
+            probe = BinanceEventClient(creds, self.session, timeout_sec=10.0)
+            try:
+                bal, setting, ong = await asyncio.gather(
+                    probe.get_futures_balance("USDT"),
+                    probe.get_user_setting(),
+                    probe.get_ongoing_orders(page=1, rows=20),
+                )
+                wallet = round(float((bal or {}).get("walletBalance") or 0.0), 4)
+                avail = round(float((bal or {}).get("availableBalance") or 0.0), 4)
+                ong_rows = (ong.get("result") or {}).get("rows") or []
+                ongoing_amt = sum(float(x.get("orderAmount") or 0.0) for x in ong_rows)
+                eff = round(wallet + ongoing_amt, 4)
+                return web.json_response({
+                    "ok": True,
+                    "wallet_usdt": wallet,
+                    "available_usdt": avail,
+                    "ongoing_count": len(ong_rows),
+                    "effective_balance_usdt": eff,
+                    "max_open_orders": int((setting or {}).get("maxOpenOrderCount") or 5),
+                    "registered": bool((setting or {}).get("registered", True)),
+                })
+            except Exception as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+        async def handle_status(request: web.Request) -> web.Response:
+            return web.json_response({
+                "ok": True,
+                "engine_config": self.engine_cfg,
+                "v7_status": self.v7_status,
+                "accounts": [
+                    {
+                        "id": rt.account_id,
+                        "slug": rt.slug,
+                        "name": rt.name,
+                        "enabled": bool(rt.acc.get("enabled")),
+                        "v7_enabled": bool(rt.acc.get("v7_enabled")),
+                        "shadow_1s_enabled": bool(rt.acc.get("shadow_1s_enabled")),
+                        "shadow_1s_unlocked": rt.is_shadow_1s_unlocked(),
+                        "auth_ok": rt.auth_ok,
+                        "available_usdt": rt.account_state.get("available_usdt", 0.0),
+                        "effective_balance_usdt": rt.effective_balance(),
+                        "ongoing_count": len(rt.ongoing_rows),
+                    }
+                    for rt in self.runtimes.values()
+                ],
+            })
+
+        app = web.Application()
+        app.router.add_post("/internal/signal", handle_signal)
+        app.router.add_post("/internal/v7_status", handle_v7_status)
+        app.router.add_get("/internal/bbo", handle_bbo)
+        app.router.add_post("/internal/reload", handle_reload)
+        app.router.add_post("/internal/test-creds", handle_test_creds)
+        app.router.add_get("/internal/status", handle_status)
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web.TCPSite(runner, GATEWAY_HOST, GATEWAY_PORT)
+        await site.start()
+        print(f"[{utc_str(time.time())}] [HUB GATEWAY] Listening on http://{GATEWAY_HOST}:{GATEWAY_PORT}", flush=True)
+        return runner
+
+    async def sync_loop(self) -> None:
+        while True:
+            try:
+                self.engine_cfg = load_engine_config()
+                self.reload_accounts_from_db()
+                rts = list(self.runtimes.values())
+                if rts:
+                    now = time.time()
+                    # Run initial full syncs and available-symbol refreshes in parallel
+                    init_tasks = []
+                    for rt in rts:
+                        if not rt.client.has_credentials:
+                            continue
+                        if not rt.avail_symbols or (now - rt.last_avail_sync) >= 90.0:
+                            init_tasks.append(rt.sync_available_symbols())
+                        if not rt.full_synced:
+                            init_tasks.append(rt.sync_closed_full(max_pages=10))
+                    if init_tasks:
+                        await asyncio.gather(*init_tasks, return_exceptions=True)
+
+                    # Fast 3-second parallel balance + ongoing orders sync across all accounts
+                    await asyncio.gather(*(rt.sync_fast() for rt in rts), return_exceptions=True)
+
+                    # Periodic closed orders sync every 12s
+                    closed_tasks = [
+                        rt.sync_closed_recent()
+                        for rt in rts
+                        if rt.client.has_credentials and (time.time() - rt.last_closed_sync) >= 12.0
+                    ]
+                    if closed_tasks:
+                        await asyncio.gather(*closed_tasks, return_exceptions=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"[{utc_str(time.time())}] [SYNC LOOP WARN] {exc}", flush=True)
+            await asyncio.sleep(3.0)
+
+    async def run(self) -> None:
+        trackers = {"btc": OnlineAssetTracker("btc"), "eth": OnlineAssetTracker("eth")}
+        warmed = load_warmup_jsonl(WARMUP_PATH, trackers)
+        state = Shadow1sFeedState()
+        self.feed_state = state
+        ring: deque[dict] = deque(maxlen=1800)
+
+        connector = aiohttp.TCPConnector(limit=128, limit_per_host=64, ttl_dns_cache=300, keepalive_timeout=60)
+        async with aiohttp.ClientSession(connector=connector) as session:
+            self.session = session
+            n_acc = self.reload_accounts_from_db()
+            print(
+                f"=== LimeEvent Multi-Account Zero-Delay Hub & 1s Engine ===\n"
+                f"  Base Dir    : {BASE_DIR}\n"
+                f"  Accounts    : {n_acc} loaded\n"
+                f"  Warm-Start  : {warmed} 1s rows loaded\n",
+                flush=True,
+            )
+            gw_runner = await self.start_internal_gateway()
+            tasks = [
+                asyncio.create_task(ws_binance_futures_mark(session, state)),
+                asyncio.create_task(ws_binance_spot(session, state)),
+                asyncio.create_task(ws_bybit(session, state, "spot")),
+                asyncio.create_task(ws_bybit(session, state, "linear")),
+                asyncio.create_task(ws_okx(session, state)),
+                asyncio.create_task(ws_coinbase(session, state)),
+                asyncio.create_task(ws_gateio(session, state)),
+                asyncio.create_task(ws_kucoin(session, state)),
+                asyncio.create_task(ws_bitget(session, state)),
+                asyncio.create_task(poll_mexc_bbo(session, state)),
+                asyncio.create_task(self.sync_loop()),
+            ]
+
+            await asyncio.sleep(4.0)
+            last_sec = int(time.time())
+            last_mkt_write = 0.0
+            last_warmup_save = time.time()
+            last_hb = time.time()
+
+            try:
+                while True:
+                    now = time.time()
+                    cur_sec = int(now)
+                    if cur_sec > last_sec:
+                        last_sec = cur_sec
+                        row = state.snapshot_row(cur_sec)
+                        ring.append(row)
+
+                        cfg = self.engine_cfg
+                        thr = float(cfg.get("shadow_1s_threshold") or 0.70)
+                        min_live = int(cfg.get("min_const_live") or 5)
+                        h_1s = int(cfg.get("shadow_1s_horizon_m") or 10)
+                        s1_global_on = bool(cfg.get("shadow_1s_engine_enabled", True))
+
+                        for a, sym in (("btc", "BTCUSDT"), ("eth", "ETHUSDT")):
+                            sig = trackers[a].step(row)
+                            if sig is None:
+                                continue
+                            self.last_sig_info[a] = sig
+                            if s1_global_on and sig["n_live"] >= min_live and abs(sig["score"]) >= thr:
+                                # Debounce global dispatch per second (per-account cooldown is strictly independent!)
+                                if (cur_sec - self.last_global_1s_emit[a]) >= 3:
+                                    self.last_global_1s_emit[a] = cur_sec
+                                    direction = "LONG" if sig["score"] >= 0.0 else "SHORT"
+
+                                    async def _fanout_1s(sym_v=sym, dir_v=direction, sig_v=dict(sig), h_v=h_1s, thr_v=thr, sec_v=cur_sec):
+                                        res = await self.dispatch_signal_parallel(
+                                            engine="bot_1s",
+                                            symbol=sym_v,
+                                            direction=dir_v,
+                                            horizon_m=h_v,
+                                            score=sig_v["score"],
+                                            lead_bps=sig_v["lead_bps"],
+                                            med_bps=sig_v["med_bps"],
+                                            perp_bps=sig_v["perp_bps"],
+                                            n_live=sig_v["n_live"],
+                                            idx_price=sig_v["idx"],
+                                        )
+                                        act = f"PLACED({res.get('placed', 0)}/{res.get('dispatched', 0)})"
+                                        det = f"fanout={res.get('fanout_ms', 0)}ms"
+                                        append_1s_audit(float(sec_v), sym_v, dir_v, sig_v, thr_v, act, det)
+
+                                    asyncio.create_task(_fanout_1s())
+                            elif sig["n_live"] >= min_live and abs(sig["score"]) >= max(0.45, thr - 0.10) and (cur_sec - self.last_near_log_1s[a]) >= 30:
+                                self.last_near_log_1s[a] = cur_sec
+                                direction = "LONG" if sig["score"] >= 0.0 else "SHORT"
+                                append_1s_audit(float(cur_sec), sym, direction, sig, thr, "NEAR_THRESHOLD")
+
+                        if now - last_mkt_write >= 2.0:
+                            last_mkt_write = now
+                            self.store.set_kv("market", {
+                                "ts": cur_sec,
+                                "btc_idx": None if not np.isfinite(row["btc_idx"]) else round(float(row["btc_idx"]), 4),
+                                "eth_idx": None if not np.isfinite(row["eth_idx"]) else round(float(row["eth_idx"]), 4),
+                                "btc_n_live": int(row["btc_n_const_live"]),
+                                "eth_n_live": int(row["eth_n_const_live"]),
+                                "btc_score": round(float(self.last_sig_info.get("btc", {}).get("score", 0.0)), 4),
+                                "eth_score": round(float(self.last_sig_info.get("eth", {}).get("score", 0.0)), 4),
+                                "v7_ready": bool(self.v7_status.get("ready", False)),
+                                "v7_threshold_pct": self.v7_status.get("threshold_pct"),
+                                "v7_top_conf_pct": self.v7_status.get("top_conf_pct"),
+                                "v7_eval_ms": self.v7_status.get("eval_ms"),
+                                "v7_updated_ts": self.v7_status.get("updated_ts", 0),
+                                "shadow_1s_threshold": thr,
+                                "uptime_sec": cur_sec - self.started_ts,
+                            })
+
+                        if now - last_warmup_save >= 120.0:
+                            last_warmup_save = now
+                            save_warmup_jsonl(WARMUP_PATH, list(ring))
+
+                        if now - last_hb >= 60.0:
+                            last_hb = now
+                            b_px = row["btc_idx"] if np.isfinite(row["btc_idx"]) else 0.0
+                            e_px = row["eth_idx"] if np.isfinite(row["eth_idx"]) else 0.0
+                            acc_summary = " | ".join(
+                                f"{rt.slug}:{'ON' if rt.acc.get('enabled') else 'OFF'}(bal={rt.effective_balance():.1f}U,open={len(rt.ongoing_rows)},v7={int(rt.acc.get('v7_enabled',0))},1s={int(rt.is_shadow_1s_unlocked())})"
+                                for rt in self.runtimes.values()
+                            )
+                            print(
+                                f"[{utc_str(now)}] [HUB HB] BTC={b_px:.2f}({row['btc_n_const_live']}/8) ETH={e_px:.2f}({row['eth_n_const_live']}/8) "
+                                f"| V7={self.v7_status.get('threshold_pct', '-')}% | {acc_summary}",
+                                flush=True,
+                            )
+
+                    await asyncio.sleep(0.08)
+            finally:
+                save_warmup_jsonl(WARMUP_PATH, list(ring))
+                await gw_runner.cleanup()
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def main() -> None:
+    store = HubStore(DB_PATH)
+    try:
+        hub = MultiAccountHub(store)
+        asyncio.run(hub.run())
+    except KeyboardInterrupt:
+        print("\nLimeEvent Hub stopped cleanly.", flush=True)
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    main()

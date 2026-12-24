@@ -8,5 +8,7 @@
   "lin_nl_gap_lam": 0.2,
   "has_mag_model": true,
   "has_antisym_mlp": true,
-  "mirror_symmetric_gbdt": true
+  "mirror_symmetric_gbdt": true,
+  "mirror_symmetric_linear": true,
+  "zero_intercept_calibrator": true
 }

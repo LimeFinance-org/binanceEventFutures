@@ -1,0 +1,733 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/png" href="/logo.png">
+<title>LimeEvent 多账户实盘后台管理</title>
+<style>
+*{box-sizing:border-box}
+body{
+  font-family:system-ui,-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
+  margin:0;padding:36px 16px;min-height:100vh;color:#e7f6ec;
+  background:
+    radial-gradient(1200px 800px at 15% -10%, rgba(34,197,94,.30), transparent 60%),
+    radial-gradient(1000px 700px at 110% 15%, rgba(16,185,129,.24), transparent 55%),
+    radial-gradient(900px 900px at 50% 120%, rgba(5,150,105,.22), transparent 60%),
+    linear-gradient(160deg,#07120c 0%,#0a1a10 45%,#06110b 100%);
+  background-attachment:fixed;
+}
+.orb{position:fixed;border-radius:50%;filter:blur(70px);opacity:.5;pointer-events:none;z-index:0}
+.orb1{width:420px;height:420px;background:rgba(34,197,94,.40);top:-120px;left:-80px}
+.orb2{width:360px;height:360px;background:rgba(45,212,191,.30);bottom:-100px;right:-60px}
+.orb3{width:280px;height:280px;background:rgba(134,239,172,.25);top:40%;left:55%}
+h1{
+  font-size:22px;font-weight:700;margin:0 0 18px;
+  background:linear-gradient(90deg,#4ade80,#22d3ee);
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+}
+.admin-heading{display:flex;align-items:center;gap:10px;margin-bottom:18px;flex-wrap:wrap}
+.admin-heading h1{margin:0}
+.admin-home-logo{
+  width:32px;height:32px;display:inline-flex;align-items:center;justify-content:center;
+  flex:0 0 auto;transition:transform .15s;
+}
+.admin-home-logo:hover{transform:translateY(-1px) scale(1.04)}
+.admin-home-logo img{display:block;width:100%;height:100%;object-fit:contain}
+.card{
+  position:relative;z-index:1;
+  background:rgba(255,255,255,.055);
+  backdrop-filter:blur(22px) saturate(160%);
+  -webkit-backdrop-filter:blur(22px) saturate(160%);
+  border:1px solid rgba(255,255,255,.12);
+  border-radius:20px;
+  box-shadow:0 8px 40px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.08);
+  padding:28px;max-width:1180px;margin:0 auto;
+}
+#loginCard{max-width:480px}
+input,textarea,select{
+  background:rgba(255,255,255,.06);
+  border:1px solid rgba(255,255,255,.14);
+  color:#e7f6ec;border-radius:12px;padding:10px 14px;font-size:14px;margin:4px 6px 4px 0;
+  outline:none;transition:border-color .2s, box-shadow .2s;font-family:inherit;
+}
+textarea{width:100%;min-height:84px;resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+input:focus,textarea:focus,select:focus{border-color:rgba(52,211,153,.7);box-shadow:0 0 0 3px rgba(52,211,153,.15)}
+input::placeholder,textarea::placeholder{color:rgba(231,246,236,.35)}
+button{
+  background:linear-gradient(135deg,#22c55e,#059669);
+  border:none;color:#fff;border-radius:12px;padding:10px 18px;font-size:14px;cursor:pointer;
+  margin:4px 6px 4px 0;font-weight:600;
+  box-shadow:0 4px 14px rgba(34,197,94,.35);
+  transition:transform .15s, box-shadow .2s, opacity .2s;
+}
+button:hover{transform:translateY(-1px);box-shadow:0 6px 20px rgba(34,197,94,.45)}
+button:active{transform:translateY(0)}
+button:disabled{opacity:.55;cursor:not-allowed;transform:none}
+button.danger{background:linear-gradient(135deg,#f87171,#dc2626);box-shadow:0 4px 14px rgba(220,38,38,.3)}
+button.ghost{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.15);box-shadow:none;color:#d1fae5}
+.admin-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+.admin-toolbar button{margin:0}
+.engine-bar{
+  display:flex;flex-wrap:wrap;align-items:center;gap:12px;
+  padding:12px 16px;margin-bottom:16px;border-radius:14px;
+  background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.1);
+  font-size:13px;
+}
+.engine-pill{
+  display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:999px;
+  background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.1);
+}
+.dot{width:8px;height:8px;border-radius:50%;background:#4ade80;box-shadow:0 0 8px #4ade80;display:inline-block}
+.dot.off{background:#f87171;box-shadow:0 0 8px #f87171}
+.dot.warn{background:#fbbf24;box-shadow:0 0 8px #fbbf24}
+.badge{
+  display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:999px;
+  font-size:11px;font-weight:700;white-space:nowrap;
+}
+.badge.ok{background:rgba(34,197,94,.16);color:#4ade80;border:1px solid rgba(34,197,94,.35)}
+.badge.err{background:rgba(248,113,113,.16);color:#fca5a5;border:1px solid rgba(248,113,113,.35)}
+.badge.muted{background:rgba(255,255,255,.07);color:rgba(209,250,229,.65);border:1px solid rgba(255,255,255,.12)}
+.badge.warn{background:rgba(251,191,36,.15);color:#fcd34d;border:1px solid rgba(251,191,36,.32)}
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:separate;border-spacing:0;margin-top:8px;font-size:13px}
+th,td{text-align:left;padding:12px 10px;vertical-align:middle}
+th{
+  color:#6ee7b7;font-weight:600;font-size:11.5px;text-transform:uppercase;letter-spacing:.05em;
+  border-bottom:1px solid rgba(255,255,255,.14);white-space:nowrap;
+}
+td{border-bottom:1px solid rgba(255,255,255,.07)}
+tr:hover td{background:rgba(52,211,153,.05)}
+#tbl td:last-child{white-space:nowrap}
+#tbl button{padding:5px 10px;font-size:12px;margin:2px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}
+.sub{font-size:11.5px;color:rgba(209,250,229,.58);margin-top:3px}
+#loginMsg{color:#fca5a5;font-size:13px;min-height:18px;margin:10px 0 0}
+.hint{color:rgba(209,250,229,.6);font-size:12px;margin:6px 0 12px;line-height:1.5}
+.switch{position:relative;display:inline-block;width:36px;height:20px;vertical-align:middle}
+.switch input{opacity:0;width:0;height:0}
+.slider{position:absolute;cursor:pointer;top:0;left:0;right:0;bottom:0;background:rgba(255,255,255,.16);border-radius:999px;transition:.2s}
+.slider:before{content:"";position:absolute;height:14px;width:14px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
+.switch input:checked + .slider{background:linear-gradient(135deg,#22c55e,#059669)}
+.switch input:checked + .slider:before{transform:translateX(16px)}
+.strat-cell{display:flex;flex-direction:column;gap:6px}
+.strat-row{display:flex;align-items:center;gap:6px;white-space:nowrap}
+.move-btn{padding:3px 7px!important;font-size:12px!important}
+.modal-mask{
+  position:fixed;inset:0;background:rgba(4,12,8,.68);
+  backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);z-index:40;
+}
+.modal-card{
+  position:fixed;z-index:50;top:50%;left:50%;transform:translate(-50%,-50%);
+  width:min(620px,94vw);max-height:92vh;overflow-y:auto;
+  background:rgba(16,28,22,.96);
+  backdrop-filter:blur(24px) saturate(160%);-webkit-backdrop-filter:blur(24px) saturate(160%);
+  border:1px solid rgba(255,255,255,.14);border-radius:20px;
+  padding:24px;box-shadow:0 20px 60px rgba(0,0,0,.6), inset 0 1px 0 rgba(255,255,255,.08);
+  display:flex;flex-direction:column;gap:8px;
+}
+.modal-card h2{margin:0 0 6px;font-size:18px;background:linear-gradient(90deg,#4ade80,#22d3ee);-webkit-background-clip:text;background-clip:text;color:transparent}
+.modal-card input:not([type="checkbox"]){width:100%;margin:0}
+.field-label{margin-top:6px;font-size:11.5px;color:rgba(209,250,229,.7);font-weight:600;letter-spacing:.3px}
+.grid-2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.grid-3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+.ib-row{display:flex;gap:8px;align-items:center}
+.ib-row input{flex:1}
+.ib-status{font-size:12px;line-height:1.4;color:rgba(209,250,229,.72)}
+.ib-status.is-ok{color:#4ade80}
+.ib-status.is-err{color:#fca5a5}
+.section-box{
+  padding:12px 14px;border-radius:14px;margin-top:4px;
+  background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.1);
+  display:flex;flex-direction:column;gap:8px;
+}
+.section-head-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.section-title{font-size:13px;font-weight:700;color:#86efac}
+.check-group{display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:13px}
+.check-group label{display:inline-flex;align-items:center;gap:5px;cursor:pointer}
+.modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:12px;flex-wrap:wrap}
+.signals-box{margin-top:20px;padding-top:16px;border-top:1px solid rgba(255,255,255,.1)}
+.signals-title{font-size:13px;font-weight:700;color:#6ee7b7;margin-bottom:8px}
+.sig-list{display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;font-size:12px}
+.sig-item{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 10px;border-radius:10px;background:rgba(255,255,255,.035)}
+@media (max-width:720px){
+  body{padding:14px 10px}
+  .card{padding:18px 14px;border-radius:16px}
+  .grid-2,.grid-3{grid-template-columns:1fr}
+  #loginView input{width:100%!important;margin-bottom:8px}
+  #loginView button{width:100%}
+}
+</style>
+</head>
+<body>
+<div class="orb orb1"></div>
+<div class="orb orb2"></div>
+<div class="orb orb3"></div>
+
+<div class="card" id="loginCard">
+  <div id="loginView">
+    <div class="admin-heading">
+      <a class="admin-home-logo" href="/" title="返回事件合约实盘前台"><img src="/logo.png" alt="LimeFinance"></a>
+      <h1>事件合约后台登录</h1>
+    </div>
+    <p class="hint">与 LimeFinance Live 后台共用同一套 Google Authenticator 动态密钥。</p>
+    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
+      <input type="text" id="pw" inputmode="numeric" autocomplete="one-time-code" placeholder="Google Authenticator 6 位验证码" maxlength="6" style="width:260px" onkeydown="if(event.key==='Enter')doLogin()">
+      <button type="button" onclick="doLogin()">登录</button>
+    </div>
+    <p id="loginMsg"></p>
+  </div>
+</div>
+
+<div class="card" id="adminView" style="display:none">
+  <div class="admin-heading">
+    <a class="admin-home-logo" href="/" target="_blank" rel="noopener" title="打开事件合约前台"><img src="/logo.png" alt="LimeFinance"></a>
+    <h1>LimeEvent 多账户实盘后台</h1>
+    <span class="badge ok" style="margin-left:auto">共享双策略 · 零延迟并发下单</span>
+  </div>
+
+  <div class="engine-bar" id="engineBar"></div>
+
+  <div class="admin-toolbar">
+    <button type="button" onclick="openAddModal()">+ 新增账户</button>
+    <button type="button" class="ghost" onclick="loadAll()">刷新状态</button>
+    <a href="/" target="_blank" rel="noopener" style="text-decoration:none"><button type="button" class="ghost">打开独立监控</button></a>
+    <a href="https://www.limefinance.org/live?mode=event" target="_blank" rel="noopener" style="text-decoration:none"><button type="button" class="ghost">打开官网 Live</button></a>
+    <button type="button" class="ghost" style="margin-left:auto" onclick="doLogout()">退出登录</button>
+  </div>
+
+  <p class="hint">底层 V7 六家族 与 1s 影子指数 引擎持续运行。任一策略触发信号时，对所有「总开关开启 + 对应策略开启」的账户并发同时下单（无串行延迟），风控与冷却各账户完全独立。</p>
+
+  <div class="table-wrap">
+    <table id="tbl">
+      <thead>
+        <tr>
+          <th>账户</th>
+          <th>凭证与实时余额</th>
+          <th>初始 / 每单</th>
+          <th>实盘战绩</th>
+          <th>策略开关（V7 / 1s）</th>
+          <th>总开关 / 展示</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody id="tblBody"></tbody>
+    </table>
+  </div>
+</div>
+
+<!-- 新增 / 编辑账户弹窗 -->
+<div class="modal-mask" id="editMask" style="display:none" onclick="closeModal()"></div>
+<div class="modal-card" id="editModal" style="display:none">
+  <h2 id="modalTitle">新增账户</h2>
+  <div class="grid-2">
+    <div>
+      <label class="field-label">账户名称</label>
+      <input id="m-name" placeholder="例如 K1 / 主账户">
+    </div>
+    <div>
+      <label class="field-label">URL 标识（可选，自动生成）</label>
+      <input id="m-slug" placeholder="例如 k1">
+    </div>
+  </div>
+
+  <div class="section-box">
+    <div class="section-head-row">
+      <span class="section-title">币安事件合约凭证（AES-256 加密存储）</span>
+      <span id="m-cred-hint" class="sub" style="margin:0"></span>
+    </div>
+    <label class="field-label" style="margin-top:0">方式 A：完整凭证 JSON / 一键粘贴抓包请求头 / cURL（自动提取 x-token、bnc-uuid、cookie 等）</label>
+    <textarea id="m-raw-capture" placeholder="可直接粘贴 Reqable / Charles / Markdown 抓包头或 JSON；编辑已有账户时会直接显示已保存凭证"></textarea>
+    <div class="grid-2">
+      <div>
+        <label class="field-label" style="margin-top:0">方式 B：x-token</label>
+        <input id="m-xtoken" placeholder="粘贴或直接编辑 x-token">
+      </div>
+      <div>
+        <label class="field-label" style="margin-top:0">bnc-uuid（可选）</label>
+        <input id="m-bncuuid" placeholder="可选">
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <button type="button" class="ghost" id="btnTestCreds" onclick="testCreds(true)">测试凭证并获取余额</button>
+      <button type="button" class="ghost" onclick="copySavedCreds()">复制凭证</button>
+      <span class="ib-status" id="credStatus"></span>
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <div>
+      <label class="field-label">初始金额 (USDT)</label>
+      <div class="ib-row">
+        <input id="m-init" type="number" step="any" placeholder="点击右侧按钮自动填入当前权益">
+        <button type="button" class="ghost" style="margin:0;white-space:nowrap" onclick="testCreds(true)">取当前权益</button>
+      </div>
+    </div>
+    <div>
+      <label class="field-label">每单下单金额 (USDT，≥5)</label>
+      <input id="m-stake" type="number" step="1" min="5" value="5">
+    </div>
+  </div>
+
+  <div class="section-box">
+    <div class="section-head-row">
+      <span class="section-title">策略 1：V7 六家族（1m 多周期）</span>
+      <label class="switch"><input id="m-v7-on" type="checkbox" checked><span class="slider"></span></label>
+    </div>
+    <div class="grid-2">
+      <div>
+        <div class="field-label" style="margin-top:0">启用周期</div>
+        <div class="check-group" style="margin-top:6px">
+          <label><input type="checkbox" id="m-h10" checked> 10m</label>
+          <label><input type="checkbox" id="m-h30" checked> 30m</label>
+          <label><input type="checkbox" id="m-h60" checked> 60m</label>
+        </div>
+      </div>
+      <div>
+        <label class="field-label" style="margin-top:0">V7 冷却秒数</label>
+        <input id="m-v7-cd" type="number" min="10" value="120">
+      </div>
+    </div>
+  </div>
+
+  <div class="section-box">
+    <div class="section-head-row">
+      <span class="section-title">策略 2：1s 影子指数（8 成分所 10m）</span>
+      <label class="switch"><input id="m-1s-on" type="checkbox"><span class="slider"></span></label>
+    </div>
+    <div class="grid-2">
+      <div>
+        <label class="field-label" style="margin-top:0">资金解锁门槛 USDT（0 = 立即开启；50 = 权益 &gt; 50U 解锁）</label>
+        <input id="m-1s-unlock" type="number" step="any" min="0" value="0">
+      </div>
+      <div>
+        <label class="field-label" style="margin-top:0">1s 冷却秒数</label>
+        <input id="m-1s-cd" type="number" min="10" value="180">
+      </div>
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <div class="check-group" style="margin-top:8px">
+      <label><input type="checkbox" id="m-enabled" checked> 启用自动实盘下单</label>
+      <label><input type="checkbox" id="m-visible" checked> 在前台 / 官网 Live 展示</label>
+    </div>
+    <div>
+      <label class="field-label">备注（可选）</label>
+      <input id="m-notes" placeholder="例如：主力账户">
+    </div>
+  </div>
+
+  <div class="modal-actions">
+    <button type="button" id="btnResetStart" class="danger" style="margin-right:auto;display:none" onclick="resetStartNow()">重置统计起点</button>
+    <button type="button" id="btnSave" onclick="saveAccount()">保存并即时生效</button>
+    <button type="button" class="ghost" onclick="closeModal()">取消</button>
+  </div>
+</div>
+
+<script>
+let accountsCache = [];
+let engineCfg = {};
+let editingId = null;
+let origCredsSnapshot = null;
+
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function fmtTs(ts){
+  if(!ts) return '—';
+  const d = new Date((Number(ts)+8*3600)*1000);
+  const p = n => String(n).padStart(2,'0');
+  return `${p(d.getUTCMonth()+1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+}
+async function api(path, opts, silentAuth){
+  const r = await fetch(path, opts);
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok){
+    if(r.status === 401 && !silentAuth) showLogin('登录已过期，请重新输入 Google 验证码');
+    throw new Error(j.error || ('HTTP ' + r.status));
+  }
+  return j;
+}
+function showLogin(msg){
+  document.getElementById('loginCard').style.display = 'block';
+  document.getElementById('adminView').style.display = 'none';
+  if(msg != null) document.getElementById('loginMsg').textContent = msg;
+}
+async function init(){
+  try{
+    await loadAll(true);
+    document.getElementById('loginCard').style.display = 'none';
+    document.getElementById('adminView').style.display = 'block';
+  }catch(e){}
+}
+init();
+
+async function doLogin(){
+  const code = document.getElementById('pw').value.trim();
+  document.getElementById('loginMsg').textContent = '';
+  try{
+    await api('/admin/api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({code})}, true);
+    document.getElementById('pw').value = '';
+    document.getElementById('loginCard').style.display = 'none';
+    document.getElementById('adminView').style.display = 'block';
+    await loadAll();
+  }catch(e){
+    document.getElementById('loginMsg').textContent = '登录失败：' + e.message;
+  }
+}
+
+async function doLogout(){
+  try{ await fetch('/admin/api/logout', {method:'POST'}); }catch(e){}
+  showLogin('');
+}
+
+async function loadAll(silentAuth){
+  const j = await api('/admin/api/accounts', undefined, !!silentAuth);
+  accountsCache = j.accounts || [];
+  engineCfg = j.engine_config || {};
+  renderEngineBar(j.market || {}, j.v7_runtime || {});
+  renderTable();
+}
+
+function renderEngineBar(mkt, v7){
+  const globalOn = engineCfg.global_trading_enabled !== false;
+  const v7On = engineCfg.v7_engine_enabled !== false;
+  const s1On = engineCfg.shadow_1s_engine_enabled !== false;
+  const btcPx = mkt.btc_idx ? Number(mkt.btc_idx).toFixed(2) : '—';
+  const ethPx = mkt.eth_idx ? Number(mkt.eth_idx).toFixed(2) : '—';
+  const v7Ready = !!v7.ready;
+  document.getElementById('engineBar').innerHTML = `
+    <div class="engine-pill">
+      <span class="dot ${globalOn?'':'off'}"></span>
+      <strong>全局总控</strong>
+      <label class="switch"><input type="checkbox" ${globalOn?'checked':''} onchange="toggleEngine('global_trading_enabled', this.checked)"><span class="slider"></span></label>
+    </div>
+    <div class="engine-pill">
+      <span class="dot ${v7On && v7Ready ? '' : (v7On ? 'warn' : 'off')}"></span>
+      <span>V7 六家族 ${v7.threshold_pct ? `(阈值 ${v7.threshold_pct}%)` : '(初始化中)'}</span>
+      <label class="switch"><input type="checkbox" ${v7On?'checked':''} onchange="toggleEngine('v7_engine_enabled', this.checked)"><span class="slider"></span></label>
+    </div>
+    <div class="engine-pill">
+      <span class="dot ${s1On && (mkt.btc_n_live||0)>=5 ? '' : 'off'}"></span>
+      <span>1s 影子指数 (${mkt.btc_n_live||0}/8 所)</span>
+      <label class="switch"><input type="checkbox" ${s1On?'checked':''} onchange="toggleEngine('shadow_1s_engine_enabled', this.checked)"><span class="slider"></span></label>
+    </div>
+    <div style="margin-left:auto;color:rgba(209,250,229,.75)" class="mono">
+      BTC $${btcPx} · ETH $${ethPx}
+    </div>
+  `;
+}
+
+async function toggleEngine(field, val){
+  try{
+    await api('/admin/api/engine-config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({[field]: val})});
+    await loadAll();
+  }catch(e){ alert('更新失败：'+e.message); await loadAll(); }
+}
+
+function renderTable(){
+  const body = document.getElementById('tblBody');
+  if(!accountsCache.length){
+    body.innerHTML = '<tr><td colspan="7" style="text-align:center;color:rgba(209,250,229,.55);padding:32px">暂无实盘账户，点击上方「+ 新增账户」添加。</td></tr>';
+    return;
+  }
+  body.innerHTML = accountsCache.map((a, i) => {
+    const rt = a.runtime || {};
+    const st = a.stats || {};
+    const cs = a.creds_summary || {};
+    const authBadge = !cs.has_token
+      ? '<span class="badge muted">未配置凭证</span>'
+      : (rt.auth_ok ? '<span class="badge ok">凭证正常</span>' : `<span class="badge err" title="${esc(rt.auth_msg)}">凭证异常</span>`);
+    const s1GateText = a.shadow_1s_unlock_balance > 0
+      ? (rt.shadow_1s_unlocked ? `> ${a.shadow_1s_unlock_balance}U 已解锁` : `> ${a.shadow_1s_unlock_balance}U 解锁`)
+      : '立即启用';
+    const pnlCls = (st.pnl||0) >= 0 ? '#4ade80' : '#f87171';
+    return `
+      <tr>
+        <td>
+          <div style="font-weight:700;font-size:14px">${esc(a.name)}</div>
+          <div class="sub mono">/${esc(a.slug)}${a.notes ? ' · ' + esc(a.notes) : ''}</div>
+        </td>
+        <td>
+          <div>${authBadge} <span class="mono" style="font-weight:700;margin-left:4px">${Number(rt.effective_balance_usdt||0).toFixed(2)} U</span></div>
+          <div class="sub mono">可用 ${Number(rt.available_usdt||0).toFixed(2)} U · 进行中 ${rt.ongoing_count||0} 单 · ${esc(cs.token_mask||'')}</div>
+        </td>
+        <td class="mono">
+          <div>初始 ${Number(a.initial_balance||0).toFixed(2)} U</div>
+          <div class="sub">每单 ${Number(a.order_amount||5).toFixed(0)} U</div>
+        </td>
+        <td class="mono">
+          <div>${st.wins||0}胜/${st.losses||0}负 (${Number(st.win_rate_pct||0).toFixed(1)}%)</div>
+          <div class="sub" style="color:${pnlCls};font-weight:700">${(st.pnl||0)>=0?'+':''}${Number(st.pnl||0).toFixed(2)} USDT</div>
+        </td>
+        <td>
+          <div class="strat-cell">
+            <div class="strat-row">
+              <label class="switch"><input type="checkbox" ${a.v7_enabled?'checked':''} onchange="toggleField(${a.id},'v7_enabled',this.checked)"><span class="slider"></span></label>
+              <span>V7 (${(a.v7_horizons||[]).join('/')}m)</span>
+            </div>
+            <div class="strat-row">
+              <label class="switch"><input type="checkbox" ${a.shadow_1s_enabled?'checked':''} onchange="toggleField(${a.id},'shadow_1s_enabled',this.checked)"><span class="slider"></span></label>
+              <span>1s (${esc(s1GateText)})</span>
+            </div>
+          </div>
+        </td>
+        <td>
+          <div class="strat-cell">
+            <div class="strat-row">
+              <label class="switch"><input type="checkbox" ${a.enabled?'checked':''} onchange="toggleField(${a.id},'enabled',this.checked)"><span class="slider"></span></label>
+              <span>${a.enabled?'下单中':'已暂停'}</span>
+            </div>
+            <div class="strat-row">
+              <label class="switch"><input type="checkbox" ${a.visible?'checked':''} onchange="toggleField(${a.id},'visible',this.checked)"><span class="slider"></span></label>
+              <span class="sub" style="margin:0">${a.visible?'前台可见':'已隐藏'}</span>
+            </div>
+          </div>
+        </td>
+        <td>
+          <button type="button" class="ghost move-btn" onclick="moveAcc(${i},-1)" title="上移">↑</button>
+          <button type="button" class="ghost move-btn" onclick="moveAcc(${i},1)" title="下移">↓</button>
+          <button type="button" class="ghost" onclick="openEditModal(${i})">编辑</button>
+          <button type="button" class="danger" onclick="delAcc(${i})">删除</button>
+        </td>
+      </tr>`;
+  }).join('');
+}
+
+function renderSignals(rows){
+  const el = document.getElementById('sigList');
+  if(!rows.length){
+    el.innerHTML = '<div class="sub">暂无信号日志</div>';
+    return;
+  }
+  const idToName = {};
+  accountsCache.forEach(a => { idToName[a.id] = a.name; });
+  el.innerHTML = rows.map(s => {
+    const cls = s.action === 'PLACED' ? 'ok' : (s.action === 'FAIL' ? 'err' : (s.action === 'SKIP_GATE' ? 'warn' : 'muted'));
+    const accName = s.account_id ? (idToName[s.account_id] || ('#' + s.account_id)) : '全局';
+    return `<div class="sig-item mono">
+      <span style="color:rgba(209,250,229,.55)">${fmtTs(s.ts)}</span>
+      <span class="badge muted">${esc(accName)}</span>
+      <span class="badge muted">${esc(s.engine)}</span>
+      <strong>${esc(s.symbol)} ${s.horizon_m}m ${esc(s.direction)}</strong>
+      <span>score=${Number(s.score||0).toFixed(4)}</span>
+      <span class="badge ${cls}">${esc(s.action)}</span>
+      <span style="color:rgba(209,250,229,.65)">${esc(s.detail||'')}</span>
+    </div>`;
+  }).join('');
+}
+
+async function toggleField(id, field, val){
+  try{
+    await api('/admin/api/accounts/toggle', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id, field, value:val})});
+    await loadAll();
+  }catch(e){ alert('切换失败：'+e.message); await loadAll(); }
+}
+
+async function moveAcc(i, dir){
+  const to = i + dir;
+  if(to < 0 || to >= accountsCache.length) return;
+  try{
+    await api('/admin/api/accounts/reorder', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({from:i, to})});
+    await loadAll();
+  }catch(e){ alert('排序失败：'+e.message); }
+}
+
+async function delAcc(i){
+  const a = accountsCache[i];
+  if(!a) return;
+  if(!confirm(`确认删除账户「${a.name}」？删除后将立即停止该账户下单（历史订单记录仍保留在数据库）。`)) return;
+  try{
+    await api('/admin/api/accounts/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id:a.id})});
+    await loadAll();
+  }catch(e){ alert('删除失败：'+e.message); }
+}
+
+function setCredStatus(msg, cls){
+  const el = document.getElementById('credStatus');
+  el.textContent = msg || '';
+  el.className = 'ib-status' + (cls ? ' ' + cls : '');
+}
+
+function openAddModal(){
+  editingId = null;
+  origCredsSnapshot = null;
+  document.getElementById('modalTitle').textContent = '新增实盘账户';
+  document.getElementById('m-name').value = '';
+  document.getElementById('m-slug').value = '';
+  document.getElementById('m-raw-capture').value = '';
+  document.getElementById('m-xtoken').value = '';
+  document.getElementById('m-bncuuid').value = '';
+  document.getElementById('m-cred-hint').textContent = '';
+  document.getElementById('m-init').value = '';
+  document.getElementById('m-stake').value = '5';
+  document.getElementById('m-v7-on').checked = true;
+  document.getElementById('m-h10').checked = true;
+  document.getElementById('m-h30').checked = true;
+  document.getElementById('m-h60').checked = true;
+  document.getElementById('m-v7-cd').value = '120';
+  document.getElementById('m-1s-on').checked = false;
+  document.getElementById('m-1s-unlock').value = '0';
+  document.getElementById('m-1s-cd').value = '180';
+  document.getElementById('m-enabled').checked = true;
+  document.getElementById('m-visible').checked = true;
+  document.getElementById('m-notes').value = '';
+  document.getElementById('btnResetStart').style.display = 'none';
+  setCredStatus('', '');
+  document.getElementById('editMask').style.display = 'block';
+  document.getElementById('editModal').style.display = 'flex';
+}
+
+function openEditModal(i){
+  const a = accountsCache[i];
+  if(!a) return;
+  editingId = a.id;
+  const creds = a.creds && typeof a.creds === 'object' ? a.creds : {};
+  const rawJson = Object.keys(creds).length ? JSON.stringify(creds, null, 2) : '';
+  const xtok = String(creds.x_token || '');
+  const uid = String(creds.bnc_uuid || '');
+  origCredsSnapshot = { rawJson, xtok, uid };
+  document.getElementById('modalTitle').textContent = `编辑账户：${a.name}`;
+  document.getElementById('m-name').value = a.name || '';
+  document.getElementById('m-slug').value = a.slug || '';
+  document.getElementById('m-raw-capture').value = rawJson;
+  document.getElementById('m-xtoken').value = xtok;
+  document.getElementById('m-bncuuid').value = uid;
+  document.getElementById('m-cred-hint').textContent = xtok ? '已载入当前保存凭证（可直接查看、复制或修改）' : '尚未配置凭证';
+  document.getElementById('m-init').value = a.initial_balance ?? 0;
+  document.getElementById('m-stake').value = a.order_amount ?? 5;
+  document.getElementById('m-v7-on').checked = !!a.v7_enabled;
+  const hs = a.v7_horizons || [10,30,60];
+  document.getElementById('m-h10').checked = hs.includes(10);
+  document.getElementById('m-h30').checked = hs.includes(30);
+  document.getElementById('m-h60').checked = hs.includes(60);
+  document.getElementById('m-v7-cd').value = a.v7_cooldown_sec ?? 120;
+  document.getElementById('m-1s-on').checked = !!a.shadow_1s_enabled;
+  document.getElementById('m-1s-unlock').value = a.shadow_1s_unlock_balance ?? 0;
+  document.getElementById('m-1s-cd').value = a.shadow_1s_cooldown_sec ?? 180;
+  document.getElementById('m-enabled').checked = !!a.enabled;
+  document.getElementById('m-visible').checked = !!a.visible;
+  document.getElementById('m-notes').value = a.notes || '';
+  document.getElementById('btnResetStart').style.display = 'inline-block';
+  setCredStatus('', '');
+  document.getElementById('editMask').style.display = 'block';
+  document.getElementById('editModal').style.display = 'flex';
+}
+
+function closeModal(){
+  editingId = null;
+  origCredsSnapshot = null;
+  document.getElementById('editMask').style.display = 'none';
+  document.getElementById('editModal').style.display = 'none';
+}
+
+async function copySavedCreds(){
+  const raw = document.getElementById('m-raw-capture').value.trim();
+  const xtok = document.getElementById('m-xtoken').value.trim();
+  const txt = raw || xtok;
+  if(!txt){ setCredStatus('当前没有可复制的凭证', 'is-err'); return; }
+  try{
+    await navigator.clipboard.writeText(txt);
+    setCredStatus('已复制凭证到剪贴板', 'is-ok');
+  }catch(e){
+    setCredStatus('复制失败，请手动选中复制', 'is-err');
+  }
+}
+
+function collectCredsPayload(){
+  const raw = document.getElementById('m-raw-capture').value.trim();
+  const xtok = document.getElementById('m-xtoken').value.trim();
+  const uid = document.getElementById('m-bncuuid').value.trim();
+  const c = {};
+  if(origCredsSnapshot){
+    const rawChanged = raw !== origCredsSnapshot.rawJson.trim();
+    const tokChanged = xtok !== origCredsSnapshot.xtok.trim();
+    const uidChanged = uid !== origCredsSnapshot.uid.trim();
+    if(!rawChanged && !tokChanged && !uidChanged) return {};
+    if(rawChanged && raw) c.raw_capture = raw;
+    if(tokChanged && xtok) c.x_token = xtok;
+    if(uidChanged && uid) c.bnc_uuid = uid;
+    return c;
+  }
+  if(raw) c.raw_capture = raw;
+  if(xtok) c.x_token = xtok;
+  if(uid) c.bnc_uuid = uid;
+  return c;
+}
+
+async function testCreds(fillInit){
+  const btn = document.getElementById('btnTestCreds');
+  btn.disabled = true;
+  setCredStatus('正在向币安校验凭证并查询余额…', '');
+  try{
+    const creds = collectCredsPayload();
+    const body = { creds };
+    if(editingId) body.account_id = editingId;
+    const j = await api('/admin/api/test-creds', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    setCredStatus(`校验通过！当前权益 ${j.effective_balance_usdt} USDT（可用 ${j.available_usdt} U，进行中 ${j.ongoing_count}/${j.max_open_orders}）`, 'is-ok');
+    if(fillInit){
+      const initEl = document.getElementById('m-init');
+      if(!initEl.value || Number(initEl.value) <= 0 || fillInit === true){
+        initEl.value = j.effective_balance_usdt;
+      }
+    }
+  }catch(e){
+    setCredStatus('校验失败：' + e.message, 'is-err');
+  }finally{
+    btn.disabled = false;
+  }
+}
+
+async function saveAccount(){
+  const btn = document.getElementById('btnSave');
+  const horizons = [];
+  if(document.getElementById('m-h10').checked) horizons.push(10);
+  if(document.getElementById('m-h30').checked) horizons.push(30);
+  if(document.getElementById('m-h60').checked) horizons.push(60);
+  const body = {
+    id: editingId,
+    name: document.getElementById('m-name').value.trim(),
+    slug: document.getElementById('m-slug').value.trim(),
+    creds: collectCredsPayload(),
+    initial_balance: parseFloat(document.getElementById('m-init').value) || 0,
+    order_amount: parseFloat(document.getElementById('m-stake').value) || 5,
+    v7_enabled: document.getElementById('m-v7-on').checked,
+    v7_horizons: horizons.length ? horizons : [10, 30, 60],
+    v7_cooldown_sec: parseInt(document.getElementById('m-v7-cd').value, 10) || 120,
+    shadow_1s_enabled: document.getElementById('m-1s-on').checked,
+    shadow_1s_unlock_balance: parseFloat(document.getElementById('m-1s-unlock').value) || 0,
+    shadow_1s_cooldown_sec: parseInt(document.getElementById('m-1s-cd').value, 10) || 180,
+    enabled: document.getElementById('m-enabled').checked,
+    visible: document.getElementById('m-visible').checked,
+    notes: document.getElementById('m-notes').value.trim(),
+  };
+  if(!body.name){ alert('请填写账户名称'); return; }
+  btn.disabled = true;
+  try{
+    await api('/admin/api/accounts', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    closeModal();
+    await loadAll();
+  }catch(e){
+    alert('保存失败：' + e.message);
+  }finally{
+    btn.disabled = false;
+  }
+}
+
+async function resetStartNow(){
+  if(!editingId) return;
+  if(!confirm('确认将该账户的订单展示/胜率统计起点重置为当前时间？历史数据不会删除，仅前台只统计此刻之后的新订单。')) return;
+  try{
+    await api('/admin/api/accounts/reset-start', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id:editingId})});
+    closeModal();
+    await loadAll();
+  }catch(e){ alert('重置失败：'+e.message); }
+}
+
+setInterval(() => {
+  if(!document.hidden && document.getElementById('adminView').style.display === 'block' && document.getElementById('editModal').style.display === 'none'){
+    loadAll().catch(()=>{});
+  }
+}, 5000);
+</script>
+</body>
+</html>

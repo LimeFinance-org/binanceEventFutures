@@ -154,10 +154,12 @@ class CausalAdaptiveThreshold:
         fallback_threshold: float,
         window_days: int = 7,
         persist_path: Path | None = None,
+        min_threshold: float = 0.590,
     ):
         self.target_daily = int(target_daily)
         self.n_streams = max(1, int(n_streams))
         self.fallback_threshold = float(fallback_threshold)
+        self.min_threshold = float(min_threshold)
         self.window_days = int(window_days)
         self.max_len = self.window_days * 1440 * self.n_streams
         self.persist_path = persist_path
@@ -174,10 +176,10 @@ class CausalAdaptiveThreshold:
 
     def current_threshold(self) -> float:
         if self.target_daily <= 0 or len(self.buf) < max(200, 120 * self.n_streams):
-            return self.fallback_threshold
+            return max(self.min_threshold, self.fallback_threshold)
         desired = self.target_daily * (len(self.buf) / float(1440 * self.n_streams))
         q = max(0.0, min(0.9999, 1.0 - desired / float(len(self.buf))))
-        return float(np.quantile(np.fromiter(self.buf, dtype=np.float32), q))
+        return max(self.min_threshold, float(np.quantile(np.fromiter(self.buf, dtype=np.float32), q)))
 
     def observe(self, confs: list[float]) -> None:
         for c in confs:
@@ -205,9 +207,11 @@ def compute_kelly_stake(conf: float, payout: float, base_stake: float, enabled: 
 class LiveMultiSourceState:
     """Maintains strictly causal 1-minute ring buffers + live WebSocket L2 orderbooks + 8-venue BBO state."""
 
-    def __init__(self, max_minutes: int = 1650):
+    def __init__(self, max_minutes: int = 1650, macro_max_minutes: int = 10300):
         self.max_minutes = max_minutes
+        self.macro_max_minutes = macro_max_minutes
         self.rows: dict[str, dict[int, dict]] = {s: defaultdict(dict) for s in SYMBOLS}
+        self.macro_bars: dict[str, dict[int, dict[str, float]]] = {s: defaultdict(dict) for s in SYMBOLS}
         self.mp_rows: dict[int, dict] = defaultdict(dict)
         self.ext_rows: dict[int, dict] = defaultdict(dict)
         self.s1_rows: dict[int, dict] = defaultdict(dict)
@@ -355,9 +359,12 @@ class LiveMultiSourceState:
 
     def trim(self, cur_min: int) -> None:
         cut = cur_min - self.max_minutes
+        macro_cut = cur_min - self.macro_max_minutes
         for s in SYMBOLS:
             for m in [k for k in self.rows[s] if k < cut]:
                 del self.rows[s][m]
+            for m in [k for k in self.macro_bars[s] if k < macro_cut]:
+                del self.macro_bars[s][m]
             for m in [k for k in self.ws_agg_accum[s] if k < cur_min - 10]:
                 del self.ws_agg_accum[s][m]
         for store in (self.mp_rows, self.ext_rows, self.s1_rows):
@@ -611,6 +618,7 @@ async def refresh_binance_core_klines(session: aiohttp.ClientSession, state: Liv
         for r in idx_k:
             m = int(r[0]) // 60000
             state.rows[sym][m].update({"idx_open": float(r[1]), "idx_high": float(r[2]), "idx_low": float(r[3]), "idx_close": float(r[4])})
+            state.macro_bars[sym][m]["idx_close"] = float(r[4])
         for r in fut_k:
             m = int(r[0]) // 60000
             state.rows[sym][m].update({
@@ -618,12 +626,18 @@ async def refresh_binance_core_klines(session: aiohttp.ClientSession, state: Liv
                 "fut_volume": float(r[5]), "fut_quote_volume": float(r[7]), "fut_count": float(r[8]),
                 "fut_taker_buy_volume": float(r[9]), "fut_taker_buy_quote_volume": float(r[10]),
             })
+            state.macro_bars[sym][m].update({
+                "fut_volume": float(r[5]), "fut_quote_volume": float(r[7]), "fut_taker_buy_quote_volume": float(r[10]),
+            })
         for r in spot_k:
             m = int(r[0]) // 60000
             state.rows[sym][m].update({
                 "spot_open": float(r[1]), "spot_high": float(r[2]), "spot_low": float(r[3]), "spot_close": float(r[4]),
                 "spot_volume": float(r[5]), "spot_quote_volume": float(r[7]), "spot_count": float(r[8]),
                 "spot_taker_buy_volume": float(r[9]), "spot_taker_buy_quote_volume": float(r[10]),
+            })
+            state.macro_bars[sym][m].update({
+                "spot_quote_volume": float(r[7]), "spot_taker_buy_quote_volume": float(r[10]),
             })
         for r in prem_k:
             m = int(r[0]) // 60000
@@ -725,21 +739,66 @@ def start_shadow_ws_tasks(session: aiohttp.ClientSession, state: LiveMultiSource
     ]
 
 
-async def bootstrap_history(session: aiohttp.ClientSession, state: LiveMultiSourceState, proxy: str | None) -> float:
-    print("[Bootstrap] Syncing Binance server clock & fetching 1500m klines, 5 constituent exchanges, metrics, L2 depth & funding...", flush=True)
-    clock_offset = 0.0
+async def _fetch_paginated_klines(session: aiohttp.ClientSession, url_base: str, query_prefix: str, total_bars: int, max_per_req: int, proxy: str | None) -> list:
+    out: list = []
+    end_ms: int | None = None
+    while len(out) < total_bars:
+        lim = min(max_per_req, total_bars - len(out))
+        u = f"{url_base}?{query_prefix}&interval=1m&limit={lim}"
+        if end_ms is not None:
+            u += f"&endTime={end_ms}"
+        batch = await rest_get(session, u, proxy, 10.0)
+        if not batch:
+            break
+        out = batch + out
+        if len(batch) < lim:
+            break
+        end_ms = int(batch[0][0]) - 1
+    return out[-total_bars:]
+
+
+async def refresh_clock_and_funding(session: aiohttp.ClientSession, state: LiveMultiSourceState, proxy: str | None, prev_offset: float = 0.0) -> float:
+    clock_offset = prev_offset
     try:
         t0 = time.time()
         st_js = await rest_get(session, f"{FAPI_REST}/fapi/v1/time", proxy, 6.0)
         t1 = time.time()
-        clock_offset = 0.5 * (t0 + t1) - float(st_js["serverTime"]) / 1000.0
-        print(f"[Bootstrap] Local - Binance clock offset = {clock_offset:+.2f}s (auto-compensated)", flush=True)
+        cand = 0.5 * (t0 + t1) - float(st_js["serverTime"]) / 1000.0
+        if abs(cand) < 60.0:
+            clock_offset = cand
     except Exception:
         pass
+    for sym in SYMBOLS:
+        try:
+            fr = await rest_get(session, f"{FAPI_REST}/fapi/v1/fundingRate?symbol={sym}&limit=30", proxy)
+            if isinstance(fr, list) and fr:
+                state.funding[sym] = [{"calc_time": int(x["fundingTime"]), "last_funding_rate": float(x["fundingRate"])} for x in fr]
+        except Exception:
+            pass
+    return clock_offset
+
+
+async def bootstrap_history(session: aiohttp.ClientSession, state: LiveMultiSourceState, proxy: str | None) -> float:
+    print("[Bootstrap] Syncing Binance server clock & fetching 7D macro + 1500m core klines, 5 constituent exchanges, metrics, L2 depth & funding...", flush=True)
+    clock_offset = await refresh_clock_and_funding(session, state, proxy, prev_offset=0.0)
+    print(f"[Bootstrap] Local - Binance clock offset = {clock_offset:+.2f}s (auto-compensated)", flush=True)
     await refresh_binance_core_klines(session, state, proxy, limit=1500)
     for sym in SYMBOLS:
-        fr = await rest_get(session, f"{FAPI_REST}/fapi/v1/fundingRate?symbol={sym}&limit=30", proxy)
-        state.funding[sym] = [{"calc_time": int(x["fundingTime"]), "last_funding_rate": float(x["fundingRate"])} for x in fr]
+        try:
+            idx_k, fut_k, spot_k = await asyncio.gather(
+                _fetch_paginated_klines(session, f"{FAPI_REST}/fapi/v1/indexPriceKlines", f"pair={sym}", 10200, 1500, proxy),
+                _fetch_paginated_klines(session, f"{FAPI_REST}/fapi/v1/klines", f"symbol={sym}", 4500, 1500, proxy),
+                _fetch_paginated_klines(session, f"{SPOT_REST}/api/v3/klines", f"symbol={sym}", 4500, 1000, proxy),
+            )
+            mb = state.macro_bars[sym]
+            for r in idx_k:
+                mb[int(r[0]) // 60000]["idx_close"] = float(r[4])
+            for r in fut_k:
+                mb[int(r[0]) // 60000].update({"fut_volume": float(r[5]), "fut_quote_volume": float(r[7]), "fut_taker_buy_quote_volume": float(r[10])})
+            for r in spot_k:
+                mb[int(r[0]) // 60000].update({"spot_quote_volume": float(r[7]), "spot_taker_buy_quote_volume": float(r[10])})
+        except Exception as e:
+            print(f"[Bootstrap] 7D macro backfill warn ({sym}): {e}", flush=True)
     srv_now = time.time() - clock_offset
     await asyncio.gather(
         refresh_multipair(session, state, proxy, limit=300),
@@ -747,7 +806,8 @@ async def bootstrap_history(session: aiohttp.ClientSession, state: LiveMultiSour
         refresh_metrics_and_depth(session, state, proxy, use_ws_book=False),
         refresh_1s_spot_micro(session, state, int(srv_now // 60) - 1, proxy),
     )
-    print("[Bootstrap] All V7 multi-source buffers ready!", flush=True)
+    mc = {s: len(state.macro_bars[s]) for s in SYMBOLS}
+    print(f"[Bootstrap] All V7.1 multi-source buffers ready! (7d_macro={mc})", flush=True)
     return clock_offset
 
 
@@ -771,8 +831,14 @@ def evaluate_live_portfolio(
     Xe_l, me, _, _ = build_v6_linear_features("ETHUSDT", df_e, df_b, state.funding_df("ETHUSDT"), df_mp, df_ext, df_s1)
     Xb_g = build_v6_spoof_free_gbdt_features("BTCUSDT", df_b, df_e, state.funding_df("BTCUSDT"), df_mp, df_ext, df_s1)
     Xe_g = build_v6_spoof_free_gbdt_features("ETHUSDT", df_e, df_b, state.funding_df("ETHUSDT"), df_mp, df_ext, df_s1)
-    Mb_row = build_forward_magnitude_features(df_b, mb["sig10"])[-1:, :]
-    Me_row = build_forward_magnitude_features(df_e, me["sig10"])[-1:, :]
+    Mb_row = build_forward_magnitude_features(df_b, mb["sig10"])[-1:, :].copy()
+    Me_row = build_forward_magnitude_features(df_e, me["sig10"])[-1:, :].copy()
+    try:
+        from live_hub.hub_v7_engine import patch_long_horizon_macro_features
+        patch_long_horizon_macro_features(state, "BTCUSDT", eval_min, Xb_l, Xb_g, Mb_row)
+        patch_long_horizon_macro_features(state, "ETHUSDT", eval_min, Xe_l, Xe_g, Me_row)
+    except Exception:
+        pass
     sig_row = {
         "BTCUSDT": np.array([float(mb["sig10"].iloc[-1])], dtype=np.float64),
         "ETHUSDT": np.array([float(me["sig10"].iloc[-1])], dtype=np.float64),
@@ -1026,6 +1092,7 @@ async def run_paper_trader(
     connector = aiohttp.TCPConnector(limit=64, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as session:
         clock_offset = await bootstrap_history(session, state, proxy)
+        last_meta_refresh_ts = time.time()
         bg_tasks: list[asyncio.Task] = []
         if use_ws:
             bg_tasks.append(asyncio.create_task(binance_ws_market_loop(session, state, proxy)))
@@ -1040,6 +1107,9 @@ async def run_paper_trader(
 
                 if cur_min > state.last_eval_min and (now % 60) >= 1.2:
                     state.last_eval_min = cur_min
+                    if (time.time() - last_meta_refresh_ts) >= 1200.0:
+                        last_meta_refresh_ts = time.time()
+                        clock_offset = await refresh_clock_and_funding(session, state, proxy, prev_offset=clock_offset)
                     try:
                         await asyncio.gather(
                             refresh_binance_core_klines(session, state, proxy, limit=3),

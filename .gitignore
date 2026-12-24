@@ -12,9 +12,22 @@ data/
 *.parquet
 *_oof_cache.pkl
 
-# Live paper trading runtime logs & state
+# Live runtime logs, state, databases & backups
 paper_trading/
+live_hub/data/
+live_hub/engine_config.json
+models/backup_*/
 *.log
+*.db
+*.db-*
+
+# Secrets & credentials (NEVER commit)
+*.env
+*.key
+*.pem
+*.har
+*secret*
+*credentials*
 
 # OS / IDE
 .DS_Store

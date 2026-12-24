@@ -133,6 +133,8 @@ def run_stage1_walk_forward(
     df_eth: pd.DataFrame, me: pd.DataFrame,
     core_idx: list[int],
     v6_reuse: dict | None = None,
+    reuse_nl: dict | None = None,
+    drop_raw_carry: bool = True,
 ) -> dict:
     t0 = time.time()
     lin_names = list(Xb_lin_df.columns)
@@ -153,15 +155,17 @@ def run_stage1_walk_forward(
     folds = make_walk_forward_folds(horizon)
     oof = {k: {"B": np.full(n, np.nan), "E": np.full(n, np.nan)} for k in ("bohn_full", "bohn_core", "cb", "xgb", "lgb", "mlp", "vol_mult")}
 
-    reuse_lin = (
-        v6_reuse is not None
-        and v6_reuse.get("folds") == folds
-        and len(v6_reuse["oof"]["bohn_full"]["B"]) == n
+    reuse_lin = False
+    reuse_nonlin = (
+        reuse_nl is not None
+        and reuse_nl.get("folds") == folds
+        and len(reuse_nl["oof"]["cb"]["B"]) == n
+        and "mlp" in reuse_nl["oof"]
     )
-    if reuse_lin:
-        for k in ("bohn_full", "bohn_core", "vol_mult"):
-            oof[k]["B"] = v6_reuse["oof"][k]["B"].copy()
-            oof[k]["E"] = v6_reuse["oof"][k]["E"].copy()
+    if reuse_nonlin:
+        for k in ("cb", "xgb", "lgb", "mlp", "vol_mult"):
+            oof[k]["B"] = reuse_nl["oof"][k]["B"].copy()
+            oof[k]["E"] = reuse_nl["oof"][k]["E"].copy()
 
     last_gm = None
     cb_m = xgb_m = lgb_m = mlp_m = None
@@ -174,8 +178,8 @@ def run_stage1_walk_forward(
     mlp_seeds = (42 + horizon, 137 + horizon) if horizon <= 30 else (42 + horizon,)
 
     print(
-        f"\n================ V7 STAGE-1 WALK-FORWARD: {horizon}m "
-        f"(mirror_stride={stride}, vol_alpha={v_alpha:.2f}, reuse_lin={reuse_lin}) ================",
+        f"\n================ V7.1 FULL-ANTISYM STAGE-1 WALK-FORWARD: {horizon}m "
+        f"(mirror_lin=True, drop_carry={drop_raw_carry}, reuse_nl={reuse_nonlin}) ================",
         flush=True,
     )
     for fname, t_s, t_e in folds:
@@ -185,20 +189,31 @@ def run_stage1_walk_forward(
         te = (ts >= t_s) & (ts < t_e)
 
         if not reuse_lin:
-            bf = FourHeadBohningEnsemble(lin_names, horizon=horizon, half_life=55.0, l2_main=45000.0)
+            bf = FourHeadBohningEnsemble(
+                lin_names, horizon=horizon, half_life=55.0, l2_main=45000.0,
+                mirror_antisym=True, drop_raw_carry=drop_raw_carry,
+            )
             bf.fit(Xb_l[tr], y_b[tr], z_b[tr], ts[tr], Xe_l[tr], y_e[tr], z_e[tr], ts[tr], ref_ts=t_s)
             oof["bohn_full"]["B"][te] = bf.predict_logits(Xb_l[te], "BTCUSDT")
             oof["bohn_full"]["E"][te] = bf.predict_logits(Xe_l[te], "ETHUSDT")
 
-            bc = FourHeadBohningEnsemble(core_names, horizon=horizon, half_life=52.0, l2_main=16000.0)
+            bc = FourHeadBohningEnsemble(
+                core_names, horizon=horizon, half_life=52.0, l2_main=16000.0,
+                mirror_antisym=True, drop_raw_carry=drop_raw_carry,
+            )
             bc.fit(Xb_l[tr][:, core_idx], y_b[tr], z_b[tr], ts[tr], Xe_l[tr][:, core_idx], y_e[tr], z_e[tr], ts[tr], ref_ts=t_s)
             oof["bohn_core"]["B"][te] = bc.predict_logits(Xb_l[te][:, core_idx], "BTCUSDT")
             oof["bohn_core"]["E"][te] = bc.predict_logits(Xe_l[te][:, core_idx], "ETHUSDT")
 
-            mag_m = ForwardMagnitudeModel(horizon=horizon, l2=2000.0, half_life=90.0)
-            mag_m.fit(Mb_mag[tr], lm_b[tr], sig_b[tr], ts[tr], Me_mag[tr], lm_e[tr], sig_e[tr], ts[tr], ref_ts=t_s)
-            oof["vol_mult"]["B"][te] = mag_m.vol_multiplier(Mb_mag[te], sig_b[te], "BTCUSDT", alpha=v_alpha)
-            oof["vol_mult"]["E"][te] = mag_m.vol_multiplier(Me_mag[te], sig_e[te], "ETHUSDT", alpha=v_alpha)
+            if not reuse_nonlin:
+                mag_m = ForwardMagnitudeModel(horizon=horizon, l2=2000.0, half_life=90.0)
+                mag_m.fit(Mb_mag[tr], lm_b[tr], sig_b[tr], ts[tr], Me_mag[tr], lm_e[tr], sig_e[tr], ts[tr], ref_ts=t_s)
+                oof["vol_mult"]["B"][te] = mag_m.vol_multiplier(Mb_mag[te], sig_b[te], "BTCUSDT", alpha=v_alpha)
+                oof["vol_mult"]["E"][te] = mag_m.vol_multiplier(Me_mag[te], sig_e[te], "ETHUSDT", alpha=v_alpha)
+
+        if reuse_nonlin:
+            print(f"  [{horizon:2d}m] Fold {fname:10s} (+SYM-LIN) in {time.time()-tf:5.1f}s", flush=True)
+            continue
 
         mk = (t_s.year, t_s.month)
         refit_g = (cb_m is None) or (mk != last_gm)
@@ -270,7 +285,7 @@ def run_stage1_walk_forward(
         print(f"  [{horizon:2d}m] Fold {fname:10s} ({'+SYM+MLP' if refit_g else 'predict ':8s}) in {time.time()-tf:5.1f}s", flush=True)
 
     print(f"  [{horizon:2d}m] Stage-1 finished in {time.time()-t0:.1f}s", flush=True)
-    return {"horizon": horizon, "folds": folds, "oof": oof}
+    return {"horizon": horizon, "folds": folds, "oof": oof, "mirror_linear_v71": True, "drop_raw_carry": drop_raw_carry}
 
 
 def evaluate_payout_table(sym_res: dict, n_days: float, payout: float, target_vols=(2, 5, 10, 20, 25, 50, 75, 100, 125, 150, 200)) -> pd.DataFrame:
@@ -391,6 +406,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--only-10m", action="store_true", help="Only run 10-minute primary horizon")
     parser.add_argument("--rebuild-oof", action="store_true", help="Recompute Stage-1 walk-forward OOF from scratch")
+    parser.add_argument("--refit-linear-only", action="store_true", help="Refit mirror-antisymmetric linear heads + zero-intercept calibrator while reusing existing exact-mirror GBDT/MLP/mag models")
+    parser.add_argument("--keep-raw-carry", action="store_true", help="Keep raw un-demeaned carry level columns in linear heads (for A/B testing)")
     parser.add_argument("--skip-live-fit", action="store_true", help="Skip final full-dataset live model fit")
     args = parser.parse_args()
 
@@ -425,13 +442,26 @@ def main():
         with open(V6_OOF_CACHE_PATH, "rb") as fp:
             v6_cache = pickle.load(fp)
 
+    drop_raw_carry = not args.keep_raw_carry
     updated_cache = False
     for h in horizons:
-        if h not in stage1_cache or len(stage1_cache[h]["oof"]["bohn_full"]["B"]) != len(Xb_lin) or "mlp" not in stage1_cache[h]["oof"]:
+        cached_h = stage1_cache.get(h)
+        need_refit = (
+            cached_h is None
+            or len(cached_h["oof"]["bohn_full"]["B"]) != len(Xb_lin)
+            or "mlp" not in cached_h["oof"]
+            or not cached_h.get("mirror_linear_v71")
+            or cached_h.get("drop_raw_carry") != drop_raw_carry
+            or args.refit_linear_only
+        )
+        if need_refit:
+            reuse_nl = cached_h if (args.refit_linear_only and not args.rebuild_oof and cached_h is not None) else None
             stage1_cache[h] = run_stage1_walk_forward(
                 h, Xb_lin, Xe_lin, Xb_gbdt, Xe_gbdt, Mb_mag, Me_mag,
                 df_btc, mb, df_eth, me, core_idx,
                 v6_reuse=v6_cache.get(h),
+                reuse_nl=reuse_nl,
+                drop_raw_carry=drop_raw_carry,
             )
             updated_cache = True
     if updated_cache:
@@ -529,7 +559,7 @@ def main():
         cm_b0 = (ts >= CAL_WARM_START) & (ts < cut_pre0) & np.isfinite(y_b) & np.isfinite(z_unit["B"])
         cm_e0 = (ts >= CAL_WARM_START) & (ts < cut_pre0) & np.isfinite(y_e) & np.isfinite(z_unit["E"])
         if cm_b0.sum() > 1000 and cm_e0.sum() > 1000:
-            lr0 = LogisticRegression(C=0.5, max_iter=300).fit(
+            lr0 = LogisticRegression(C=0.5, fit_intercept=False, max_iter=300).fit(
                 np.concatenate([z_unit["B"][cm_b0], z_unit["E"][cm_e0]]).reshape(-1, 1),
                 np.concatenate([y_b[cm_b0], y_e[cm_e0]]).astype(int),
             )
@@ -549,7 +579,7 @@ def main():
             cm_e = (ts >= CAL_WARM_START) & (ts < cut) & np.isfinite(y_e) & np.isfinite(z_unit["E"])
             X_tr = np.concatenate([z_unit["B"][cm_b], z_unit["E"][cm_e]]).reshape(-1, 1)
             y_tr = np.concatenate([y_b[cm_b], y_e[cm_e]]).astype(int)
-            lr = LogisticRegression(C=0.5, max_iter=300).fit(X_tr, y_tr)
+            lr = LogisticRegression(C=0.5, fit_intercept=False, max_iter=300).fit(X_tr, y_tr)
             for sk in ("B", "E"):
                 p_cal[sk][te] = lr.predict_proba(np.nan_to_num(z_unit[sk][te]).reshape(-1, 1))[:, 1]
 
@@ -592,7 +622,7 @@ def main():
 
         cm_b_all = (ts >= CAL_WARM_START) & np.isfinite(y_b) & np.isfinite(z_unit["B"])
         cm_e_all = (ts >= CAL_WARM_START) & np.isfinite(y_e) & np.isfinite(z_unit["E"])
-        live_cal = LogisticRegression(C=0.5, max_iter=300).fit(
+        live_cal = LogisticRegression(C=0.5, fit_intercept=False, max_iter=300).fit(
             np.concatenate([z_unit["B"][cm_b_all], z_unit["E"][cm_e_all]]).reshape(-1, 1),
             np.concatenate([y_b[cm_b_all], y_e[cm_e_all]]).astype(int),
         )
@@ -600,30 +630,46 @@ def main():
         if not args.skip_live_fit:
             tl = time.time()
             ref_now = ts.max() + pd.Timedelta(minutes=1)
-            live_super = DualRepSuperEnsemble(
-                lin_names, core_idx, gbdt_names, horizon=h,
-                vol_mod_alpha=VOL_MOD_ALPHA.get(h, 0.0),
-                lin_nl_gap_lam=LIN_NL_GAP_LAM,
-            )
-            live_super.fit_stage1(
-                Xb_lin.values, Xe_lin.values,
-                Xb_gbdt.values, Xe_gbdt.values,
-                y_b, z_b, y_e, z_e,
-                ts, ref_ts=ref_now, fit_gbdts=True,
-            )
-            live_mag = ForwardMagnitudeModel(horizon=h, l2=2000.0, half_life=90.0).fit(
-                Mb_mag, lm_b, mb["sig10"].values, ts,
-                Me_mag, lm_e, me["sig10"].values, ts,
-                ref_ts=ref_now,
-            )
-            live_super.mag_model = live_mag
+            if args.refit_linear_only and Path(str(super_pref) + ".pkl").exists():
+                live_super = DualRepSuperEnsemble.load(super_pref)
+                core_names_h = [lin_names[i] for i in core_idx]
+                live_super.bohn_full = FourHeadBohningEnsemble(
+                    lin_names, horizon=h, half_life=55.0, l2_main=45000.0,
+                    mirror_antisym=True, drop_raw_carry=drop_raw_carry,
+                ).fit(Xb_lin.values, y_b, z_b, ts, Xe_lin.values, y_e, z_e, ts, ref_ts=ref_now)
+                live_super.bohn_core = FourHeadBohningEnsemble(
+                    core_names_h, horizon=h, half_life=52.0, l2_main=16000.0,
+                    mirror_antisym=True, drop_raw_carry=drop_raw_carry,
+                ).fit(Xb_lin.values[:, core_idx], y_b, z_b, ts, Xe_lin.values[:, core_idx], y_e, z_e, ts, ref_ts=ref_now)
+            else:
+                live_super = DualRepSuperEnsemble(
+                    lin_names, core_idx, gbdt_names, horizon=h,
+                    vol_mod_alpha=VOL_MOD_ALPHA.get(h, 0.0),
+                    lin_nl_gap_lam=LIN_NL_GAP_LAM,
+                )
+                live_super.fit_stage1(
+                    Xb_lin.values, Xe_lin.values,
+                    Xb_gbdt.values, Xe_gbdt.values,
+                    y_b, z_b, y_e, z_e,
+                    ts, ref_ts=ref_now, fit_gbdts=True,
+                )
+                live_mag = ForwardMagnitudeModel(horizon=h, l2=2000.0, half_life=90.0).fit(
+                    Mb_mag, lm_b, mb["sig10"].values, ts,
+                    Me_mag, lm_e, me["sig10"].values, ts,
+                    ref_ts=ref_now,
+                )
+                live_super.mag_model = live_mag
             live_super.z_lin_std = rstd_lin_last[h]
             live_super.z_nl_std = rstd_nl_last[h]
             live_super.z_scale_std = rstd_last
             live_super.calibrator = live_cal
             live_super.save(super_pref)
             live_super.bohn_full.save(MODEL_DIR / f"live_model_{h}m")
-            print(f"  Saved V7 production live models -> {super_pref}.pkl & live_model_{h}m.npz ({time.time()-tl:.1f}s)", flush=True)
+            print(
+                f"  Saved V7.1 Full-Antisym live models -> {super_pref}.pkl "
+                f"(cal_coef={float(live_cal.coef_[0,0]):.4f}, cal_int={float(live_cal.intercept_[0]):.4f}, {time.time()-tl:.1f}s)",
+                flush=True,
+            )
         elif Path(str(super_pref) + ".pkl").exists():
             live_super = DualRepSuperEnsemble.load(super_pref)
             live_super.z_lin_std = rstd_lin_last[h]

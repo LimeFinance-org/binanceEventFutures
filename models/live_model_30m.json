@@ -2,6 +2,8 @@
   "horizon": 30,
   "half_life": 55.0,
   "l2_main": 45000.0,
+  "mirror_antisym": true,
+  "drop_raw_carry": true,
   "head_weights": {
     "pool_c4": 0.35,
     "pool_c6": 0.25,

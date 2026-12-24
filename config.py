@@ -1,7 +1,7 @@
 """Configuration for BTC & ETH Event Contract Python Prediction System."""
 from pathlib import Path
 
-PROJECT_DIR = Path(__file__).resolve().parent
+PROJECT_DIR = Path(r"C:\Users\baby\Desktop\事件合约\py_event_contract")
 DATA_DIR = PROJECT_DIR / "data"
 CACHE_DIR = DATA_DIR / "cache"
 RAW_DIR = DATA_DIR / "raw"
