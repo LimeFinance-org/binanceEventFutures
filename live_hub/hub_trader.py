@@ -197,7 +197,54 @@ DEFAULT_ENGINE_CONFIG: dict[str, Any] = {
     "shadow_1s_max_ws_jitter_ms": 450,
     "shadow_1s_horizon_m": 10,
     "min_const_live": 5,
+    # Binance official schedule guards (keep signal detection 24/7, skip live order placement only):
+    # 1) Weekly weekend market close effective 2026-12-26 08:00 UTC+8 (= Sat 00:00 UTC -> Mon 00:00 UTC)
+    "weekend_halt_enabled": True,
+    # 2) Daily 00:00 / 08:00 / 16:00 (UTC & UTC+8 identical) funding-hour order-state lag blackout
+    "funding_blackout_enabled": True,
+    "funding_blackout_pre_sec": 15,
+    "funding_blackout_post_sec": 55,
 }
+
+# Effective timestamp of Binance weekly weekend market close: 2026-12-26 08:00:00 UTC+8 = 2026-12-26 00:00:00 UTC
+WEEKEND_HALT_EFFECTIVE_TS = int(datetime(2026, 12, 26, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+
+
+def check_trading_schedule_blackout(
+    now_ts: float,
+    horizon_m: int = 0,
+    cfg: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """
+    Return `(block_code, detail)` when live order placement must be suppressed while signal detection keeps running:
+      1. Binance weekly weekend close (Sat 08:00 UTC+8 -> Mon 08:00 UTC+8, i.e. Sat 00:00 UTC -> Mon 00:00 UTC),
+         plus pre-close cutoff for contracts whose settlement crosses into Sat 08:00 UTC+8.
+      2. Daily 00:00 / 08:00 / 16:00 (both UTC and UTC+8) funding-settlement delay windows (`[-pre_sec, +post_sec)`).
+    Returns `("", "")` when normal live placement is permitted.
+    """
+    ecfg = cfg or DEFAULT_ENGINE_CONFIG
+    dt_utc = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+
+    if bool(ecfg.get("weekend_halt_enabled", True)):
+        # Inside Sat 00:00 UTC .. Mon 00:00 UTC (= Sat 08:00 UTC+8 .. Mon 08:00 UTC+8)
+        if now_ts >= WEEKEND_HALT_EFFECTIVE_TS and dt_utc.weekday() in (5, 6):
+            return "WEEKEND_HALT", "Sat08:00-Mon08:00_UTC+8_market_closed"
+        # Friday UTC (= Sat 00:00..07:59 UTC+8): block orders whose expiry crosses past Sat 08:00 UTC+8 close
+        if horizon_m > 0 and dt_utc.weekday() == 4:
+            sat_close_ts = (dt_utc.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).timestamp()
+            if sat_close_ts >= WEEKEND_HALT_EFFECTIVE_TS and (now_ts + float(horizon_m) * 60.0) > sat_close_ts:
+                return "WEEKEND_CUTOFF", f"{int(horizon_m)}m_expiry_crosses_Sat08:00_UTC+8"
+
+    if bool(ecfg.get("funding_blackout_enabled", True)):
+        pre_s = max(0.0, float(ecfg.get("funding_blackout_pre_sec", 15)))
+        post_s = max(0.0, float(ecfg.get("funding_blackout_post_sec", 55)))
+        sec_in_8h = now_ts % 28800.0
+        if sec_in_8h < post_s or sec_in_8h >= (28800.0 - pre_s):
+            nearest_ts = round(now_ts / 28800.0) * 28800.0
+            nearest_cn = datetime.fromtimestamp(nearest_ts, tz=TZ_CN).strftime("%H:00")
+            return "FUNDING_BLACKOUT", f"{nearest_cn}_UTC+8(-{int(pre_s)}s/+{int(post_s)}s)"
+
+    return "", ""
 
 
 def load_engine_config() -> dict[str, Any]:
@@ -448,13 +495,14 @@ class AccountRuntime:
                     "tick": float(it.get("orderAmountTickSize") or 1.0),
                     "ratios": ratios,
                 }
-            self.avail_symbols = parsed
+            if parsed:
+                self.avail_symbols = parsed
+                self.account_state["symbol_limits"] = {
+                    s: {"min": v["min"], "max": v["max"], "tick": v["tick"]}
+                    for s, v in parsed.items()
+                    if s in ("BTCUSDT", "ETHUSDT")
+                }
             self.last_avail_sync = time.time()
-            self.account_state["symbol_limits"] = {
-                s: {"min": v["min"], "max": v["max"], "tick": v["tick"]}
-                for s, v in parsed.items()
-                if s in ("BTCUSDT", "ETHUSDT")
-            }
             self._persist_kv()
         except Exception as exc:
             self._handle_api_err("available-symbol", exc)
@@ -895,6 +943,42 @@ class MultiAccountHub:
         if not bool(self.engine_cfg.get("global_trading_enabled", True)):
             return {"ok": True, "dispatched": 0, "placed": 0, "reason": "global_paused", "results": []}
 
+        # Keep signal detection 24/7 uninterrupted; suppress ONLY live order placement during
+        # Binance weekend market close and 00:00 / 08:00 / 16:00 top-of-hour blackout windows.
+        now_f = time.time()
+        blk_code, blk_detail = check_trading_schedule_blackout(now_f, int(horizon_m), self.engine_cfg)
+        if blk_code:
+            cur_sec = int(now_f)
+            self.store.log_signal(
+                account_id=None,
+                ts=float(cur_sec),
+                engine=engine,
+                symbol=symbol.upper(),
+                direction=direction.upper(),
+                horizon_m=int(horizon_m),
+                score=score,
+                lead_bps=lead_bps,
+                med_bps=med_bps,
+                perp_bps=perp_bps,
+                n_live=n_live,
+                idx_price=idx_price,
+                action=f"SKIP_{blk_code}",
+                detail=blk_detail,
+            )
+            print(
+                f"[{utc_str(cur_sec)}] [SCHEDULE SKIP:{engine}] {symbol.upper()} {int(horizon_m)}m {direction.upper()} "
+                f"| score={score:.4f} | {blk_code}: {blk_detail}",
+                flush=True,
+            )
+            return {
+                "ok": True,
+                "engine": engine,
+                "dispatched": 0,
+                "placed": 0,
+                "reason": f"{blk_code}:{blk_detail}",
+                "results": [],
+            }
+
         rts = list(self.runtimes.values())
         if not rts:
             return {"ok": True, "dispatched": 0, "placed": 0, "results": []}
@@ -1191,9 +1275,13 @@ class MultiAccountHub:
                 return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
         async def handle_status(request: web.Request) -> web.Response:
+            blk_code, blk_detail = check_trading_schedule_blackout(time.time(), 0, self.engine_cfg)
             return web.json_response({
                 "ok": True,
                 "engine_config": self.engine_cfg,
+                "schedule_blocked": bool(blk_code),
+                "schedule_code": blk_code,
+                "schedule_detail": blk_detail,
                 "v7_status": self.v7_status,
                 "accounts": [
                     {
@@ -1418,8 +1506,13 @@ class MultiAccountHub:
                                         n_live=sig_v["n_live"],
                                         idx_price=sig_v["idx"],
                                     )
-                                    act = f"PLACED({res.get('placed', 0)}/{res.get('dispatched', 0)})"
-                                    det = f"fanout={res.get('fanout_ms', 0)}ms ws_delta={ed_ms}ms jitter={j_ms}ms"
+                                    reason_s = str(res.get("reason") or "")
+                                    if reason_s.startswith(("WEEKEND_", "FUNDING_")):
+                                        act = f"SKIP_{reason_s.split(':', 1)[0]}"
+                                        det = f"{reason_s} ws_delta={ed_ms}ms jitter={j_ms}ms"
+                                    else:
+                                        act = f"PLACED({res.get('placed', 0)}/{res.get('dispatched', 0)})"
+                                        det = f"fanout={res.get('fanout_ms', 0)}ms ws_delta={ed_ms}ms jitter={j_ms}ms"
                                     append_1s_audit(ts_v, sym_v, dir_v, sig_v, thr_v, act, det)
 
                                 asyncio.create_task(_fanout_1s())
@@ -1440,6 +1533,7 @@ class MultiAccountHub:
                     if now - last_mkt_write >= 2.0:
                         last_mkt_write = now
                         row = state.snapshot_row(cur_sec)
+                        blk_code, blk_detail = check_trading_schedule_blackout(now, 0, cfg)
                         self.store.set_kv("market", {
                             "ts": cur_sec,
                             "btc_idx": None if not np.isfinite(row["btc_idx"]) else round(float(row["btc_idx"]), 4),
@@ -1455,6 +1549,9 @@ class MultiAccountHub:
                             "v7_updated_ts": self.v7_status.get("updated_ts", 0),
                             "shadow_1s_threshold": thr,
                             "shadow_1s_min_lead_bps": min_lead_bps,
+                            "schedule_blocked": bool(blk_code),
+                            "schedule_code": blk_code,
+                            "schedule_detail": blk_detail,
                             "uptime_sec": cur_sec - self.started_ts,
                         })
 
@@ -1473,9 +1570,11 @@ class MultiAccountHub:
                             f"{rt.slug}:{'ON' if rt.acc.get('enabled') else 'OFF'}(bal={rt.effective_balance():.1f}U,open={len(rt.ongoing_rows)},v7={int(rt.acc.get('v7_enabled',0))},1s={int(bool(rt.acc.get('shadow_1s_enabled',0)))})"
                             for rt in self.runtimes.values()
                         )
+                        blk_code, _ = check_trading_schedule_blackout(now, 0, cfg)
+                        sched_tag = f" | [NO_ORDER:{blk_code}]" if blk_code else ""
                         print(
                             f"[{utc_str(now)}] [HUB HB] BTC={b_px:.2f}({row['btc_n_const_live']}/8,{b_lag}ms) ETH={e_px:.2f}({row['eth_n_const_live']}/8,{e_lag}ms) "
-                            f"| 1sV2>={thr:.2f}&{min_lead_bps:.0f}bp | V8={self.v7_status.get('threshold_pct', '-')}%({self.v7_status.get('eval_ms', '-')}ms) | {acc_summary}",
+                            f"| 1sV2>={thr:.2f}&{min_lead_bps:.0f}bp | V8={self.v7_status.get('threshold_pct', '-')}%({self.v7_status.get('eval_ms', '-')}ms){sched_tag} | {acc_summary}",
                             flush=True,
                         )
             finally:
