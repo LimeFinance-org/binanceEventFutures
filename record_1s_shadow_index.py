@@ -46,6 +46,37 @@ from live_paper_trader import DEPTH_BANDS, LocalL2OrderBook
 REC_DIR = DATA_DIR / "recorded_1s"
 REC_DIR.mkdir(parents=True, exist_ok=True)
 EPS = 1e-12
+NEAR_DEPTH_BANDS = (("005", 0.0005), ("010", 0.0010))
+ALL_DEPTH_BANDS = NEAR_DEPTH_BANDS + tuple(DEPTH_BANDS)
+SPREAD_VENUES = ("bin", "byb", "okx", "cb_usd", "byb_perp", "okx_perp")
+
+
+def compute_book_micro_snapshot(book: LocalL2OrderBook) -> dict[str, float] | None:
+    """Single-pass L2 orderbook snapshot: BBO imbalance, spread_bps, ultra-near (±5/10bp) + 12-level depth notional."""
+    if not book.ready or not book.bids or not book.asks:
+        return None
+    best_bid = max(book.bids.keys())
+    best_ask = min(book.asks.keys())
+    mid = 0.5 * (best_bid + best_ask)
+    if mid <= 0.0:
+        return None
+    bid1_q = float(book.bids.get(best_bid, 0.0))
+    ask1_q = float(book.asks.get(best_ask, 0.0))
+    bbo_tot = bid1_q + ask1_q
+    snap: dict[str, float] = {
+        "bbo_imb": ((bid1_q - ask1_q) / bbo_tot) if bbo_tot > 0.0 else 0.0,
+        "fut_spread_bps": (best_ask - best_bid) / mid * 10000.0,
+    }
+    min_b = mid * 0.95
+    max_a = mid * 1.05
+    bid_items = [(p, p * q) for p, q in book.bids.items() if p >= min_b]
+    ask_items = [(p, p * q) for p, q in book.asks.items() if p <= max_a]
+    for tag, pct in ALL_DEPTH_BANDS:
+        lo = mid * (1.0 - pct)
+        hi = mid * (1.0 + pct)
+        snap[f"dep_bid{tag}"] = sum(notl for p, notl in bid_items if p >= lo)
+        snap[f"dep_ask{tag}"] = sum(notl for p, notl in ask_items if p <= hi)
+    return snap
 
 
 def utc_str(ts: float) -> str:
@@ -66,8 +97,14 @@ class Shadow1sState:
         # Live L2 Orderbooks (Binance Futures)
         self.books: dict[str, LocalL2OrderBook] = {s: LocalL2OrderBook(s) for s in SYMBOLS}
 
-        # 1-second aggTrade rolling accumulators (reset every second on flush)
+        # 1-second Futures aggTrade rolling accumulators (reset every second on flush)
         self.agg_sec: dict[str, list[float]] = {a: [0.0, 0.0, 0.0, 0.0] for a in self.assets}  # [qv, tbqv, cnt, last_px]
+
+        # 1-second Binance Futures forceOrder (liquidation) accumulators: [sell_qv (long liq), buy_qv (short liq), cnt]
+        self.liq_sec: dict[str, list[float]] = {a: [0.0, 0.0, 0.0] for a in self.assets}
+
+        # 1-second Binance Spot aggTrade accumulators: [qv, tbqv, cnt]
+        self.spot_agg_sec: dict[str, list[float]] = {a: [0.0, 0.0, 0.0] for a in self.assets}
 
         # Live BBO mid-prices & timestamps (ms) across all 8 official constituent spot venues + Coinbase USD + 2 external perps
         self.venues = ("bin", "byb", "okx", "cb", "cb_usd", "gate", "kc", "bg", "mexc", "byb_perp", "okx_perp")
@@ -106,15 +143,33 @@ class Shadow1sState:
             row[f"{a}_fut_last"] = lpx if lpx > 0.0 else np.nan
             row[f"{a}_byb_prem"] = self.byb_perp_prem[a]
 
-            # 12-level L2 orderbook depth
-            snap = self.books[sym].compute_12level_notional()
+            # 1-second Futures forceOrder liquidations (consume & reset)
+            liq_sell, liq_buy, liq_cnt = self.liq_sec[a]
+            self.liq_sec[a] = [0.0, 0.0, 0.0]
+            row[f"{a}_liq_sell_qv1s"] = liq_sell
+            row[f"{a}_liq_buy_qv1s"] = liq_buy
+            row[f"{a}_liq_cnt1s"] = liq_cnt
+
+            # 1-second Binance Spot aggTrade flow (consume & reset)
+            sqv, stbq, scnt = self.spot_agg_sec[a]
+            self.spot_agg_sec[a] = [0.0, 0.0, 0.0]
+            row[f"{a}_spot_qv1s"] = sqv
+            row[f"{a}_spot_flow1s"] = ((2.0 * stbq - sqv) / sqv) if sqv > 0.0 else 0.0
+            row[f"{a}_spot_cnt1s"] = scnt
+
+            # Ultra-near (±5bp, ±10bp) + 12-level L2 orderbook depth & BBO micro-imbalance/spread
+            snap = compute_book_micro_snapshot(self.books[sym])
             if snap:
-                for tag, _ in DEPTH_BANDS:
+                row[f"{a}_bbo_imb"] = snap["bbo_imb"]
+                row[f"{a}_fut_spread_bps"] = snap["fut_spread_bps"]
+                for tag, _ in ALL_DEPTH_BANDS:
                     row[f"{a}_bid{tag}"] = snap[f"dep_bid{tag}"]
                     row[f"{a}_ask{tag}"] = snap[f"dep_ask{tag}"]
                 row[f"{a}_book_age_ms"] = now_ms - self.books[sym].last_event_ms
             else:
-                for tag, _ in DEPTH_BANDS:
+                row[f"{a}_bbo_imb"] = np.nan
+                row[f"{a}_fut_spread_bps"] = np.nan
+                for tag, _ in ALL_DEPTH_BANDS:
                     row[f"{a}_bid{tag}"] = np.nan
                     row[f"{a}_ask{tag}"] = np.nan
                 row[f"{a}_book_age_ms"] = -1
@@ -123,11 +178,15 @@ class Shadow1sState:
             spot_mids = []
             for v in self.venues:
                 m_px = self.mid[(v, a)]
+                sp_bps = self.spread_bps[(v, a)]
                 upd = self.upd_ms[(v, a)]
                 max_stale = 180000 if v == "cb" else 30000
                 if upd <= 0 or (now_ms - upd) > max_stale:
                     m_px = np.nan
+                    sp_bps = np.nan
                 row[f"{a}_{v}_mid"] = m_px
+                if v in SPREAD_VENUES:
+                    row[f"{a}_{v}_spread_bps"] = sp_bps
                 if v in ("bin", "byb", "okx", "cb", "gate", "kc", "bg", "mexc") and np.isfinite(m_px):
                     spot_mids.append(m_px)
             # Shadow constituent median (robust outlier-trimmed live spot index!)
@@ -146,8 +205,12 @@ async def _resync_binance_book(session: aiohttp.ClientSession, state: Shadow1sSt
 
 
 async def ws_binance_futures_market(session: aiohttp.ClientSession, state: Shadow1sState, proxy: str | None) -> None:
-    """Binance Futures /market/stream: `@markPrice@1s` (real Futures Index Price!) + `@aggTrade`."""
-    streams = "btcusdt@markPrice@1s/ethusdt@markPrice@1s/btcusdt@aggTrade/ethusdt@aggTrade"
+    """Binance Futures /market/stream: `@markPrice@1s` + `@aggTrade` + `@forceOrder` (liquidations)."""
+    streams = (
+        "btcusdt@markPrice@1s/ethusdt@markPrice@1s/"
+        "btcusdt@aggTrade/ethusdt@aggTrade/"
+        "btcusdt@forceOrder/ethusdt@forceOrder"
+    )
     url = f"wss://fstream.binance.com/market/stream?streams={streams}"
     attempt = 0
     while True:
@@ -162,6 +225,23 @@ async def ws_binance_futures_market(session: aiohttp.ClientSession, state: Shado
                     data = json.loads(msg.data)
                     data = data.get("data", data)
                     ev = data.get("e")
+                    if ev == "forceOrder":
+                        o = data.get("o") or {}
+                        sym = str(o.get("s", "")).upper()
+                        a = "eth" if sym.startswith("ETH") else ("btc" if sym.startswith("BTC") else "")
+                        if not a:
+                            continue
+                        px = float(o.get("ap") or 0.0) or float(o.get("p") or 0.0)
+                        qty = float(o.get("z") or 0.0) or float(o.get("l") or 0.0) or float(o.get("q") or 0.0)
+                        notl = px * qty
+                        side = str(o.get("S", "")).upper()
+                        lacc = state.liq_sec[a]
+                        if side == "SELL":
+                            lacc[0] += notl
+                        elif side == "BUY":
+                            lacc[1] += notl
+                        lacc[2] += 1.0
+                        continue
                     sym = str(data.get("s", "")).upper()
                     a = "eth" if sym.startswith("ETH") else ("btc" if sym.startswith("BTC") else "")
                     if not a:
@@ -223,7 +303,9 @@ async def ws_binance_futures_depth(session: aiohttp.ClientSession, state: Shadow
 
 
 async def ws_binance_spot(session: aiohttp.ClientSession, state: Shadow1sState, proxy: str | None) -> None:
-    url = "wss://stream.binance.com:9443/stream?streams=btcusdt@bookTicker/ethusdt@bookTicker"
+    """Binance Spot combined stream: `@bookTicker` (BBO + spread) + `@aggTrade` (spot volume & taker net flow)."""
+    streams = "btcusdt@bookTicker/ethusdt@bookTicker/btcusdt@aggTrade/ethusdt@aggTrade"
+    url = f"wss://stream.binance.com:9443/stream?streams={streams}"
     attempt = 0
     while True:
         try:
@@ -234,11 +316,23 @@ async def ws_binance_spot(session: aiohttp.ClientSession, state: Shadow1sState, 
                         if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                             break
                         continue
-                    d = json.loads(msg.data)
-                    d = d.get("data", d)
+                    raw = json.loads(msg.data)
+                    st_name = str(raw.get("stream", ""))
+                    d = raw.get("data", raw)
                     sym = str(d.get("s", "")).upper()
                     a = "eth" if sym.startswith("ETH") else ("btc" if sym.startswith("BTC") else "")
-                    if a:
+                    if not a:
+                        continue
+                    if d.get("e") == "aggTrade" or "@aggTrade" in st_name:
+                        px = float(d.get("p", 0.0))
+                        qty = float(d.get("q", 0.0))
+                        notl = px * qty
+                        sacc = state.spot_agg_sec[a]
+                        sacc[0] += notl
+                        if not bool(d.get("m", False)):
+                            sacc[1] += notl
+                        sacc[2] += 1.0
+                    elif "b" in d and "a" in d:
                         state.update_bbo("bin", a, float(d["b"]), float(d["a"]))
         except asyncio.CancelledError:
             raise
@@ -519,26 +613,52 @@ def flush_rows_to_parquet(rows: list[dict], out_dir: Path) -> Path | None:
     if not rows:
         return None
     df_new = pd.DataFrame(rows)
-    day_str = datetime.fromtimestamp(int(df_new["ts_sec"].iloc[-1]), tz=timezone.utc).strftime("%Y-%m-%d")
-    out_path = out_dir / f"shadow_1s_{day_str}.parquet"
-    if out_path.exists():
-        try:
-            df_old = pd.read_parquet(out_path)
-            df_all = pd.concat([df_old, df_new], ignore_index=True).drop_duplicates(subset=["ts_sec"], keep="last").sort_values("ts_sec")
-        except Exception:
-            df_all = df_new
-    else:
-        df_all = df_new
-    tmp_path = out_path.with_suffix(".parquet.tmp")
-    df_all.to_parquet(tmp_path, engine="pyarrow", compression="snappy", index=False)
-    tmp_path.replace(out_path)
-    return out_path
+    df_new["_day"] = [
+        datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d")
+        for ts in df_new["ts_sec"].tolist()
+    ]
+    last_path: Path | None = None
+    for day_str, grp in df_new.groupby("_day", sort=True):
+        grp_clean = grp.drop(columns=["_day"]).reset_index(drop=True)
+        out_path = out_dir / f"shadow_1s_{day_str}.parquet"
+        if out_path.exists():
+            try:
+                df_old = pd.read_parquet(out_path)
+                df_all = (
+                    pd.concat([df_old, grp_clean], ignore_index=True, sort=False)
+                    .drop_duplicates(subset=["ts_sec"], keep="last")
+                    .sort_values("ts_sec")
+                    .reset_index(drop=True)
+                )
+            except Exception as exc:
+                rescue = out_dir / f"shadow_1s_{day_str}_rescue_{int(time.time())}.parquet"
+                grp_clean.to_parquet(rescue, engine="pyarrow", compression="snappy", index=False)
+                print(
+                    f"[{utc_str(time.time())}] [WARN] Failed reading {out_path.name} ({exc}); "
+                    f"preserved historical file and wrote batch to {rescue.name}",
+                    flush=True,
+                )
+                last_path = rescue
+                continue
+        else:
+            df_all = grp_clean.drop_duplicates(subset=["ts_sec"], keep="last").sort_values("ts_sec").reset_index(drop=True)
+        tmp_path = out_path.with_suffix(".parquet.tmp")
+        df_all.to_parquet(tmp_path, engine="pyarrow", compression="snappy", index=False)
+        tmp_path.replace(out_path)
+        last_path = out_path
+    return last_path
 
 
 async def run_recorder(duration_sec: int, flush_interval: int, proxy: str | None) -> None:
     state = Shadow1sState()
     stop_event = asyncio.Event()
     start_ts = time.time()
+    try:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, stop_event.set)
+    except (NotImplementedError, RuntimeError):
+        pass
 
     print(
         f"=== 1s 8-Constituent Real Futures-Index Shadow Recorder ===\n"
@@ -586,8 +706,9 @@ async def run_recorder(duration_sec: int, flush_interval: int, proxy: str | None
                         e_gap = ((row["eth_shadow_med"] / row["eth_idx"] - 1.0) * 10000.0) if (np.isfinite(row["eth_shadow_med"]) and np.isfinite(row["eth_idx"])) else np.nan
                         live_v = [v for v in ("bin", "byb", "okx", "cb", "gate", "kc", "bg", "mexc") if np.isfinite(row[f"btc_{v}_mid"])]
                         print(
-                            f"[{utc_str(cur_sec)}] BTC idx={row['btc_idx']:.2f} ({row['btc_n_const_live']}/8: {','.join(live_v)}) gap={b_gap:+.2f}bp | "
-                            f"ETH idx={row['eth_idx']:.2f} ({row['eth_n_const_live']}/8) gap={e_gap:+.2f}bp | buf={len(buf)}",
+                            f"[{utc_str(cur_sec)}] BTC idx={row['btc_idx']:.2f} ({row['btc_n_const_live']}/8: {','.join(live_v)}) gap={b_gap:+.2f}bp "
+                            f"imb={row['btc_bbo_imb']:+.2f} sp={row['btc_fut_spread_bps']:.2f}bp spot={row['btc_spot_qv1s']:.0f}({row['btc_spot_flow1s']:+.2f}) liq={int(row['btc_liq_cnt1s'])} | "
+                            f"ETH idx={row['eth_idx']:.2f} ({row['eth_n_const_live']}/8) gap={e_gap:+.2f}bp spot={row['eth_spot_qv1s']:.0f} | buf={len(buf)}",
                             flush=True,
                         )
 
