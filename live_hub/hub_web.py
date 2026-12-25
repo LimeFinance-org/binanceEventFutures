@@ -202,9 +202,9 @@ def compute_stats(rows: list[dict[str, Any]], initial_balance: float = 0.0) -> t
 def strategy_label(acc: dict[str, Any]) -> str:
     parts = []
     if acc.get("v7_enabled"):
-        parts.append("V7.1")
+        parts.append("V8")
     if acc.get("shadow_1s_enabled"):
-        parts.append("1s")
+        parts.append("1s V2")
     return " + ".join(parts) if parts else "暂停"
 
 
@@ -761,10 +761,10 @@ def make_app(store: HubStore) -> web.Application:
             for k in ("global_trading_enabled", "v7_engine_enabled", "shadow_1s_engine_enabled"):
                 if k in body:
                     cfg[k] = bool(body[k])
-            for k in ("v7_adaptive_daily", "shadow_1s_horizon_m", "min_const_live", "shadow_1s_max_ws_jitter_ms"):
+            for k in ("v7_adaptive_daily", "shadow_1s_horizon_m", "min_const_live", "shadow_1s_max_ws_jitter_ms", "v7_max_slots_60m", "v7_max_slots_30m"):
                 if k in body:
                     cfg[k] = int(body[k])
-            for k in ("v7_threshold", "v7_min_threshold", "shadow_1s_threshold", "shadow_1s_min_lead_bps"):
+            for k in ("v7_threshold", "v7_min_threshold", "shadow_1s_threshold", "shadow_1s_min_lead_bps", "v7_shadow_veto_thr"):
                 if k in body:
                     cfg[k] = float(body[k])
             ENGINE_CFG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")

@@ -37,6 +37,7 @@ import numpy as np
 
 from binance_event_client import AuthExpiredError, BinanceApiError, BinanceEventClient
 from feeds_1s import (
+    DynamicV2AssetTracker,
     OnlineAssetTracker,
     Shadow1sFeedState,
     load_warmup_jsonl,
@@ -184,12 +185,15 @@ HORIZON_MAP = {
 DEFAULT_ENGINE_CONFIG: dict[str, Any] = {
     "global_trading_enabled": True,
     "v7_engine_enabled": True,
-    "v7_adaptive_daily": 100,
-    "v7_threshold": 0.598,
-    "v7_min_threshold": 0.590,
+    "v7_adaptive_daily": 70,
+    "v7_threshold": 0.595,
+    "v7_min_threshold": 0.580,
+    "v7_max_slots_60m": 1,
+    "v7_max_slots_30m": 2,
+    "v7_shadow_veto_thr": -0.15,
     "shadow_1s_engine_enabled": True,
     "shadow_1s_threshold": 0.70,
-    "shadow_1s_min_lead_bps": 12.0,
+    "shadow_1s_min_lead_bps": 10.0,
     "shadow_1s_max_ws_jitter_ms": 450,
     "shadow_1s_horizon_m": 10,
     "min_const_live": 5,
@@ -649,6 +653,7 @@ class AccountRuntime:
         perp_bps: float = 0.0,
         n_live: int = 8,
         idx_price: float = 0.0,
+        engine_cfg: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Zero-delay per-account eligibility check and concurrent Binance place-order."""
         t0 = time.perf_counter()
@@ -713,8 +718,21 @@ class AccountRuntime:
                 daily_loss = float(self.account_state.get("actual_daily_loss") or 0.0)
                 binance_max_dl = float(self.account_state.get("max_daily_loss") or 0.0)
                 sym_info = self.avail_symbols.get(symbol)
+                # V8 5-slot slow-horizon throttling (prevents 60m/30m from starving high-turnover 10m slots!)
+                h_int = int(horizon_m)
+                ecfg = engine_cfg or {}
+                max_60m = int(ecfg.get("v7_max_slots_60m", 1))
+                max_30m = int(ecfg.get("v7_max_slots_30m", 2))
+                open_h = (
+                    sum(1 for x in self.ongoing_rows if int(x.get("horizon_m") or 0) == h_int)
+                    + sum(1 for r in self.pending_reservations if int(r.get("horizon_m") or 0) == h_int)
+                )
                 if open_total >= max_open_eff:
                     reason = f"max_open_reached({open_total}>={max_open_eff})"
+                elif engine == "bot_v7" and h_int == 60 and max_60m > 0 and open_h >= max_60m:
+                    reason = f"horizon_slot_cap(60m:{open_h}>={max_60m})"
+                elif engine == "bot_v7" and h_int == 30 and max_30m > 0 and open_h >= max_30m:
+                    reason = f"horizon_slot_cap(30m:{open_h}>={max_30m})"
                 elif avail_eff < order_amt:
                     reason = f"insufficient_balance({avail_eff:.2f}<{order_amt:.2f})"
                 elif binance_max_dl > 0 and daily_loss >= binance_max_dl:
@@ -733,7 +751,7 @@ class AccountRuntime:
                 return {"account": self.slug, "accepted": False, "reason": reason}
 
             before_ids = {int(x["id"]) for x in self.ongoing_rows}
-            res_token = {"ts": time.time(), "amt": order_amt, "symbol": symbol, "pid": None}
+            res_token = {"ts": time.time(), "amt": order_amt, "symbol": symbol, "horizon_m": int(horizon_m), "pid": None}
             self.pending_reservations.append(res_token)
 
         # Fire place-order IMMEDIATELY with ZERO delay!
@@ -855,6 +873,7 @@ class MultiAccountHub:
         perp_bps: float = 0.0,
         n_live: int = 8,
         idx_price: float = 0.0,
+        engine_cfg: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Fan-out a detected signal to ALL eligible accounts simultaneously via asyncio.gather."""
         t0 = time.perf_counter()
@@ -878,6 +897,7 @@ class MultiAccountHub:
                 perp_bps=perp_bps,
                 n_live=n_live,
                 idx_price=idx_price,
+                engine_cfg=self.engine_cfg,
             )
             for rt in rts
         ]
@@ -935,8 +955,8 @@ class MultiAccountHub:
             is_long = str(direction).upper() == "LONG"
             dir_icon = "🟢" if is_long else "🔴"
             dir_cn = "看涨 LONG" if is_long else "看跌 SHORT"
-            short_eng = "V7.1六家族" if engine == "bot_v7" else "1s影子"
-            eng_name = "V7.1 六家族" if engine == "bot_v7" else "1s 影子指数"
+            short_eng = "V8八家族" if engine == "bot_v7" else "1s V2影子"
+            eng_name = "V8 八家族" if engine == "bot_v7" else "1s V2 动态权重"
             payout_pct = int(round(float(placed_items[0][1].get("payout_ratio") or (0.80 if horizon_m == 10 else 0.85)) * 100))
 
             # Try to read exact locked open_price / open_ts / expire_ts from the freshest ongoing order
@@ -1047,7 +1067,7 @@ class MultiAccountHub:
         async def handle_bbo(request: web.Request) -> web.Response:
             fs = self.feed_state
             if fs is None:
-                return web.json_response({"ok": False, "mids": {}})
+                return web.json_response({"ok": False, "mids": {}, "v8_mids": {}, "shadow": {}})
             now_ms = int(time.time() * 1000)
             mids: dict[str, float] = {}
             for ws_v, ext_k in (("cb_usd", "cb"), ("okx", "okx"), ("kc", "kc"), ("bg", "bg")):
@@ -1056,7 +1076,42 @@ class MultiAccountHub:
                     upd = fs.upd_ms.get((ws_v, a), 0)
                     if np.isfinite(px) and upd > 0 and (now_ms - upd) <= 30000:
                         mids[f"{ext_k}_{a}"] = float(px)
-            return web.json_response({"ok": True, "mids": mids})
+            # Full V8 Phase-B live WS cross-venue mids (with cb_usd fallback -> cb)
+            v8_mids: dict[str, float] = {}
+            for a in ("btc", "eth"):
+                for ws_v, dst_k in (
+                    ("bin", "bin"),
+                    ("okx", "okx"),
+                    ("kc", "kc"),
+                    ("bg", "bg"),
+                    ("byb", "byb_spot"),
+                    ("byb_perp", "byb_perp"),
+                    ("okx_perp", "okx_swap"),
+                ):
+                    px = fs.mid.get((ws_v, a), np.nan)
+                    upd = fs.upd_ms.get((ws_v, a), 0)
+                    if np.isfinite(px) and upd > 0 and (now_ms - upd) <= 30000:
+                        v8_mids[f"{a}_{dst_k}"] = float(px)
+                # Prefer cb_usd (100% live on Tokyo node), fallback to cb
+                cb_px = fs.mid.get(("cb_usd", a), np.nan)
+                cb_upd = fs.upd_ms.get(("cb_usd", a), 0)
+                if not (np.isfinite(cb_px) and cb_upd > 0 and (now_ms - cb_upd) <= 30000):
+                    cb_px = fs.mid.get(("cb", a), np.nan)
+                    cb_upd = fs.upd_ms.get(("cb", a), 0)
+                if np.isfinite(cb_px) and cb_upd > 0 and (now_ms - cb_upd) <= 180000:
+                    v8_mids[f"{a}_cb"] = float(cb_px)
+
+            shadow = {
+                a: {
+                    "score": round(float(self.last_sig_info.get(a, {}).get("score", 0.0)), 5),
+                    "lead_bps": round(float(self.last_sig_info.get(a, {}).get("lead_bps", 0.0)), 3),
+                    "unanimous": round(float(self.last_sig_info.get(a, {}).get("unanimous", 0.0)), 4),
+                    "n_live": int(self.last_sig_info.get(a, {}).get("n_live", 0)),
+                    "ts": int(self.last_sig_info.get(a, {}).get("ts", 0)),
+                }
+                for a in ("btc", "eth")
+            }
+            return web.json_response({"ok": True, "mids": mids, "v8_mids": v8_mids, "shadow": shadow})
 
         async def handle_reload(request: web.Request) -> web.Response:
             self.engine_cfg = load_engine_config()
@@ -1186,21 +1241,29 @@ class MultiAccountHub:
             await asyncio.sleep(3.0)
 
     async def run(self) -> None:
-        trackers = {"btc": OnlineAssetTracker("btc"), "eth": OnlineAssetTracker("eth")}
+        trackers = {"btc": DynamicV2AssetTracker("btc"), "eth": DynamicV2AssetTracker("eth")}
         warmed = load_warmup_jsonl(WARMUP_PATH, trackers)
         state = Shadow1sFeedState()
         self.feed_state = state
         ring: deque[dict] = deque(maxlen=1800)
+        if WARMUP_PATH.exists():
+            try:
+                with WARMUP_PATH.open("r", encoding="utf-8") as _wf:
+                    for _ln in _wf:
+                        if _ln.strip():
+                            ring.append(json.loads(_ln))
+            except Exception:
+                pass
 
         connector = aiohttp.TCPConnector(limit=128, limit_per_host=64, ttl_dns_cache=300, keepalive_timeout=60)
         async with aiohttp.ClientSession(connector=connector) as session:
             self.session = session
             n_acc = self.reload_accounts_from_db()
             print(
-                f"=== LimeEvent Multi-Account Zero-Delay Hub & 1s Engine ===\n"
+                f"=== LimeEvent Multi-Account Zero-Delay Hub & 1s V2 Dynamic-Weight Engine ===\n"
                 f"  Base Dir    : {BASE_DIR}\n"
                 f"  Accounts    : {n_acc} loaded\n"
-                f"  Warm-Start  : {warmed} 1s rows loaded\n",
+                f"  Warm-Start  : {warmed} 1s rows loaded (DynamicV2AssetTracker + cb_usd fallback)\n",
                 flush=True,
             )
             gw_runner = await self.start_internal_gateway()
@@ -1246,13 +1309,13 @@ class MultiAccountHub:
                     cur_sec = int(now)
                     cfg = self.engine_cfg
                     thr = float(cfg.get("shadow_1s_threshold") or 0.70)
-                    min_lead_bps = float(cfg.get("shadow_1s_min_lead_bps") if cfg.get("shadow_1s_min_lead_bps") is not None else 12.0)
+                    min_lead_bps = float(cfg.get("shadow_1s_min_lead_bps") if cfg.get("shadow_1s_min_lead_bps") is not None else 10.0)
                     max_ws_jitter_ms = int(cfg.get("shadow_1s_max_ws_jitter_ms") or 450)
                     min_live = int(cfg.get("min_const_live") or 5)
                     h_1s = int(cfg.get("shadow_1s_horizon_m") or 10)
                     s1_global_on = bool(cfg.get("shadow_1s_engine_enabled", True))
 
-                    # Event-driven per-asset 1s evaluation right upon @markPrice@1s arrival
+                    # Event-driven per-asset 1s V2 evaluation right upon @markPrice@1s arrival
                     for a, sym in (("btc", "BTCUSDT"), ("eth", "ETHUSDT")):
                         ev_sec = int(state.fut_idx_event_sec.get(a) or 0)
                         if ev_sec <= 0 or ev_sec <= last_eval_sec[a]:
@@ -1268,9 +1331,11 @@ class MultiAccountHub:
                         recv_age_ms = max(0, now_ms - recv_ms)
 
                         row_a = state.snapshot_row(ev_sec)
-                        sig = trackers[a].step(row_a)
+                        oa = "eth" if a == "btc" else "btc"
+                        sig = trackers[a].step(row_a, other_lead_raw=trackers[oa].last_lead_raw)
                         if sig is None:
                             continue
+                        sig["ts"] = ev_sec
                         sig["ws_jitter_ms"] = ws_jitter_ms
                         sig["recv_age_ms"] = recv_age_ms
                         sig["e_delta_ms"] = e_delta_ms
@@ -1384,7 +1449,7 @@ class MultiAccountHub:
                         )
                         print(
                             f"[{utc_str(now)}] [HUB HB] BTC={b_px:.2f}({row['btc_n_const_live']}/8,{b_lag}ms) ETH={e_px:.2f}({row['eth_n_const_live']}/8,{e_lag}ms) "
-                            f"| 1s>={thr:.2f}&{min_lead_bps:.0f}bp | V7={self.v7_status.get('threshold_pct', '-')}% | {acc_summary}",
+                            f"| 1sV2>={thr:.2f}&{min_lead_bps:.0f}bp | V8={self.v7_status.get('threshold_pct', '-')}%({self.v7_status.get('eval_ms', '-')}ms) | {acc_summary}",
                             flush=True,
                         )
             finally:

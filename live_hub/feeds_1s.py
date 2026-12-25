@@ -144,7 +144,133 @@ class OnlineAssetTracker:
         }
 
 
-def load_warmup_jsonl(warmup_path: Path, trackers: dict[str, OnlineAssetTracker]) -> int:
+class DynamicV2AssetTracker:
+    """
+    V2 Dynamic-Weight 1s Shadow-Index Physics Tracker (0-parameter exact mirror-antisymmetric):
+      - EWMA 600s bias for ALL venues including `cb_usd` (100% live fallback when Coinbase USDT is stale!)
+      - Dynamic active-venue leader weight renormalization (eliminates 20% shrinkage on venue dropouts)
+      - True NaN-median across live constituent venues + 8-venue unanimity + dual external perp + cross-asset lead!
+    """
+
+    def __init__(self, asset: str):
+        self.asset = asset
+        self.alpha_bias = 2.0 / (600.0 + 1.0)
+        self.venues = ALL_GAP_VENUES + ("cb_usd",)
+        self.bias: dict[str, float] = {v: 0.0 for v in self.venues}
+        self.bias_cnt: dict[str, int] = {v: 0 for v in self.venues}
+        self.prev_idx: float = np.nan
+        self.r2_win: deque[float] = deque(maxlen=300)
+        self.prem_win: deque[float] = deque(maxlen=120)
+        self.last_lead_raw: float = 0.0
+        self.last_score: float = 0.0
+
+    def step(self, row: dict, other_lead_raw: float = 0.0) -> dict | None:
+        a = self.asset
+        idx = _f(row.get(f"{a}_idx"))
+        if not np.isfinite(idx) or idx <= 0.0:
+            return None
+        if np.isfinite(self.prev_idx) and self.prev_idx > 0.0:
+            r1 = float(np.log(idx / self.prev_idx))
+            self.r2_win.append(r1 * r1)
+        self.prev_idx = idx
+
+        sig10 = (
+            max(float(np.sqrt(np.mean(self.r2_win)) * np.sqrt(600.0)), 1.5e-4)
+            if len(self.r2_win) >= 30
+            else np.nan
+        )
+
+        raw_gaps: dict[str, float] = {}
+        valid_v: dict[str, bool] = {}
+        new_lrs: dict[str, float] = {}
+        for v in self.venues:
+            px = _f(row.get(f"{a}_{v}_mid"))
+            if np.isfinite(px) and px > 0.0:
+                lr = float(np.log(px / idx))
+                new_lrs[v] = lr
+                b_prev = self.bias[v] if self.bias_cnt[v] >= 20 else 0.0
+                raw_gaps[v] = lr - b_prev
+                valid_v[v] = True
+            else:
+                raw_gaps[v] = np.nan
+                valid_v[v] = False
+
+        prem = _f(row.get(f"{a}_prem"))
+        prem_mean = float(np.mean(self.prem_win)) if len(self.prem_win) >= 10 else np.nan
+
+        for v, lr in new_lrs.items():
+            if self.bias_cnt[v] == 0:
+                self.bias[v] = lr
+            else:
+                self.bias[v] = (1.0 - self.alpha_bias) * self.bias[v] + self.alpha_bias * lr
+            self.bias_cnt[v] += 1
+        if np.isfinite(prem):
+            self.prem_win.append(prem)
+
+        if not np.isfinite(sig10) or not np.isfinite(prem_mean) or not np.isfinite(prem):
+            return None
+
+        cb_ok = valid_v["cb"] or valid_v["cb_usd"]
+        cb_gap = raw_gaps["cb"] if valid_v["cb"] else (raw_gaps["cb_usd"] if valid_v["cb_usd"] else 0.0)
+        w_sum = 0.30 * valid_v["bin"] + 0.25 * valid_v["byb"] + 0.25 * valid_v["okx"] + 0.20 * cb_ok
+        if w_sum <= 0.20:
+            return None
+        leaders = (
+            (
+                0.30 * (raw_gaps["bin"] if valid_v["bin"] else 0.0)
+                + 0.25 * (raw_gaps["byb"] if valid_v["byb"] else 0.0)
+                + 0.25 * (raw_gaps["okx"] if valid_v["okx"] else 0.0)
+                + 0.20 * cb_gap
+            )
+            / w_sum
+        )
+        self.last_lead_raw = leaders
+
+        live_const = []
+        for v in CONST_VENUES:
+            g = cb_gap if (v == "cb" and cb_ok) else (raw_gaps[v] if valid_v[v] else np.nan)
+            if np.isfinite(g):
+                live_const.append(g)
+        n_live = len(live_const)
+        if n_live == 0:
+            return None
+        shadow_med = float(np.median(live_const))
+        unanimous = (sum(1 for g in live_const if g > 0) - sum(1 for g in live_const if g < 0)) / float(n_live)
+
+        w_perp = 0.5 * valid_v["byb_perp"] + 0.5 * valid_v["okx_perp"]
+        ext_perp = (
+            (
+                0.5 * (raw_gaps["byb_perp"] if valid_v["byb_perp"] else 0.0)
+                + 0.5 * (raw_gaps["okx_perp"] if valid_v["okx_perp"] else 0.0)
+            )
+            / w_perp
+        ) if w_perp > 0 else 0.0
+        prem_gap = prem - prem_mean
+
+        def _snr(x: float) -> float:
+            return float(np.clip(x / sig10, -8.0, 8.0))
+
+        score = (
+            0.34 * _snr(leaders)
+            + 0.24 * _snr(shadow_med)
+            + 0.24 * _snr(ext_perp)
+            + 0.14 * _snr(prem_gap)
+            + 0.04 * _snr(other_lead_raw)
+        )
+        self.last_score = score
+        return {
+            "idx": idx,
+            "score": score,
+            "lead_bps": leaders * 10000.0,
+            "med_bps": shadow_med * 10000.0,
+            "perp_bps": ext_perp * 10000.0,
+            "sig10_bps": sig10 * 10000.0,
+            "unanimous": unanimous,
+            "n_live": n_live,
+        }
+
+
+def load_warmup_jsonl(warmup_path: Path, trackers: dict[str, OnlineAssetTracker | DynamicV2AssetTracker]) -> int:
     if not warmup_path.exists():
         return 0
     cnt = 0
@@ -155,8 +281,14 @@ def load_warmup_jsonl(warmup_path: Path, trackers: dict[str, OnlineAssetTracker]
                 if not line:
                     continue
                 row = json.loads(line)
-                for tr in trackers.values():
-                    tr.step(row)
+                if all(isinstance(tr, DynamicV2AssetTracker) for tr in trackers.values()) and "btc" in trackers and "eth" in trackers:
+                    lb = trackers["btc"].last_lead_raw
+                    le = trackers["eth"].last_lead_raw
+                    trackers["btc"].step(row, other_lead_raw=le)
+                    trackers["eth"].step(row, other_lead_raw=lb)
+                else:
+                    for tr in trackers.values():
+                        tr.step(row)
                 cnt += 1
     except Exception:
         pass

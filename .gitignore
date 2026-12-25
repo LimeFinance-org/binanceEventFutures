@@ -9,7 +9,11 @@ venv/
 
 # Large downloaded datasets, 1s recordings & OOF caches
 data/
+research_v8/cache/
+research_v8/models_v8_challenger/
+live_hub/test_arena/data/
 *.parquet
+*.npy
 *_oof_cache.pkl
 
 # Live runtime logs, state, databases & backups
