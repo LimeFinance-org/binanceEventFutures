@@ -146,19 +146,24 @@ button.danger-soft:hover{background:rgba(239,68,68,.22);box-shadow:none}
 .card-actions{grid-area:actions;display:flex;align-items:center;gap:5px;flex-wrap:nowrap}
 .chip{
   margin:0;height:28px;padding:0 9px;border-radius:8px;font-size:12px;font-weight:600;
-  display:inline-flex;align-items:center;justify-content:center;gap:4px;white-space:nowrap;
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;white-space:nowrap;
   box-shadow:none;
 }
+.chip svg{width:13px;height:13px;flex:0 0 auto;display:block}
+.chip.is-on svg{color:#4ade80}
+.chip.is-off svg{color:rgba(209,250,229,.42)}
 .chip:hover{transform:translateY(-1px);box-shadow:none}
 .chip.is-on{background:rgba(34,197,94,.14);border:1px solid rgba(52,211,153,.42);color:#d1fae5}
 .chip.is-off{background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.1);color:rgba(209,250,229,.45)}
-.chip-master{border-radius:999px;padding:0 10px}
+.chip-master{border-radius:999px;padding:0 10px;gap:6px}
 .chip-master.is-on{color:#86efac}
+.dot.dim{background:rgba(209,250,229,.35);box-shadow:none}
 .btn-move{
   margin:0;width:26px;height:28px;padding:0;border-radius:8px;font-size:12px;font-weight:600;
   background:rgba(255,255,255,.065);border:1px solid rgba(255,255,255,.13);color:#d1fae5;
   box-shadow:none;display:inline-flex;align-items:center;justify-content:center;
 }
+.btn-move svg{width:13px;height:13px;display:block}
 .btn-move:hover{background:rgba(255,255,255,.12);box-shadow:none}
 .btn-edit{margin:0;height:28px;padding:0 12px;border-radius:8px;font-size:12px;font-weight:600;white-space:nowrap}
 
@@ -574,6 +579,12 @@ function renderList(){
     if(a.shadow_1s_enabled) stratParts.push('1s V2');
     const stratTxt = stratParts.length ? stratParts.join(' + ') : '策略未开';
     const noteChip = a.notes ? `<span class="card-note" title="${esc(a.notes)}">· ${esc(a.notes)}</span>` : '';
+    const icoV8 = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 11.4L5.9 7.5L8.9 10.1L13.8 4.6"/><path d="M10.4 4.6H13.8V8"/></svg>';
+    const ico1s = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.1 1.9L3.4 9.1H8L7 14.1L12.6 6.9H8L9.1 1.9Z"/></svg>';
+    const icoEyeOn = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.6 8S4 3.6 8 3.6S14.4 8 14.4 8S12 12.4 8 12.4S1.6 8 1.6 8Z"/><circle cx="8" cy="8" r="2"/></svg>';
+    const icoEyeOff = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 2.2L13.8 13.8"/><path d="M6.6 6.6A2 2 0 0 0 9.4 9.4"/><path d="M4.2 4.4C2.6 5.5 1.6 8 1.6 8S4 12.4 8 12.4C9.2 12.4 10.2 12 11.1 11.4"/><path d="M7.3 3.7C7.5 3.6 7.8 3.6 8 3.6C12 3.6 14.4 8 14.4 8C14 8.8 13.4 9.6 12.6 10.3"/></svg>';
+    const icoUp = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9.8L8 5.8L12 9.8"/></svg>';
+    const icoDn = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6.2L8 10.2L12 6.2"/></svg>';
     return `
       <div class="acc-card${a.enabled ? '' : ' is-paused'}">
         <div class="card-head">
@@ -591,7 +602,7 @@ function renderList(){
           </div>
         </div>
         <div class="card-master">
-          <button type="button" class="chip chip-master ${a.enabled?'is-on':'is-off'}" onclick="toggleField(${a.id},'enabled',${!a.enabled})" title="点击切换自动实盘下单">${a.enabled?'● 下单中':'○ 已暂停'}</button>
+          <button type="button" class="chip chip-master ${a.enabled?'is-on':'is-off'}" onclick="toggleField(${a.id},'enabled',${!a.enabled})" title="点击切换自动实盘下单"><span class="dot ${a.enabled?'':'dim'}"></span><span>${a.enabled?'下单中':'已暂停'}</span></button>
         </div>
         <div class="card-metrics mono">
           <div class="metric">
@@ -616,13 +627,13 @@ function renderList(){
           </div>
         </div>
         <div class="card-chips">
-          <button type="button" class="chip ${a.v7_enabled?'is-on':'is-off'}" onclick="toggleField(${a.id},'v7_enabled',${!a.v7_enabled})">${a.v7_enabled?'✓':'○'} V8</button>
-          <button type="button" class="chip ${a.shadow_1s_enabled?'is-on':'is-off'}" onclick="toggleField(${a.id},'shadow_1s_enabled',${!a.shadow_1s_enabled})">${a.shadow_1s_enabled?'✓':'○'} 1s V2</button>
-          <button type="button" class="chip ${a.visible?'is-on':'is-off'}" onclick="toggleField(${a.id},'visible',${!a.visible})">👁 ${a.visible?'前台':'隐藏'}</button>
+          <button type="button" class="chip ${a.v7_enabled?'is-on':'is-off'}" onclick="toggleField(${a.id},'v7_enabled',${!a.v7_enabled})">${icoV8}<span>V8</span></button>
+          <button type="button" class="chip ${a.shadow_1s_enabled?'is-on':'is-off'}" onclick="toggleField(${a.id},'shadow_1s_enabled',${!a.shadow_1s_enabled})">${ico1s}<span>1s V2</span></button>
+          <button type="button" class="chip ${a.visible?'is-on':'is-off'}" onclick="toggleField(${a.id},'visible',${!a.visible})">${a.visible?icoEyeOn:icoEyeOff}<span>${a.visible?'前台':'隐藏'}</span></button>
         </div>
         <div class="card-actions">
-          <button type="button" class="btn-move" onclick="moveAcc(${i},-1)" title="上移">↑</button>
-          <button type="button" class="btn-move" onclick="moveAcc(${i},1)" title="下移">↓</button>
+          <button type="button" class="btn-move" onclick="moveAcc(${i},-1)" title="上移" aria-label="上移">${icoUp}</button>
+          <button type="button" class="btn-move" onclick="moveAcc(${i},1)" title="下移" aria-label="下移">${icoDn}</button>
           <button type="button" class="btn-edit" onclick="openEditModal(${i})">编辑</button>
         </div>
       </div>`;
