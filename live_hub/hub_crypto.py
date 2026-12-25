@@ -139,7 +139,7 @@ def make_admin_token(secret: str) -> str:
     return f"{ts}:{sig}"
 
 
-def verify_admin_token(secret: str, token: str, ttl_ms: int = 12 * 3600 * 1000) -> bool:
+def verify_admin_token(secret: str, token: str, ttl_ms: int = 7 * 24 * 3600 * 1000) -> bool:
     if not secret or not token:
         return False
     parts = str(token).split(":")

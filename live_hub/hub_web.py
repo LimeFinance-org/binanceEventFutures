@@ -667,7 +667,7 @@ def make_app(store: HubStore) -> web.Application:
         resp.set_cookie(
             "admin_token",
             token,
-            max_age=43200,
+            max_age=604800,
             path="/",
             httponly=True,
             samesite="Lax",
