@@ -51,17 +51,20 @@ NEAR_DEPTH_BANDS = (("005", 0.0005), ("010", 0.0010))
 ALL_DEPTH_BANDS = NEAR_DEPTH_BANDS + tuple(DEPTH_BANDS)
 BYB_DEPTH_BANDS = (("001", 0.0001), ("002", 0.0002), ("005", 0.0005), ("010", 0.0010), ("020", 0.0020))
 BYB_TOP_RANKS = (1, 5, 20, 50, 200)
+GATE_SPOT_TOP_RANKS = (1, 5, 20, 50)
 OKX_SWAP_CTVAL = {"btc": 0.01, "eth": 0.1}  # Official OKX SWAP contract size in base coin
 COINM_USD_PER_CONT = {"btc": 100.0, "eth": 10.0}  # Official Binance COIN-M USD per contract
+GATE_QUANTO_MULT = {"btc": 0.0001, "eth": 0.01}  # Official Gate.io USDT perp base coin per contract
 FLOAT64_SUFFIXES = ("_idx", "_mark", "_fut_last", "_spot_last", "_mid", "_shadow_med", "_oi_qv")
 INT64_COLS = ("ts_sec",)
 
 
 class BybitL2Book:
-    """Lightweight Bybit V5 L2 orderbook (50 or 200 levels; supports snapshot reset, delta updates & bounded pruning)."""
+    """Lightweight L2 orderbook (50/200/400 levels; supports Bybit snapshot/delta and Gate OBU full/delta)."""
 
-    def __init__(self, max_levels: int = 200):
+    def __init__(self, max_levels: int = 200, qty_mult: float = 1.0):
         self.max_levels = int(max_levels)
+        self.qty_mult = float(qty_mult)
         self.bids: dict[float, float] = {}
         self.asks: dict[float, float] = {}
         self.ready: bool = False
@@ -74,7 +77,10 @@ class BybitL2Book:
         self.last_ms = 0
 
     def apply(self, msg_type: str, data: dict, ts_ms: int) -> tuple[float, float, float, float] | None:
-        is_snap = (msg_type == "snapshot") or (int(data.get("u") or 0) == 1)
+        if msg_type == "gate_obu":
+            is_snap = bool(data.get("full", False))
+        else:
+            is_snap = (msg_type == "snapshot") or (int(data.get("u") or 0) == 1)
         if is_snap:
             self.bids = {}
             self.asks = {}
@@ -115,9 +121,9 @@ class BybitL2Book:
         self.last_ms = ts_ms
         bb = max(self.bids.keys())
         ba = min(self.asks.keys())
-        return bb, ba, self.bids[bb], self.asks[ba]
+        return bb, ba, self.bids[bb] * self.qty_mult, self.asks[ba] * self.qty_mult
 
-    def compute_depth_snapshot(self) -> dict[str, float] | None:
+    def compute_depth_snapshot(self, ranks: tuple[int, ...] = BYB_TOP_RANKS) -> dict[str, float] | None:
         if not self.ready or not self.bids or not self.asks:
             return None
         sorted_b = sorted(self.bids.items(), key=lambda x: x[0], reverse=True)[: self.max_levels]
@@ -126,24 +132,24 @@ class BybitL2Book:
         mid = 0.5 * (bb + ba)
         if mid <= 0.0:
             return None
-        b_notl = [(p, p * q) for p, q in sorted_b]
-        a_notl = [(p, p * q) for p, q in sorted_a]
+        qm = self.qty_mult
+        b_notl = [(p, p * q * qm) for p, q in sorted_b]
+        a_notl = [(p, p * q * qm) for p, q in sorted_a]
         out: dict[str, float] = {}
-        # Rank-based orderbook imbalances (top1, top5, top20, top50, top200)
-        for k in BYB_TOP_RANKS:
+        for k in ranks:
             bk = sum(notl for _, notl in b_notl[:k])
             ak = sum(notl for _, notl in a_notl[:k])
             totk = bk + ak
             out[f"top{k}_imb"] = ((bk - ak) / totk) if totk > 0.0 else 0.0
-        # Micro-distance percentage depths (±1bp, ±2bp, ±5bp, ±10bp, ±20bp)
         for tag, pct in BYB_DEPTH_BANDS:
             lo = mid * (1.0 - pct)
             hi = mid * (1.0 + pct)
             out[f"bid{tag}"] = sum(notl for p, notl in b_notl if p >= lo)
             out[f"ask{tag}"] = sum(notl for p, notl in a_notl if p <= hi)
-        # 200-level total depth & symmetric coverage radius in bps (detect boundary saturation offline)
-        out["ob200_bid_tot"] = sum(notl for _, notl in b_notl)
-        out["ob200_ask_tot"] = sum(notl for _, notl in a_notl)
+        out["ob_bid_tot"] = sum(notl for _, notl in b_notl)
+        out["ob_ask_tot"] = sum(notl for _, notl in a_notl)
+        out["ob200_bid_tot"] = out["ob_bid_tot"]
+        out["ob200_ask_tot"] = out["ob_ask_tot"]
         b_span_bp = (mid - sorted_b[-1][0]) / mid * 10000.0
         a_span_bp = (sorted_a[-1][0] - mid) / mid * 10000.0
         out["ob_span_bps"] = float(min(max(0.0, b_span_bp), max(0.0, a_span_bp)))
@@ -233,16 +239,54 @@ class Shadow1sState:
             (v, a): -1 for v in ("cb", "cb_usd") for a in self.assets
         }
 
-        # Live BBO mid-prices, spreads, BBO imbalance, top-of-book notional & timestamps (ms) across all 13 venues
+        # Live BBO mid-prices, spreads, BBO imbalance, top-of-book notional & timestamps (ms) across all 17 venues
         self.venues = (
             "bin", "byb", "okx", "cb", "cb_usd", "gate", "kc", "bg", "mexc",
-            "byb_perp", "okx_perp", "krk_usd", "krk_usdt",
+            "byb_perp", "okx_perp", "gate_perp",
+            "krk_usd", "krk_usdt", "bstp_usd", "cdc_usd", "bfx_usd",
         )
         self.mid: dict[tuple[str, str], float] = {(v, a): np.nan for v in self.venues for a in self.assets}
         self.spread_bps: dict[tuple[str, str], float] = {(v, a): np.nan for v in self.venues for a in self.assets}
         self.imb: dict[tuple[str, str], float] = {(v, a): np.nan for v in self.venues for a in self.assets}
         self.top_qv: dict[tuple[str, str], float] = {(v, a): np.nan for v in self.venues for a in self.assets}
         self.upd_ms: dict[tuple[str, str], int] = {(v, a): 0 for v in self.venues for a in self.assets}
+
+        # Gate.io official Futures index/mark (float64 for Gate INDEX event contracts!), OI, funding, L2 OBU, trades, USDC
+        self.gate_idx: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.gate_mark: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.gate_idx_ms: dict[str, int] = {"btc": 0, "eth": 0}
+        self.gate_prem: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.gate_oi_qv: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.gate_fund: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.gate_fund_ind: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.gate_fut_books: dict[str, BybitL2Book] = {
+            a: BybitL2Book(max_levels=400, qty_mult=GATE_QUANTO_MULT[a]) for a in self.assets
+        }
+        self.gate_spot_books: dict[str, BybitL2Book] = {
+            a: BybitL2Book(max_levels=50, qty_mult=1.0) for a in self.assets
+        }
+        # Gate Spot & Futures trade accumulators: [qv_usdt, tbqv_usdt, cnt, max_qv_usdt]
+        self.gate_tr_sec: dict[tuple[str, str], list[float]] = {
+            (cat, a): [0.0, 0.0, 0.0, 0.0] for cat in ("gate_spot", "gate_perp") for a in self.assets
+        }
+        # Gate Spot USDC pairs + FX peg
+        self.gate_usdc_fx: float = np.nan
+        self.gate_usdc_fx_ms: int = 0
+        self.gate_usdc_mid: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.gate_usdc_spread_bps: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.gate_usdc_imb: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.gate_usdc_top_qv: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.gate_usdc_upd_ms: dict[str, int] = {"btc": 0, "eth": 0}
+
+        # OKX official index (float64), SWAP OI (float64 USD), spot & swap trades, SWAP liquidations
+        self.okx_idx: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.okx_idx_ms: dict[str, int] = {"btc": 0, "eth": 0}
+        self.okx_oi_qv: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.okx_tr_sec: dict[tuple[str, str], list[float]] = {
+            (cat, a): [0.0, 0.0, 0.0, 0.0] for cat in ("okx", "okx_perp") for a in self.assets
+        }
+        # OKX SWAP liquidations: [sell_qv (long liq), buy_qv (short liq), cnt]
+        self.okx_liq_sec: dict[str, list[float]] = {a: [0.0, 0.0, 0.0] for a in self.assets}
 
         # Bybit Linear official index/mark (float64 for Bybit Odds settlement!), basis, OI (USDT), and funding rate
         self.byb_idx: dict[str, float] = {"btc": np.nan, "eth": np.nan}
@@ -332,6 +376,63 @@ class Shadow1sState:
                 tot_q = bid_qty + ask_qty
                 self.alt_imb[(quote, asset)] = ((bid_qty - ask_qty) / tot_q) if tot_q > 0.0 else 0.0
                 self.alt_top_qv[(quote, asset)] = bid * bid_qty + ask * ask_qty
+
+    def update_gate_usdc_fx(self, bid: float, ask: float, ts_ms: int | None = None) -> None:
+        if bid > 0.0 and ask > 0.0 and ask >= bid * 0.99:
+            self.gate_usdc_fx = 0.5 * (bid + ask)
+            self.gate_usdc_fx_ms = ts_ms if ts_ms else int(time.time() * 1000)
+
+    def update_gate_usdc_bbo(
+        self,
+        asset: str,
+        bid: float,
+        ask: float,
+        ts_ms: int | None = None,
+        bid_qty: float | None = None,
+        ask_qty: float | None = None,
+    ) -> None:
+        if bid > 0.0 and ask > 0.0 and ask >= bid * 0.99:
+            mid = 0.5 * (bid + ask)
+            self.gate_usdc_mid[asset] = mid
+            self.gate_usdc_spread_bps[asset] = (ask - bid) / mid * 10000.0
+            self.gate_usdc_upd_ms[asset] = ts_ms if ts_ms else int(time.time() * 1000)
+            if bid_qty is not None and ask_qty is not None and bid_qty >= 0.0 and ask_qty >= 0.0:
+                tot_q = bid_qty + ask_qty
+                self.gate_usdc_imb[asset] = ((bid_qty - ask_qty) / tot_q) if tot_q > 0.0 else 0.0
+                self.gate_usdc_top_qv[asset] = bid * bid_qty + ask * ask_qty
+
+    def record_gate_trade(self, cat: str, asset: str, notl_usdt: float, is_buy: bool) -> None:
+        if notl_usdt <= 0.0:
+            return
+        acc = self.gate_tr_sec[(cat, asset)]
+        acc[0] += notl_usdt
+        if is_buy:
+            acc[1] += notl_usdt
+        acc[2] += 1.0
+        if notl_usdt > acc[3]:
+            acc[3] = notl_usdt
+
+    def record_okx_trade(self, cat: str, asset: str, notl_usdt: float, is_buy: bool) -> None:
+        if notl_usdt <= 0.0:
+            return
+        acc = self.okx_tr_sec[(cat, asset)]
+        acc[0] += notl_usdt
+        if is_buy:
+            acc[1] += notl_usdt
+        acc[2] += 1.0
+        if notl_usdt > acc[3]:
+            acc[3] = notl_usdt
+
+    def record_okx_liq(self, asset: str, notl_usdt: float, side: str) -> None:
+        if notl_usdt <= 0.0:
+            return
+        acc = self.okx_liq_sec[asset]
+        s = side.lower()
+        if s == "sell":
+            acc[0] += notl_usdt  # long liquidation
+        elif s == "buy":
+            acc[1] += notl_usdt  # short liquidation
+        acc[2] += 1.0
 
     def update_byb_usdc_fx(self, bid: float, ask: float, ts_ms: int | None = None) -> None:
         if bid > 0.0 and ask > 0.0 and ask >= bid * 0.99:
@@ -456,11 +557,13 @@ class Shadow1sState:
         usdc_fx = self.fx_mid["usdc"]
         fdusd_fx = self.fx_mid["fdusd"]
         byb_usdc_fx = self.byb_usdc_fx
+        gate_usdc_fx = self.gate_usdc_fx
         row: dict[str, float | int] = {
             "ts_sec": sec_ts,
             "usdcusdt_mid": usdc_fx,
             "fdusdusdt_mid": fdusd_fx,
             "byb_usdcusdt_mid": byb_usdc_fx,
+            "gate_usdcusdt_mid": gate_usdc_fx,
         }
         for sym, a in (("BTCUSDT", "btc"), ("ETHUSDT", "eth")):
             idx_p = self.fut_idx[a]
@@ -654,6 +757,90 @@ class Shadow1sState:
             row[f"{a}_byb_inv_prem"] = self.byb_inv_prem[a]
             row[f"{a}_byb_inv_oi_qv"] = self.byb_inv_oi_qv[a]
             row[f"{a}_byb_inv_fund"] = self.byb_inv_fund[a]
+
+            # Gate.io official Futures index/mark (float64 for Gate INDEX event contracts!), OI, funding, trades, OBU, USDC
+            row[f"{a}_gate_idx"] = self.gate_idx[a]
+            row[f"{a}_gate_mark"] = self.gate_mark[a]
+            row[f"{a}_gate_idx_age_ms"] = (now_ms - self.gate_idx_ms[a]) if self.gate_idx_ms[a] > 0 else -1
+            row[f"{a}_gate_prem"] = self.gate_prem[a]
+            row[f"{a}_gate_oi_qv"] = self.gate_oi_qv[a]
+            row[f"{a}_gate_fund"] = self.gate_fund[a]
+            row[f"{a}_gate_fund_ind"] = self.gate_fund_ind[a]
+
+            for gcat in ("gate_spot", "gate_perp"):
+                gqv, gtbq, gcnt, gmax = self.gate_tr_sec[(gcat, a)]
+                self.gate_tr_sec[(gcat, a)] = [0.0, 0.0, 0.0, 0.0]
+                row[f"{a}_{gcat}_qv1s"] = gqv
+                row[f"{a}_{gcat}_flow1s"] = ((2.0 * gtbq - gqv) / gqv) if gqv > 0.0 else 0.0
+                row[f"{a}_{gcat}_cnt1s"] = gcnt
+                row[f"{a}_{gcat}_max_qv1s"] = gmax
+
+            gf_snap = self.gate_fut_books[a].compute_depth_snapshot(ranks=BYB_TOP_RANKS)
+            if gf_snap:
+                for k in BYB_TOP_RANKS:
+                    row[f"{a}_gate_perp_top{k}_imb"] = gf_snap[f"top{k}_imb"]
+                for tag, _ in BYB_DEPTH_BANDS:
+                    row[f"{a}_gate_perp_bid{tag}"] = gf_snap[f"bid{tag}"]
+                    row[f"{a}_gate_perp_ask{tag}"] = gf_snap[f"ask{tag}"]
+                row[f"{a}_gate_perp_ob_bid_tot"] = gf_snap["ob_bid_tot"]
+                row[f"{a}_gate_perp_ob_ask_tot"] = gf_snap["ob_ask_tot"]
+                row[f"{a}_gate_perp_ob_span_bps"] = gf_snap["ob_span_bps"]
+            else:
+                for k in BYB_TOP_RANKS:
+                    row[f"{a}_gate_perp_top{k}_imb"] = np.nan
+                for tag, _ in BYB_DEPTH_BANDS:
+                    row[f"{a}_gate_perp_bid{tag}"] = np.nan
+                    row[f"{a}_gate_perp_ask{tag}"] = np.nan
+                row[f"{a}_gate_perp_ob_bid_tot"] = np.nan
+                row[f"{a}_gate_perp_ob_ask_tot"] = np.nan
+                row[f"{a}_gate_perp_ob_span_bps"] = np.nan
+
+            gs_snap = self.gate_spot_books[a].compute_depth_snapshot(ranks=GATE_SPOT_TOP_RANKS)
+            if gs_snap:
+                for k in GATE_SPOT_TOP_RANKS:
+                    row[f"{a}_gate_spot_top{k}_imb"] = gs_snap[f"top{k}_imb"]
+                for tag, _ in BYB_DEPTH_BANDS:
+                    row[f"{a}_gate_spot_bid{tag}"] = gs_snap[f"bid{tag}"]
+                    row[f"{a}_gate_spot_ask{tag}"] = gs_snap[f"ask{tag}"]
+                row[f"{a}_gate_spot_ob_bid_tot"] = gs_snap["ob_bid_tot"]
+                row[f"{a}_gate_spot_ob_ask_tot"] = gs_snap["ob_ask_tot"]
+                row[f"{a}_gate_spot_ob_span_bps"] = gs_snap["ob_span_bps"]
+            else:
+                for k in GATE_SPOT_TOP_RANKS:
+                    row[f"{a}_gate_spot_top{k}_imb"] = np.nan
+                for tag, _ in BYB_DEPTH_BANDS:
+                    row[f"{a}_gate_spot_bid{tag}"] = np.nan
+                    row[f"{a}_gate_spot_ask{tag}"] = np.nan
+                row[f"{a}_gate_spot_ob_bid_tot"] = np.nan
+                row[f"{a}_gate_spot_ob_ask_tot"] = np.nan
+                row[f"{a}_gate_spot_ob_span_bps"] = np.nan
+
+            gu_upd = self.gate_usdc_upd_ms[a]
+            gu_fx_use = gate_usdc_fx if (np.isfinite(gate_usdc_fx) and gate_usdc_fx > 0.0) else (usdc_fx if (np.isfinite(usdc_fx) and usdc_fx > 0.0) else np.nan)
+            gu_raw_mid = self.gate_usdc_mid[a] if gu_upd > 0 else np.nan
+            gu_raw_tqv = self.gate_usdc_top_qv[a] if gu_upd > 0 else np.nan
+            row[f"{a}_gate_usdc_eq_mid"] = (gu_raw_mid * gu_fx_use) if (np.isfinite(gu_fx_use) and np.isfinite(gu_raw_mid)) else np.nan
+            row[f"{a}_gate_usdc_spread_bps"] = self.gate_usdc_spread_bps[a] if gu_upd > 0 else np.nan
+            row[f"{a}_gate_usdc_imb"] = self.gate_usdc_imb[a] if gu_upd > 0 else np.nan
+            row[f"{a}_gate_usdc_top_qv"] = (gu_raw_tqv * gu_fx_use) if (np.isfinite(gu_fx_use) and np.isfinite(gu_raw_tqv)) else np.nan
+            row[f"{a}_gate_usdc_age_ms"] = (now_ms - gu_upd) if gu_upd > 0 else -1
+
+            # OKX official index (float64), SWAP OI (USD float64), spot & swap trades, SWAP liquidations
+            row[f"{a}_okx_idx"] = self.okx_idx[a]
+            row[f"{a}_okx_idx_age_ms"] = (now_ms - self.okx_idx_ms[a]) if self.okx_idx_ms[a] > 0 else -1
+            row[f"{a}_okx_oi_qv"] = self.okx_oi_qv[a]
+            for ocat in ("okx", "okx_perp"):
+                oqv, otbq, ocnt, omax = self.okx_tr_sec[(ocat, a)]
+                self.okx_tr_sec[(ocat, a)] = [0.0, 0.0, 0.0, 0.0]
+                row[f"{a}_{ocat}_qv1s"] = oqv
+                row[f"{a}_{ocat}_flow1s"] = ((2.0 * otbq - oqv) / oqv) if oqv > 0.0 else 0.0
+                row[f"{a}_{ocat}_cnt1s"] = ocnt
+                row[f"{a}_{ocat}_max_qv1s"] = omax
+            ols, olb, olc = self.okx_liq_sec[a]
+            self.okx_liq_sec[a] = [0.0, 0.0, 0.0]
+            row[f"{a}_okx_liq_sell_qv1s"] = ols
+            row[f"{a}_okx_liq_buy_qv1s"] = olb
+            row[f"{a}_okx_liq_cnt1s"] = olc
         return row
 
 
@@ -1183,6 +1370,7 @@ async def ws_kraken(session: aiohttp.ClientSession, state: Shadow1sState, proxy:
 
 
 async def ws_okx(session: aiohttp.ClientSession, state: Shadow1sState, proxy: str | None) -> None:
+    """OKX v5 public WS: BBO + official index-tickers (float64) + spot/swap trades + SWAP OI + SWAP liquidations."""
     url = "wss://ws.okx.com:8443/ws/v5/public"
     sub = {
         "op": "subscribe",
@@ -1191,6 +1379,15 @@ async def ws_okx(session: aiohttp.ClientSession, state: Shadow1sState, proxy: st
             {"channel": "bbo-tbt", "instId": "ETH-USDT"},
             {"channel": "bbo-tbt", "instId": "BTC-USDT-SWAP"},
             {"channel": "bbo-tbt", "instId": "ETH-USDT-SWAP"},
+            {"channel": "index-tickers", "instId": "BTC-USDT"},
+            {"channel": "index-tickers", "instId": "ETH-USDT"},
+            {"channel": "trades", "instId": "BTC-USDT"},
+            {"channel": "trades", "instId": "ETH-USDT"},
+            {"channel": "trades", "instId": "BTC-USDT-SWAP"},
+            {"channel": "trades", "instId": "ETH-USDT-SWAP"},
+            {"channel": "open-interest", "instId": "BTC-USDT-SWAP"},
+            {"channel": "open-interest", "instId": "ETH-USDT-SWAP"},
+            {"channel": "liquidation-orders", "instType": "SWAP"},
         ],
     }
     attempt = 0
@@ -1206,20 +1403,65 @@ async def ws_okx(session: aiohttp.ClientSession, state: Shadow1sState, proxy: st
                         continue
                     js = json.loads(msg.data)
                     arg = js.get("arg") or {}
-                    inst = str(arg.get("instId", ""))
+                    ch = str(arg.get("channel", ""))
                     rows = js.get("data") or []
-                    if not inst or not rows:
+                    if not ch or not rows:
+                        continue
+                    if ch == "liquidation-orders":
+                        for row in rows:
+                            inst_r = str(row.get("instId", "")).upper()
+                            if inst_r not in ("BTC-USDT-SWAP", "ETH-USDT-SWAP"):
+                                continue
+                            a_l = "eth" if inst_r.startswith("ETH") else "btc"
+                            mult = OKX_SWAP_CTVAL[a_l]
+                            details = row.get("details")
+                            items = details if isinstance(details, list) else [row]
+                            for det in items:
+                                if not isinstance(det, dict):
+                                    continue
+                                px = float(det.get("bkPx") or det.get("px") or 0.0)
+                                sz = float(det.get("sz") or 0.0)
+                                side = str(det.get("side") or "")
+                                if px > 0.0 and sz > 0.0:
+                                    state.record_okx_liq(a_l, px * sz * mult, side)
+                        continue
+                    inst = str(arg.get("instId", "")).upper()
+                    if not inst:
                         continue
                     a = "eth" if inst.startswith("ETH") else ("btc" if inst.startswith("BTC") else "")
-                    venue = "okx_perp" if inst.endswith("-SWAP") else "okx"
-                    d0 = rows[0]
-                    bs = d0.get("bids") or []
-                    asks = d0.get("asks") or []
-                    if a and bs and asks:
-                        mult = OKX_SWAP_CTVAL[a] if venue == "okx_perp" else 1.0
-                        bq = float(bs[0][1]) * mult if len(bs[0]) > 1 else None
-                        aq = float(asks[0][1]) * mult if len(asks[0]) > 1 else None
-                        state.update_bbo(venue, a, float(bs[0][0]), float(asks[0][0]), int(d0.get("ts") or time.time() * 1000), bq, aq)
+                    if not a:
+                        continue
+                    if ch == "bbo-tbt":
+                        venue = "okx_perp" if inst.endswith("-SWAP") else "okx"
+                        d0 = rows[0]
+                        bs = d0.get("bids") or []
+                        asks = d0.get("asks") or []
+                        if bs and asks:
+                            mult = OKX_SWAP_CTVAL[a] if venue == "okx_perp" else 1.0
+                            bq = float(bs[0][1]) * mult if len(bs[0]) > 1 else None
+                            aq = float(asks[0][1]) * mult if len(asks[0]) > 1 else None
+                            state.update_bbo(venue, a, float(bs[0][0]), float(asks[0][0]), int(d0.get("ts") or time.time() * 1000), bq, aq)
+                    elif ch == "index-tickers":
+                        d0 = rows[0]
+                        ix = d0.get("idxPx")
+                        if ix not in (None, ""):
+                            state.okx_idx[a] = float(ix)
+                            state.okx_idx_ms[a] = int(d0.get("ts") or time.time() * 1000)
+                    elif ch == "open-interest":
+                        d0 = rows[0]
+                        oi_usd = d0.get("oiUsd")
+                        if oi_usd not in (None, ""):
+                            state.okx_oi_qv[a] = float(oi_usd)
+                    elif ch == "trades":
+                        cat = "okx_perp" if inst.endswith("-SWAP") else "okx"
+                        mult = OKX_SWAP_CTVAL[a] if cat == "okx_perp" else 1.0
+                        for tr in rows:
+                            if not isinstance(tr, dict):
+                                continue
+                            px = float(tr.get("px") or 0.0)
+                            sz = float(tr.get("sz") or 0.0)
+                            if px > 0.0 and sz > 0.0:
+                                state.record_okx_trade(cat, a, px * sz * mult, str(tr.get("side", "")).lower() == "buy")
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -1271,18 +1513,51 @@ async def ws_coinbase(session: aiohttp.ClientSession, state: Shadow1sState, prox
             await asyncio.sleep(delay)
 
 
+async def _seed_gate_usdc_fx(session: aiohttp.ClientSession, state: Shadow1sState, proxy: str | None) -> None:
+    """Seed Gate Spot USDC_USDT FX peg on startup so gate_usdc_eq_mid is non-NaN from second 1."""
+    url = "https://api.gateio.ws/api/v4/spot/tickers?currency_pair=USDC_USDT"
+    try:
+        async with session.get(url, proxy=proxy, timeout=aiohttp.ClientTimeout(total=6)) as r:
+            if r.status == 200:
+                arr = await r.json()
+                if isinstance(arr, list) and arr and isinstance(arr[0], dict):
+                    bb = float(arr[0].get("highest_bid") or 0.0)
+                    ba = float(arr[0].get("lowest_ask") or 0.0)
+                    if bb > 0.0 and ba > 0.0:
+                        state.update_gate_usdc_fx(bb, ba)
+    except Exception:
+        pass
+
+
 async def ws_gateio(session: aiohttp.ClientSession, state: Shadow1sState, proxy: str | None) -> None:
+    """Gate.io Spot v4 WS: USDT/USDC BBO + spot.trades + 50-level spot.obu."""
     url = "wss://api.gateio.ws/ws/v4/"
     attempt = 0
     while True:
         try:
+            await _seed_gate_usdc_fx(session, state, proxy)
+            for a in ("btc", "eth"):
+                state.gate_spot_books[a].reset()
             async with session.ws_connect(url, proxy=proxy, heartbeat=20.0, timeout=15.0) as ws:
                 attempt = 0
+                now_s = int(time.time())
                 await ws.send_json({
-                    "time": int(time.time()),
+                    "time": now_s,
                     "channel": "spot.book_ticker",
                     "event": "subscribe",
+                    "payload": ["BTC_USDT", "ETH_USDT", "BTC_USDC", "ETH_USDC", "USDC_USDT"],
+                })
+                await ws.send_json({
+                    "time": now_s,
+                    "channel": "spot.trades",
+                    "event": "subscribe",
                     "payload": ["BTC_USDT", "ETH_USDT"],
+                })
+                await ws.send_json({
+                    "time": now_s,
+                    "channel": "spot.obu",
+                    "event": "subscribe",
+                    "payload": ["ob.BTC_USDT.50", "ob.ETH_USDT.50"],
                 })
                 async for msg in ws:
                     if msg.type != aiohttp.WSMsgType.TEXT:
@@ -1292,20 +1567,275 @@ async def ws_gateio(session: aiohttp.ClientSession, state: Shadow1sState, proxy:
                     js = json.loads(msg.data)
                     if js.get("event") != "update":
                         continue
-                    res = js.get("result") or {}
-                    pair = str(res.get("s", ""))
-                    a = "eth" if pair.startswith("ETH") else ("btc" if pair.startswith("BTC") else "")
-                    bb, ba = res.get("b"), res.get("a")
-                    if a and bb and ba:
+                    ch = str(js.get("channel", ""))
+                    res = js.get("result")
+                    if not res:
+                        continue
+                    if ch == "spot.book_ticker" and isinstance(res, dict):
+                        pair = str(res.get("s", "")).upper()
+                        bb, ba = res.get("b"), res.get("a")
+                        if not bb or not ba:
+                            continue
+                        ts_ms = int(res.get("t") or time.time() * 1000)
+                        if pair == "USDC_USDT":
+                            state.update_gate_usdc_fx(float(bb), float(ba), ts_ms)
+                            continue
+                        a = "eth" if pair.startswith("ETH_") else ("btc" if pair.startswith("BTC_") else "")
+                        if not a:
+                            continue
                         bq = float(res["B"]) if res.get("B") not in (None, "") else None
                         aq = float(res["A"]) if res.get("A") not in (None, "") else None
-                        state.update_bbo("gate", a, float(bb), float(ba), int(res.get("t") or time.time() * 1000), bq, aq)
+                        if pair.endswith("_USDT"):
+                            state.update_bbo("gate", a, float(bb), float(ba), ts_ms, bq, aq)
+                        elif pair.endswith("_USDC"):
+                            state.update_gate_usdc_bbo(a, float(bb), float(ba), ts_ms, bq, aq)
+                    elif ch == "spot.trades":
+                        items = res if isinstance(res, list) else [res]
+                        for tr in items:
+                            if not isinstance(tr, dict):
+                                continue
+                            pair = str(tr.get("currency_pair", "")).upper()
+                            a = "eth" if pair.startswith("ETH_") else ("btc" if pair.startswith("BTC_") else "")
+                            if not a:
+                                continue
+                            px = float(tr.get("price") or 0.0)
+                            amt = float(tr.get("amount") or 0.0)
+                            if px > 0.0 and amt > 0.0:
+                                state.record_gate_trade("gate_spot", a, px * amt, str(tr.get("side", "")).lower() == "buy")
+                    elif ch == "spot.obu" and isinstance(res, dict):
+                        s_name = str(res.get("s", "")).upper()
+                        a = "eth" if "ETH_USDT" in s_name else ("btc" if "BTC_USDT" in s_name else "")
+                        if a:
+                            ts_ms = int(res.get("t") or time.time() * 1000)
+                            state.gate_spot_books[a].apply("gate_obu", res, ts_ms)
         except asyncio.CancelledError:
             raise
         except Exception as e:
             delay = min(30, 1 << min(5, attempt))
             attempt += 1
             print(f"[{utc_str(time.time())}] [WS gateio] err: {e} (retry {delay}s)", flush=True)
+            await asyncio.sleep(delay)
+
+
+async def ws_gateio_futures(session: aiohttp.ClientSession, state: Shadow1sState, proxy: str | None) -> None:
+    """
+    Gate.io USDT Futures v4 WS:
+      - futures.tickers (1.00s): official index_price/mark_price (float64 for Gate INDEX event contracts!), OI, funding
+      - futures.book_ticker: millisecond perp BBO
+      - futures.trades: 1s perp active orderflow (signed contract size)
+      - futures.obu (400 levels): deep L2 rank imbalances & micro-distance bands
+    """
+    url = "wss://fx-ws.gateio.ws/v4/ws/usdt"
+    attempt = 0
+    while True:
+        try:
+            for a in ("btc", "eth"):
+                state.gate_fut_books[a].reset()
+            async with session.ws_connect(url, proxy=proxy, heartbeat=20.0, timeout=15.0) as ws:
+                attempt = 0
+                now_s = int(time.time())
+                for ch, pl in (
+                    ("futures.tickers", ["BTC_USDT", "ETH_USDT"]),
+                    ("futures.book_ticker", ["BTC_USDT", "ETH_USDT"]),
+                    ("futures.trades", ["BTC_USDT", "ETH_USDT"]),
+                    ("futures.obu", ["ob.BTC_USDT.400", "ob.ETH_USDT.400"]),
+                ):
+                    await ws.send_json({"time": now_s, "channel": ch, "event": "subscribe", "payload": pl})
+                async for msg in ws:
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+                        continue
+                    js = json.loads(msg.data)
+                    if js.get("event") != "update":
+                        continue
+                    ch = str(js.get("channel", ""))
+                    res = js.get("result")
+                    if not res:
+                        continue
+                    if ch == "futures.tickers":
+                        items = res if isinstance(res, list) else [res]
+                        for tk in items:
+                            if not isinstance(tk, dict):
+                                continue
+                            c_name = str(tk.get("contract", "")).upper()
+                            a = "eth" if c_name == "ETH_USDT" else ("btc" if c_name == "BTC_USDT" else "")
+                            if not a:
+                                continue
+                            ts_ms = int(tk.get("t") or js.get("time_ms") or time.time() * 1000)
+                            ix = float(tk["index_price"]) if tk.get("index_price") not in (None, "") else np.nan
+                            mk = float(tk["mark_price"]) if tk.get("mark_price") not in (None, "") else np.nan
+                            if np.isfinite(ix) and ix > 0.0:
+                                state.gate_idx[a] = ix
+                                state.gate_idx_ms[a] = ts_ms
+                            if np.isfinite(mk) and mk > 0.0:
+                                state.gate_mark[a] = mk
+                            if np.isfinite(ix) and ix > 0.0 and np.isfinite(mk):
+                                state.gate_prem[a] = mk / ix - 1.0
+                            if tk.get("total_size") not in (None, "") and np.isfinite(mk) and mk > 0.0:
+                                state.gate_oi_qv[a] = float(tk["total_size"]) * GATE_QUANTO_MULT[a] * mk
+                            if tk.get("funding_rate") not in (None, ""):
+                                state.gate_fund[a] = float(tk["funding_rate"])
+                            if tk.get("funding_rate_indicative") not in (None, ""):
+                                state.gate_fund_ind[a] = float(tk["funding_rate_indicative"])
+                    elif ch == "futures.book_ticker" and isinstance(res, dict):
+                        c_name = str(res.get("s", "")).upper()
+                        a = "eth" if c_name == "ETH_USDT" else ("btc" if c_name == "BTC_USDT" else "")
+                        bb, ba = res.get("b"), res.get("a")
+                        if a and bb and ba:
+                            mult = GATE_QUANTO_MULT[a]
+                            bq = float(res["B"]) * mult if res.get("B") not in (None, "") else None
+                            aq = float(res["A"]) * mult if res.get("A") not in (None, "") else None
+                            ts_ms = int(res.get("t") or time.time() * 1000)
+                            state.update_bbo("gate_perp", a, float(bb), float(ba), ts_ms, bq, aq)
+                    elif ch == "futures.trades":
+                        items = res if isinstance(res, list) else [res]
+                        for tr in items:
+                            if not isinstance(tr, dict):
+                                continue
+                            c_name = str(tr.get("contract", "")).upper()
+                            a = "eth" if c_name == "ETH_USDT" else ("btc" if c_name == "BTC_USDT" else "")
+                            if not a:
+                                continue
+                            px = float(tr.get("price") or 0.0)
+                            sz = float(tr.get("size") or 0.0)
+                            if px > 0.0 and sz != 0.0:
+                                notl = px * abs(sz) * GATE_QUANTO_MULT[a]
+                                state.record_gate_trade("gate_perp", a, notl, is_buy=(sz > 0.0))
+                    elif ch == "futures.obu" and isinstance(res, dict):
+                        s_name = str(res.get("s", "")).upper()
+                        a = "eth" if "ETH_USDT" in s_name else ("btc" if "BTC_USDT" in s_name else "")
+                        if a:
+                            ts_ms = int(res.get("t") or time.time() * 1000)
+                            state.gate_fut_books[a].apply("gate_obu", res, ts_ms)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            delay = min(30, 1 << min(5, attempt))
+            attempt += 1
+            print(f"[{utc_str(time.time())}] [WS gateio_fut] err: {e} (retry {delay}s)", flush=True)
+            await asyncio.sleep(delay)
+
+
+async def ws_bitstamp(session: aiohttp.ClientSession, state: Shadow1sState, proxy: str | None) -> None:
+    """Bitstamp public WS (BTC/USD, ETH/USD BBO) — Bybit USD index constituent."""
+    url = "wss://ws.bitstamp.net"
+    attempt = 0
+    while True:
+        try:
+            async with session.ws_connect(url, proxy=proxy, heartbeat=25.0, timeout=15.0) as ws:
+                attempt = 0
+                for ch in ("order_book_btcusd", "order_book_ethusd"):
+                    await ws.send_json({"event": "bts:subscribe", "data": {"channel": ch}})
+                async for msg in ws:
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+                        continue
+                    js = json.loads(msg.data)
+                    if js.get("event") != "data":
+                        continue
+                    ch = str(js.get("channel", ""))
+                    a = "eth" if "ethusd" in ch else ("btc" if "btcusd" in ch else "")
+                    d = js.get("data") or {}
+                    bs = d.get("bids") or []
+                    asks = d.get("asks") or []
+                    if a and bs and asks:
+                        state.update_bbo(
+                            "bstp_usd", a,
+                            float(bs[0][0]), float(asks[0][0]),
+                            int(time.time() * 1000),
+                            float(bs[0][1]), float(asks[0][1]),
+                        )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            delay = min(30, 1 << min(5, attempt))
+            attempt += 1
+            print(f"[{utc_str(time.time())}] [WS bitstamp] err: {e} (retry {delay}s)", flush=True)
+            await asyncio.sleep(delay)
+
+
+async def ws_cryptocom(session: aiohttp.ClientSession, state: Shadow1sState, proxy: str | None) -> None:
+    """Crypto.com Exchange public WS (BTC_USD, ETH_USD ticker BBO) — Bybit BTCUSD 21% constituent."""
+    url = "wss://stream.crypto.com/exchange/v1/market"
+    attempt = 0
+    while True:
+        try:
+            async with session.ws_connect(url, proxy=proxy, heartbeat=25.0, timeout=15.0) as ws:
+                attempt = 0
+                await ws.send_json({"id": 1, "method": "subscribe", "params": {"channels": ["ticker.BTC_USD", "ticker.ETH_USD"]}})
+                async for msg in ws:
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+                        continue
+                    js = json.loads(msg.data)
+                    if js.get("method") == "public/heartbeat":
+                        await ws.send_json({"id": js.get("id"), "method": "public/respond-heartbeat"})
+                        continue
+                    res = js.get("result") or {}
+                    inst = str(res.get("instrument_name", "")).upper()
+                    rows = res.get("data") or []
+                    if not inst or not rows:
+                        continue
+                    a = "eth" if inst.startswith("ETH_") else ("btc" if inst.startswith("BTC_") else "")
+                    d0 = rows[0]
+                    bb, ba = d0.get("b"), d0.get("k")
+                    if a and bb not in (None, "") and ba not in (None, ""):
+                        bq = float(d0["bs"]) if d0.get("bs") not in (None, "") else None
+                        aq = float(d0["ks"]) if d0.get("ks") not in (None, "") else None
+                        state.update_bbo("cdc_usd", a, float(bb), float(ba), int(time.time() * 1000), bq, aq)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            delay = min(30, 1 << min(5, attempt))
+            attempt += 1
+            print(f"[{utc_str(time.time())}] [WS cryptocom] err: {e} (retry {delay}s)", flush=True)
+            await asyncio.sleep(delay)
+
+
+async def ws_bitfinex(session: aiohttp.ClientSession, state: Shadow1sState, proxy: str | None) -> None:
+    """Bitfinex v2 public ticker WS (tBTCUSD, tETHUSD BBO)."""
+    url = "wss://api-pub.bitfinex.com/ws/2"
+    attempt = 0
+    while True:
+        try:
+            cmap: dict[int, str] = {}
+            async with session.ws_connect(url, proxy=proxy, heartbeat=25.0, timeout=15.0) as ws:
+                attempt = 0
+                for sym in ("tBTCUSD", "tETHUSD"):
+                    await ws.send_json({"event": "subscribe", "channel": "ticker", "symbol": sym})
+                async for msg in ws:
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+                        continue
+                    js = json.loads(msg.data)
+                    if isinstance(js, dict):
+                        if js.get("event") == "subscribed" and "chanId" in js:
+                            sym = str(js.get("symbol", "")).upper()
+                            if "ETH" in sym:
+                                cmap[int(js["chanId"])] = "eth"
+                            elif "BTC" in sym:
+                                cmap[int(js["chanId"])] = "btc"
+                        continue
+                    if isinstance(js, list) and len(js) >= 2 and isinstance(js[1], list) and len(js[1]) >= 4:
+                        a = cmap.get(int(js[0]))
+                        if a:
+                            arr = js[1]
+                            state.update_bbo(
+                                "bfx_usd", a,
+                                float(arr[0]), float(arr[2]),
+                                int(time.time() * 1000),
+                                float(arr[1]), float(arr[3]),
+                            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            delay = min(30, 1 << min(5, attempt))
+            attempt += 1
+            print(f"[{utc_str(time.time())}] [WS bitfinex] err: {e} (retry {delay}s)", flush=True)
             await asyncio.sleep(delay)
 
 
@@ -1420,17 +1950,18 @@ async def poll_mexc_bbo(session: aiohttp.ClientSession, state: Shadow1sState, pr
 
 
 def flush_rows_to_parquet(rows: list[dict], out_dir: Path) -> Path | None:
+    """Flush 1s snapshots into hourly UTC Parquet shards (`shadow_1s_YYYY-MM-DD_HH.parquet`) to cap RAM/IO on 2C4G."""
     if not rows:
         return None
     df_new = pd.DataFrame(rows)
-    df_new["_day"] = [
-        datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d")
+    df_new["_hour"] = [
+        datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d_%H")
         for ts in df_new["ts_sec"].tolist()
     ]
     last_path: Path | None = None
-    for day_str, grp in df_new.groupby("_day", sort=True):
-        grp_clean = _apply_compact_dtypes(grp.drop(columns=["_day"]).reset_index(drop=True))
-        out_path = out_dir / f"shadow_1s_{day_str}.parquet"
+    for hour_str, grp in df_new.groupby("_hour", sort=True):
+        grp_clean = _apply_compact_dtypes(grp.drop(columns=["_hour"]).reset_index(drop=True))
+        out_path = out_dir / f"shadow_1s_{hour_str}.parquet"
         if out_path.exists():
             try:
                 df_old = pd.read_parquet(out_path)
@@ -1442,7 +1973,7 @@ def flush_rows_to_parquet(rows: list[dict], out_dir: Path) -> Path | None:
                 )
                 del df_old
             except Exception as exc:
-                rescue = out_dir / f"shadow_1s_{day_str}_rescue_{int(time.time())}.parquet"
+                rescue = out_dir / f"shadow_1s_{hour_str}_rescue_{int(time.time())}.parquet"
                 grp_clean.to_parquet(rescue, engine="pyarrow", compression="snappy", index=False)
                 print(
                     f"[{utc_str(time.time())}] [WARN] Failed reading {out_path.name} ({exc}); "
@@ -1496,6 +2027,10 @@ async def run_recorder(duration_sec: int, flush_interval: int, proxy: str | None
             asyncio.create_task(ws_okx(session, state, proxy)),
             asyncio.create_task(ws_coinbase(session, state, proxy)),
             asyncio.create_task(ws_gateio(session, state, proxy)),
+            asyncio.create_task(ws_gateio_futures(session, state, proxy)),
+            asyncio.create_task(ws_bitstamp(session, state, proxy)),
+            asyncio.create_task(ws_cryptocom(session, state, proxy)),
+            asyncio.create_task(ws_bitfinex(session, state, proxy)),
             asyncio.create_task(ws_kucoin(session, state, proxy)),
             asyncio.create_task(ws_bitget(session, state, proxy)),
             asyncio.create_task(poll_mexc_bbo(session, state, proxy)),

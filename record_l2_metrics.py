@@ -23,11 +23,13 @@ import pandas as pd
 SYMBOLS = ("BTCUSDT", "ETHUSDT")
 DEPTH_BANDS = (("02", 0.002), ("10", 0.010), ("20", 0.020), ("30", 0.030), ("40", 0.040), ("50", 0.050))
 BYB_EXTRA_NEAR_BANDS = (("005", 0.0005), ("010", 0.0010))
+GATE_QUANTO_MULT = {"btc": 0.0001, "eth": 0.01}
 FAPI_REST = "https://fapi.binance.com"
 SPOT_REST = "https://api.binance.com"
 DAPI_REST = "https://dapi.binance.com"
 EAPI_REST = "https://eapi.binance.com"
 BYBIT_REST = "https://api.bybit.com"
+GATE_REST = "https://api.gateio.ws/api/v4"
 
 
 def utc_str(ts: float) -> str:
@@ -407,6 +409,293 @@ def compute_bybit_delivery_basis(
     return out
 
 
+def _extract_gate_kline_pair(rows: list | None, cur_min: int) -> tuple[dict | None, dict | None]:
+    """Extract (prev_completed_bar, cur_open_bar) from Gate v4 futures/usdt/candlesticks dicts."""
+    if not isinstance(rows, list) or not rows:
+        return None, None
+    parsed: list[tuple[int, dict]] = []
+    for r in rows:
+        if isinstance(r, dict) and "t" in r:
+            try:
+                parsed.append((int(r["t"]), r))
+            except Exception:
+                continue
+    if not parsed:
+        return None, None
+    parsed.sort(key=lambda x: x[0])
+    cur_s = cur_min * 60
+    prev_s = (cur_min - 1) * 60
+    by_ts = {ts: r for ts, r in parsed}
+    k_prev = by_ts.get(prev_s)
+    k_cur = by_ts.get(cur_s)
+    if k_cur is None and parsed[-1][0] >= cur_s - 60:
+        k_cur = parsed[-1][1]
+    if k_prev is None:
+        older = [r for ts, r in parsed if ts < (int(k_cur["t"]) if k_cur is not None else cur_s)]
+        k_prev = older[-1] if older else (parsed[-2][1] if len(parsed) >= 2 else parsed[0][1])
+    return k_prev, k_cur
+
+
+def _compute_gate_depth(ob_js: dict | None, qty_mult: float = 1.0, is_futures: bool = False) -> dict[str, float]:
+    """Compute depth bands from Gate Spot ([[p,q],...]) or Gate Futures ([{'p':..,'s':..},...]) REST orderbook."""
+    if not isinstance(ob_js, dict):
+        return {}
+    raw_b = ob_js.get("bids") or []
+    raw_a = ob_js.get("asks") or []
+    if not raw_b or not raw_a:
+        return {}
+    if is_futures and isinstance(raw_b[0], dict):
+        bids = [[x["p"], float(x["s"]) * qty_mult] for x in raw_b if "p" in x and "s" in x]
+        asks = [[x["p"], float(x["s"]) * qty_mult] for x in raw_a if "p" in x and "s" in x]
+    else:
+        bids = [[x[0], float(x[1]) * qty_mult] for x in raw_b if len(x) >= 2]
+        asks = [[x[0], float(x[1]) * qty_mult] for x in raw_a if len(x) >= 2]
+    return compute_12_depth_levels(bids, asks, include_near=True)
+
+
+def compute_gate_liq_1m(liq_rows: list | None, asset: str, cur_min: int) -> dict[str, float]:
+    """Aggregate Gate Futures liquidations over the previous completed UTC minute [(cur_min-1)*60, cur_min*60)."""
+    lo_s = (cur_min - 1) * 60
+    hi_s = cur_min * 60
+    sell_qv = buy_qv = 0.0
+    cnt = 0.0
+    mult = GATE_QUANTO_MULT[asset]
+    if isinstance(liq_rows, list):
+        for r in liq_rows:
+            if not isinstance(r, dict):
+                continue
+            try:
+                t_s = int(r.get("time") or 0)
+                if not (lo_s <= t_s < hi_s):
+                    continue
+                px = float(r.get("fill_price") or r.get("order_price") or 0.0)
+                sz = float(r.get("size") or 0.0)
+            except Exception:
+                continue
+            if px <= 0.0 or sz == 0.0:
+                continue
+            notl = px * abs(sz) * mult
+            # On Gate liq_orders: negative size = long position liquidated (sell order), positive = short liquidated (buy order)
+            if sz < 0.0:
+                sell_qv += notl
+            else:
+                buy_qv += notl
+            cnt += 1.0
+    return {
+        f"{asset}_gate_liq_sell_qv1m": sell_qv,
+        f"{asset}_gate_liq_buy_qv1m": buy_qv,
+        f"{asset}_gate_liq_cnt1m": cnt,
+    }
+
+
+def _norm_exchange_key(name: str) -> str:
+    n = str(name or "").strip().lower()
+    mapping = {
+        "binance": "bin",
+        "bybit": "byb",
+        "okex": "okx",
+        "okx": "okx",
+        "coinbase": "cb",
+        "gateio": "gate",
+        "gate": "gate",
+        "kucoin": "kc",
+        "bitget": "bg",
+        "mexc": "mexc",
+        "kraken": "krk",
+        "bitstamp": "bstp",
+        "crypto": "cdc",
+        "bitfinex": "bfx",
+    }
+    return mapping.get(n, n[:6])
+
+
+def compute_three_exchange_constituents(
+    bin_btc: dict | None,
+    bin_eth: dict | None,
+    byb_btc: dict | None,
+    byb_eth: dict | None,
+    gate_btc: dict | None,
+    gate_eth: dict | None,
+) -> dict[str, float]:
+    """
+    Record live official index constituent weights & max cross-venue dispersion (bps) across Binance, Bybit, and Gate.
+    Captures Bybit's hourly dynamic volume-based weights and any constituent exclusions (un-backfillable via REST!).
+    """
+    out: dict[str, float] = {}
+    specs = (
+        ("bin", ("bin", "okx", "cb", "gate", "kc", "mexc", "bg", "byb")),
+        ("byb", ("bin", "byb", "gate", "okx", "cb", "krk", "kc", "bg")),
+        ("gate", ("bin", "byb", "okx", "gate", "bg", "mexc")),
+    )
+    for a in ("btc", "eth"):
+        for ex, ven_list in specs:
+            for v in ven_list:
+                out[f"{a}_{ex}_w_{v}"] = np.nan
+            out[f"{a}_{ex}_const_spread_max_bp"] = np.nan
+
+    def _fill(a: str, ex: str, items: list | None, px_key: str) -> None:
+        if not isinstance(items, list) or not items:
+            return
+        prices: list[float] = []
+        valid_any = False
+        parsed_w: dict[str, float] = {}
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            vk = _norm_exchange_key(it.get("exchange", ""))
+            try:
+                w = float(it.get("weight") or 0.0)
+                p = float(it.get(px_key) or it.get("price") or 0.0)
+            except Exception:
+                continue
+            col = f"{a}_{ex}_w_{vk}"
+            if col in out:
+                parsed_w[col] = parsed_w.get(col, 0.0) + w
+                valid_any = True
+            if p > 0.0:
+                prices.append(p)
+        if valid_any:
+            for ex_s, ven_list in specs:
+                if ex_s == ex:
+                    for v in ven_list:
+                        out[f"{a}_{ex}_w_{v}"] = parsed_w.get(f"{a}_{ex}_w_{v}", 0.0)
+                    break
+            if len(prices) >= 2:
+                med = float(np.median(prices))
+                if med > 0.0:
+                    out[f"{a}_{ex}_const_spread_max_bp"] = float((max(prices) - min(prices)) / med * 10000.0)
+
+    for a, d in (("btc", bin_btc), ("eth", bin_eth)):
+        if isinstance(d, dict):
+            _fill(a, "bin", d.get("constituents"), "price")
+    for a, d in (("btc", byb_btc), ("eth", byb_eth)):
+        if isinstance(d, dict):
+            _fill(a, "byb", (d.get("result") or {}).get("components"), "equivalentPrice")
+    for a, d in (("btc", gate_btc), ("eth", gate_eth)):
+        if isinstance(d, dict):
+            _fill(a, "gate", d.get("constituents"), "price")
+    return out
+
+
+def compute_gate_delivery_basis(deliv_rows: list[dict] | None, now_ts: float) -> dict[str, float]:
+    """Extract Gate USDT quarterly delivery futures basis relative to Gate official index_price."""
+    out: dict[str, float] = {}
+    for a in ("btc", "eth"):
+        for q in ("q1", "q2"):
+            for k in ("basis", "ann_basis", "dte_d"):
+                out[f"{a}_gate_{q}_{k}"] = np.nan
+    if not isinstance(deliv_rows, list):
+        return out
+    q_months = ("03", "06", "09", "12")
+    for pfx, a in (("BTC_USDT_", "btc"), ("ETH_USDT_", "eth")):
+        q_cands: list[tuple[float, float, float]] = []
+        all_cands: list[tuple[float, float, float]] = []
+        for r in deliv_rows:
+            if not isinstance(r, dict):
+                continue
+            c = str(r.get("contract", "")).upper()
+            if not c.startswith(pfx):
+                continue
+            ymd = c[len(pfx):]
+            if len(ymd) != 8 or not ymd.isdigit():
+                continue
+            try:
+                exp_ts = datetime(int(ymd[0:4]), int(ymd[4:6]), int(ymd[6:8]), 8, 0, 0, tzinfo=timezone.utc).timestamp()
+                mk = float(r.get("mark_price") or 0.0)
+                ix = float(r.get("index_price") or 0.0)
+            except Exception:
+                continue
+            if (exp_ts - now_ts) <= 3600.0 or mk <= 0.0 or ix <= 0.0:
+                continue
+            item = (exp_ts, mk, ix)
+            all_cands.append(item)
+            if ymd[4:6] in q_months:
+                q_cands.append(item)
+        chosen = sorted(q_cands, key=lambda t: t[0])
+        if len(chosen) < 2:
+            chosen = sorted(all_cands, key=lambda t: t[0])
+        for q_idx, q_tag in ((0, "q1"), (1, "q2")):
+            if len(chosen) > q_idx:
+                exp_ts, mk, ix = chosen[q_idx]
+                dte_d = max(1.0 / 24.0, (exp_ts - now_ts) / 86400.0)
+                basis = (mk / ix) - 1.0
+                out[f"{a}_gate_{q_tag}_basis"] = basis
+                out[f"{a}_gate_{q_tag}_ann_basis"] = basis * (365.0 / dte_d)
+                out[f"{a}_gate_{q_tag}_dte_d"] = dte_d
+    return out
+
+
+def compute_gate_options_iv_surface(
+    btc_rows: list[dict] | None,
+    eth_rows: list[dict] | None,
+    now_ts: float,
+) -> dict[str, float]:
+    """Extract Gate.io Options IV surface (opt1 nearest >=4h, opt2 next 1-7d): atm_iv, rr25_skew, bf10."""
+    out: dict[str, float] = {}
+    for a in ("btc", "eth"):
+        for slot in ("opt1", "opt2"):
+            for k in ("tte_h", "atm_iv", "rr25_skew", "bf10"):
+                out[f"{a}_gate_{slot}_{k}"] = np.nan
+    for a, rows in (("btc", btc_rows), ("eth", eth_rows)):
+        if not isinstance(rows, list):
+            continue
+        by_exp: dict[int, dict[str, list[tuple[float, float]]]] = {}
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            name = str(r.get("name", "")).upper()
+            parts = name.split("-")
+            if len(parts) < 4:
+                continue
+            side = parts[-1]
+            if side not in ("C", "P"):
+                continue
+            try:
+                exp_ts = int(r.get("expiration_time") or 0)
+                iv = float(r.get("mark_iv") or 0.0)
+                delta = float(r.get("delta"))
+            except Exception:
+                continue
+            tte_h = (exp_ts - now_ts) / 3600.0
+            if tte_h < 4.0 or not (0.05 <= iv <= 5.0 and np.isfinite(delta)):
+                continue
+            by_exp.setdefault(exp_ts, {"C": [], "P": []})[side].append((delta, iv))
+        exps = sorted(
+            ((exp_ts - now_ts) / 3600.0, exp_ts)
+            for exp_ts, b in by_exp.items()
+            if len(b["C"]) >= 3 and len(b["P"]) >= 3
+        )
+        if not exps:
+            continue
+        sel1 = exps[0]
+        cands_1_7d = [e for e in exps if e[1] != sel1[1] and 24.0 <= e[0] <= 168.0]
+        if cands_1_7d:
+            sel2 = cands_1_7d[0]
+        else:
+            cands_gt24 = [e for e in exps if e[1] != sel1[1] and e[0] >= 24.0]
+            sel2 = cands_gt24[0] if cands_gt24 else (exps[1] if len(exps) > 1 else None)
+        for slot, sel in (("opt1", sel1), ("opt2", sel2)):
+            if sel is None:
+                continue
+            tte_h, exp_ts = sel
+            calls = by_exp[exp_ts]["C"]
+            puts = by_exp[exp_ts]["P"]
+            iv_c50 = _interp_iv_at_delta(calls, 0.50)
+            iv_p50 = _interp_iv_at_delta(puts, -0.50)
+            atm_iv = 0.5 * (iv_c50 + iv_p50) if (np.isfinite(iv_c50) and np.isfinite(iv_p50)) else (iv_c50 if np.isfinite(iv_c50) else iv_p50)
+            iv_c25 = _interp_iv_at_delta(calls, 0.25)
+            iv_p25 = _interp_iv_at_delta(puts, -0.25)
+            iv_c10 = _interp_iv_at_delta(calls, 0.10)
+            iv_p10 = _interp_iv_at_delta(puts, -0.10)
+            out[f"{a}_gate_{slot}_tte_h"] = float(tte_h)
+            out[f"{a}_gate_{slot}_atm_iv"] = float(atm_iv) if np.isfinite(atm_iv) else np.nan
+            if np.isfinite(iv_c25) and np.isfinite(iv_p25):
+                out[f"{a}_gate_{slot}_rr25_skew"] = float(iv_c25 - iv_p25)
+            if np.isfinite(iv_c10) and np.isfinite(iv_p10) and np.isfinite(atm_iv):
+                out[f"{a}_gate_{slot}_bf10"] = float(0.5 * (iv_c10 + iv_p10) - atm_iv)
+    return out
+
+
 async def sample_symbol_minute(
     session: aiohttp.ClientSession,
     sym: str,
@@ -415,6 +704,7 @@ async def sample_symbol_minute(
     fetch_metrics: bool,
 ) -> dict[str, float]:
     a = "eth" if sym.startswith("ETH") else "btc"
+    gate_sym = "ETH_USDT" if a == "eth" else "BTC_USDT"
     tasks = [
         fetch_json(session, f"{FAPI_REST}/fapi/v1/depth?symbol={sym}&limit=1000"),
         fetch_json(session, f"{FAPI_REST}/fapi/v1/premiumIndex?symbol={sym}"),
@@ -426,6 +716,13 @@ async def sample_symbol_minute(
         fetch_json(session, f"{BYBIT_REST}/v5/market/mark-price-kline?category=linear&symbol={sym}&interval=1&limit=3"),
         fetch_json(session, f"{BYBIT_REST}/v5/market/kline?category=linear&symbol={sym}&interval=1&limit=3"),
         fetch_json(session, f"{BYBIT_REST}/v5/market/orderbook?category=linear&symbol={sym}&limit=500", timeout_s=7.0),
+        # Gate.io V4 official 1m index/mark/linear klines (float64) + 300-level fut OB + 400-level spot OB + 1m liq orders
+        fetch_json(session, f"{GATE_REST}/futures/usdt/candlesticks?contract=index_{gate_sym}&interval=1m&limit=3"),
+        fetch_json(session, f"{GATE_REST}/futures/usdt/candlesticks?contract=mark_{gate_sym}&interval=1m&limit=3"),
+        fetch_json(session, f"{GATE_REST}/futures/usdt/candlesticks?contract={gate_sym}&interval=1m&limit=3"),
+        fetch_json(session, f"{GATE_REST}/futures/usdt/order_book?contract={gate_sym}&limit=300", timeout_s=7.0),
+        fetch_json(session, f"{GATE_REST}/spot/order_book?currency_pair={gate_sym}&limit=400", timeout_s=7.0),
+        fetch_json(session, f"{GATE_REST}/futures/usdt/liq_orders?contract={gate_sym}&limit=50"),
     ]
     if fetch_metrics:
         tasks.extend([
@@ -435,6 +732,7 @@ async def sample_symbol_minute(
             fetch_json(session, f"{FAPI_REST}/futures/data/globalLongShortAccountRatio?symbol={sym}&period=5m&limit=1"),
             fetch_json(session, f"{FAPI_REST}/futures/data/takerlongshortRatio?symbol={sym}&period=5m&limit=1"),
             fetch_json(session, f"{BYBIT_REST}/v5/market/account-ratio?category=linear&symbol={sym}&period=5min&limit=1"),
+            fetch_json(session, f"{GATE_REST}/futures/usdt/contract_stats?contract={gate_sym}&interval=5m&limit=1"),
         ])
     res = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -478,7 +776,7 @@ async def sample_symbol_minute(
         row[f"{a}_spot_prev_qv"] = float(k0[7])
         row[f"{a}_spot_prev_tbqv"] = float(k0[10])
 
-    # Bybit V5 1m official index-price-kline (float64)
+    # Bybit V5 1m official index/mark/linear klines (float64)
     byb_ix_js = res[5] if isinstance(res[5], dict) else None
     if byb_ix_js:
         kp, kc = _extract_bybit_kline_pair((byb_ix_js.get("result") or {}).get("list"), cur_min)
@@ -490,7 +788,6 @@ async def sample_symbol_minute(
         if kc is not None:
             row[f"{a}_byb_idx_cur_open"] = float(kc[1])
 
-    # Bybit V5 1m official mark-price-kline (float64)
     byb_mk_js = res[6] if isinstance(res[6], dict) else None
     if byb_mk_js:
         kp, kc = _extract_bybit_kline_pair((byb_mk_js.get("result") or {}).get("list"), cur_min)
@@ -502,7 +799,6 @@ async def sample_symbol_minute(
         if kc is not None:
             row[f"{a}_byb_mark_cur_open"] = float(kc[1])
 
-    # Bybit V5 1m linear perp kline (OHLC + base vol + USDT turnover, float64)
     byb_kl_js = res[7] if isinstance(res[7], dict) else None
     if byb_kl_js:
         kp, kc = _extract_bybit_kline_pair((byb_kl_js.get("result") or {}).get("list"), cur_min)
@@ -517,7 +813,7 @@ async def sample_symbol_minute(
         if kc is not None:
             row[f"{a}_byb_fut_cur_open"] = float(kc[1])
 
-    # Bybit V5 linear 500-level depth snapshot (±0.05%/0.10% + full ±0.2%~±5% 12-level depth)
+    # Bybit V5 linear 500-level depth snapshot
     byb_ob_js = res[8] if isinstance(res[8], dict) else None
     if byb_ob_js:
         ob_res = byb_ob_js.get("result") or {}
@@ -530,18 +826,76 @@ async def sample_symbol_minute(
             else:
                 row[f"{a}_byb_{k}"] = v
 
-    if fetch_metrics and len(res) >= 15:
+    # Gate.io V4 1m official index/mark/linear klines (float64)
+    g_ix = res[9] if isinstance(res[9], list) else None
+    if g_ix:
+        kp, kc = _extract_gate_kline_pair(g_ix, cur_min)
+        if kp is not None:
+            row[f"{a}_gate_idx_prev_open"] = float(kp["o"])
+            row[f"{a}_gate_idx_prev_high"] = float(kp["h"])
+            row[f"{a}_gate_idx_prev_low"] = float(kp["l"])
+            row[f"{a}_gate_idx_prev_close"] = float(kp["c"])
+        if kc is not None:
+            row[f"{a}_gate_idx_cur_open"] = float(kc["o"])
+
+    g_mk = res[10] if isinstance(res[10], list) else None
+    if g_mk:
+        kp, kc = _extract_gate_kline_pair(g_mk, cur_min)
+        if kp is not None:
+            row[f"{a}_gate_mark_prev_open"] = float(kp["o"])
+            row[f"{a}_gate_mark_prev_high"] = float(kp["h"])
+            row[f"{a}_gate_mark_prev_low"] = float(kp["l"])
+            row[f"{a}_gate_mark_prev_close"] = float(kp["c"])
+        if kc is not None:
+            row[f"{a}_gate_mark_cur_open"] = float(kc["o"])
+
+    g_fl = res[11] if isinstance(res[11], list) else None
+    if g_fl:
+        kp, kc = _extract_gate_kline_pair(g_fl, cur_min)
+        if kp is not None:
+            row[f"{a}_gate_fut_prev_open"] = float(kp["o"])
+            row[f"{a}_gate_fut_prev_high"] = float(kp["h"])
+            row[f"{a}_gate_fut_prev_low"] = float(kp["l"])
+            row[f"{a}_gate_fut_prev_close"] = float(kp["c"])
+            if "sum" in kp and kp["sum"] not in (None, ""):
+                row[f"{a}_gate_fut_prev_qv"] = float(kp["sum"])
+        if kc is not None:
+            row[f"{a}_gate_fut_cur_open"] = float(kc["o"])
+
+    # Gate Futures 300-level & Spot 400-level far-end depth snapshots
+    g_fob = _compute_gate_depth(res[12] if isinstance(res[12], dict) else None, qty_mult=GATE_QUANTO_MULT[a], is_futures=True)
+    for k, v in g_fob.items():
+        if k == "ob_span_bps":
+            row[f"{a}_gate_fut_ob300_span_bps"] = v
+        elif k in ("mid", "spread_bps"):
+            row[f"{a}_gate_fut_dep_{k}"] = v
+        else:
+            row[f"{a}_gate_fut_{k}"] = v
+
+    g_sob = _compute_gate_depth(res[13] if isinstance(res[13], dict) else None, qty_mult=1.0, is_futures=False)
+    for k, v in g_sob.items():
+        if k == "ob_span_bps":
+            row[f"{a}_gate_spot_ob400_span_bps"] = v
+        elif k in ("mid", "spread_bps"):
+            row[f"{a}_gate_spot_dep_{k}"] = v
+        else:
+            row[f"{a}_gate_spot_{k}"] = v
+
+    # Gate 1m completed-minute liquidation aggregation
+    row.update(compute_gate_liq_1m(res[14] if isinstance(res[14], list) else None, a, cur_min))
+
+    if fetch_metrics and len(res) >= 22:
         m = last_metrics.setdefault(sym, {})
-        oi_js = res[9] if isinstance(res[9], dict) else None
+        oi_js = res[15] if isinstance(res[15], dict) else None
         if oi_js and "openInterest" in oi_js:
             m["met_oi"] = float(oi_js["openInterest"])
-        for idx_r, key in ((10, "met_top_acct_ls"), (11, "met_top_pos_ls"), (12, "met_global_ls"), (13, "met_taker_ls")):
+        for idx_r, key in ((16, "met_top_acct_ls"), (17, "met_top_pos_ls"), (18, "met_global_ls"), (19, "met_taker_ls")):
             lst = res[idx_r] if isinstance(res[idx_r], list) and len(res[idx_r]) > 0 else None
             if lst and isinstance(lst[0], dict):
                 val = lst[0].get("longShortRatio") or lst[0].get("buySellRatio")
                 if val is not None:
                     m[key] = float(val)
-        byb_ar_js = res[14] if isinstance(res[14], dict) else None
+        byb_ar_js = res[20] if isinstance(res[20], dict) else None
         if byb_ar_js:
             ar_lst = ((byb_ar_js.get("result") or {}).get("list")) or []
             if ar_lst and isinstance(ar_lst[0], dict):
@@ -551,6 +905,17 @@ async def sample_symbol_minute(
                     m["byb_buy_ratio"] = br
                     m["byb_sell_ratio"] = sr
                     m["byb_acct_ls"] = (br / sr) if sr > 0.0 else np.nan
+        gate_st = res[21] if isinstance(res[21], list) and len(res[21]) > 0 else None
+        if gate_st and isinstance(gate_st[0], dict):
+            g0 = gate_st[0]
+            for src_k, dst_k in (
+                ("lsr_account", "gate_lsr_acct"),
+                ("lsr_taker", "gate_lsr_taker"),
+                ("top_lsr_size", "gate_top_lsr_size"),
+                ("open_interest", "gate_stats_oi"),
+            ):
+                if g0.get(src_k) not in (None, ""):
+                    m[dst_k] = float(g0[src_k])
 
     for k, v in last_metrics.get(sym, {}).items():
         row[f"{a}_{k}"] = v
@@ -691,21 +1056,30 @@ async def sample_global_derivatives(
     last_global_5m: dict[str, float],
     fetch_5m: bool,
 ) -> dict[str, float]:
-    """Fetch COIN-M basis + Binance/Bybit Options IV (1m) + Bybit delivery term-structure basis (5m)."""
+    """Fetch 1m COIN-M basis + Binance/Bybit/Gate Options IV + 5m Bybit/Gate delivery basis & 3-exchange constituent weights."""
     coros = [
         fetch_json(session, f"{DAPI_REST}/dapi/v1/premiumIndex", timeout_s=7.0),
         fetch_json(session, f"{EAPI_REST}/eapi/v1/mark", timeout_s=8.0),
         fetch_json(session, f"{EAPI_REST}/eapi/v1/ticker", timeout_s=8.0),
         fetch_json(session, f"{BYBIT_REST}/v5/market/tickers?category=option&baseCoin=BTC", timeout_s=8.0),
         fetch_json(session, f"{BYBIT_REST}/v5/market/tickers?category=option&baseCoin=ETH", timeout_s=8.0),
+        fetch_json(session, f"{GATE_REST}/options/tickers?underlying=BTC_USDT", timeout_s=9.0),
+        fetch_json(session, f"{GATE_REST}/options/tickers?underlying=ETH_USDT", timeout_s=9.0),
     ]
     if fetch_5m:
         coros.extend([
             fetch_json(session, f"{BYBIT_REST}/v5/market/tickers?category=linear", timeout_s=8.0),
             fetch_json(session, f"{BYBIT_REST}/v5/market/tickers?category=inverse", timeout_s=8.0),
+            fetch_json(session, f"{GATE_REST}/delivery/usdt/tickers", timeout_s=8.0),
+            fetch_json(session, f"{FAPI_REST}/fapi/v1/constituents?symbol=BTCUSDT", timeout_s=7.0),
+            fetch_json(session, f"{FAPI_REST}/fapi/v1/constituents?symbol=ETHUSDT", timeout_s=7.0),
+            fetch_json(session, f"{BYBIT_REST}/v5/market/index-price-components?indexName=BTCUSDT", timeout_s=7.0),
+            fetch_json(session, f"{BYBIT_REST}/v5/market/index-price-components?indexName=ETHUSDT", timeout_s=7.0),
+            fetch_json(session, f"{GATE_REST}/futures/usdt/index_constituents/BTC_USDT", timeout_s=7.0),
+            fetch_json(session, f"{GATE_REST}/futures/usdt/index_constituents/ETH_USDT", timeout_s=7.0),
         ])
     res = await asyncio.gather(*coros, return_exceptions=True)
-    dapi_res, eapi_mark, eapi_ticker, byb_btc, byb_eth = res[:5]
+    dapi_res, eapi_mark, eapi_ticker, byb_btc, byb_eth, gate_opt_btc, gate_opt_eth = res[:7]
 
     out: dict[str, float] = {}
     out.update(compute_coinm_term_structure(dapi_res if isinstance(dapi_res, list) else None, now_ts))
@@ -719,12 +1093,31 @@ async def sample_global_derivatives(
     byb_btc_list = ((byb_btc.get("result") or {}).get("list")) if isinstance(byb_btc, dict) else None
     byb_eth_list = ((byb_eth.get("result") or {}).get("list")) if isinstance(byb_eth, dict) else None
     out.update(compute_bybit_options_iv_surface(byb_btc_list, byb_eth_list, now_ts))
+    out.update(
+        compute_gate_options_iv_surface(
+            gate_opt_btc if isinstance(gate_opt_btc, list) else None,
+            gate_opt_eth if isinstance(gate_opt_eth, list) else None,
+            now_ts,
+        )
+    )
 
-    if fetch_5m and len(res) >= 7:
-        byb_lin_list = ((res[5].get("result") or {}).get("list")) if isinstance(res[5], dict) else None
-        byb_inv_list = ((res[6].get("result") or {}).get("list")) if isinstance(res[6], dict) else None
-        deliv = compute_bybit_delivery_basis(byb_lin_list, byb_inv_list, now_ts)
-        for k, v in deliv.items():
+    if fetch_5m and len(res) >= 16:
+        byb_lin_list = ((res[7].get("result") or {}).get("list")) if isinstance(res[7], dict) else None
+        byb_inv_list = ((res[8].get("result") or {}).get("list")) if isinstance(res[8], dict) else None
+        g5_new: dict[str, float] = {}
+        g5_new.update(compute_bybit_delivery_basis(byb_lin_list, byb_inv_list, now_ts))
+        g5_new.update(compute_gate_delivery_basis(res[9] if isinstance(res[9], list) else None, now_ts))
+        g5_new.update(
+            compute_three_exchange_constituents(
+                res[10] if isinstance(res[10], dict) else None,
+                res[11] if isinstance(res[11], dict) else None,
+                res[12] if isinstance(res[12], dict) else None,
+                res[13] if isinstance(res[13], dict) else None,
+                res[14] if isinstance(res[14], dict) else None,
+                res[15] if isinstance(res[15], dict) else None,
+            )
+        )
+        for k, v in g5_new.items():
             if np.isfinite(v) or k not in last_global_5m:
                 last_global_5m[k] = v
     out.update(last_global_5m)
@@ -788,7 +1181,7 @@ async def run_recorder(out_dir: Path, flush_every_min: int = 5) -> None:
 
     print(f"=== 1m L2 12-Level + 5m Metrics + COIN-M Basis + Options IV + Bybit 1m/5m Recorder -> {out_dir} ===", flush=True)
 
-    connector = aiohttp.TCPConnector(limit=40, ttl_dns_cache=300)
+    connector = aiohttp.TCPConnector(limit=64, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as session:
         try:
             while not stop_event.is_set():
@@ -818,11 +1211,12 @@ async def run_recorder(out_dir: Path, flush_every_min: int = 5) -> None:
                         if p:
                             print(
                                 f"[{utc_str(time.time())}] Flushed {p.name} ({p.stat().st_size/1024:.1f} KB) | "
-                                f"BTC_idx={rec.get('btc_live_idx', 0):.2f} BybIdx={rec.get('btc_byb_idx_cur_open', np.nan):.2f} "
-                                f"bid10={rec.get('btc_dep_bid10', 0)/1e6:.1f}M BybLS={rec.get('btc_byb_acct_ls', np.nan):.2f} "
-                                f"BybQ1={rec.get('btc_byb_q1_ann_basis', np.nan)*100:+.2f}% "
-                                f"IV1={rec.get('btc_opt1_atm_iv', np.nan)*100:.1f}% "
-                                f"BybIV1={rec.get('btc_byb_opt1_atm_iv', np.nan)*100:.1f}%",
+                                f"Bin={rec.get('btc_live_idx', 0):.2f} Byb={rec.get('btc_byb_idx_cur_open', np.nan):.2f} "
+                                f"Gate={rec.get('btc_gate_idx_cur_open', np.nan):.2f} "
+                                f"BybW_gate={rec.get('btc_byb_w_gate', np.nan)*100:.1f}% "
+                                f"IV1(B/By/G)={rec.get('btc_opt1_atm_iv', np.nan)*100:.1f}/"
+                                f"{rec.get('btc_byb_opt1_atm_iv', np.nan)*100:.1f}/"
+                                f"{rec.get('btc_gate_opt1_atm_iv', np.nan)*100:.1f}%",
                                 flush=True,
                             )
                 next_wake = (int(time.time() // 60) + 1) * 60 + 0.45
