@@ -54,7 +54,7 @@ from feeds_1s import (
     ws_okx,
 )
 from hub_crypto import normalize_credentials
-from hub_store import HubStore
+from hub_store import HubStore, compute_event_sizing
 
 BASE_DIR = Path(os.environ.get("LIME_HUB_DIR", Path(__file__).resolve().parent))
 DATA_DIR = BASE_DIR / "data"
@@ -458,6 +458,12 @@ class AccountRuntime:
                 }
             self.avail_symbols = parsed
             self.last_avail_sync = time.time()
+            self.account_state["symbol_limits"] = {
+                s: {"min": v["min"], "max": v["max"], "tick": v["tick"]}
+                for s, v in parsed.items()
+                if s in ("BTCUSDT", "ETHUSDT")
+            }
+            self._persist_kv()
         except Exception as exc:
             self._handle_api_err("available-symbol", exc)
 
@@ -654,6 +660,7 @@ class AccountRuntime:
         n_live: int = 8,
         idx_price: float = 0.0,
         engine_cfg: dict[str, Any] | None = None,
+        v7_cur_thr: float | None = None,
     ) -> dict[str, Any]:
         """Zero-delay per-account eligibility check and concurrent Binance place-order."""
         t0 = time.perf_counter()
@@ -693,9 +700,10 @@ class AccountRuntime:
             if (now_f - self.last_fire_1s.get(symbol, 0.0)) < cd_sec:
                 return {"account": self.slug, "accepted": False, "reason": f"cooldown({cd_sec}s)"}
 
-        order_amt = float(acc.get("order_amount") or 5.0)
         time_inc = HORIZON_MAP.get(int(horizon_m), "TEN_MINUTE")
         payout = self._get_payout_ratio(symbol, direction, time_inc)
+        order_amt = float(acc.get("order_amount") or 5.0)
+        sizing: dict[str, Any] = {"mode": str(acc.get("sizing_mode") or "fixed"), "stake": order_amt}
 
         async with self.trade_lock:
             reason = ""
@@ -711,13 +719,33 @@ class AccountRuntime:
                 self.pending_reservations = [r for r in self.pending_reservations if now_f - r["ts"] < 15.0]
                 res_usdt = sum(float(r["amt"]) for r in self.pending_reservations)
                 in_flt_tot = len(self.pending_reservations)
-                in_flt_sym = sum(1 for r in self.pending_reservations if r["symbol"] == symbol)
-                avail_eff = float(self.account_state.get("available_usdt") or 0.0) - res_usdt
+                # Dedicated Event Contract equity base (isolates UM futures margin & stays constant across same-second fanout)
+                ongoing_locked = sum(float(x.get("order_amount") or 0.0) for x in self.ongoing_rows)
+                avail_now = float(self.account_state.get("available_usdt") or 0.0)
+                equity_base = max(0.0, avail_now + ongoing_locked)
+                avail_eff = avail_now - res_usdt
+
+                # Pure Event Contract realized drawdown soft brake (immune to transfers & UM futures uPnL)
+                deployed_at = float(acc.get("deployed_at_ts") or 0.0)
+                event_dd, _, _ = self.store.get_event_drawdown(self.account_id, min_open_ts=deployed_at)
+                sym_info = self.avail_symbols.get(symbol)
+                sizing = compute_event_sizing(
+                    acc=acc,
+                    equity_base=equity_base,
+                    event_dd=event_dd,
+                    symbol=symbol,
+                    sym_info=sym_info,
+                    engine=engine,
+                    score=score,
+                    v7_cur_thr=v7_cur_thr,
+                    avail_eff=avail_eff,
+                )
+                order_amt = float(sizing["stake"])
+
                 max_open_eff = int(self.account_state.get("max_open_orders") or 5)
                 open_total = len(self.ongoing_rows) + in_flt_tot
                 daily_loss = float(self.account_state.get("actual_daily_loss") or 0.0)
                 binance_max_dl = float(self.account_state.get("max_daily_loss") or 0.0)
-                sym_info = self.avail_symbols.get(symbol)
                 # V8 5-slot slow-horizon throttling (prevents 60m/30m from starving high-turnover 10m slots!)
                 h_int = int(horizon_m)
                 ecfg = engine_cfg or {}
@@ -733,12 +761,10 @@ class AccountRuntime:
                     reason = f"horizon_slot_cap(60m:{open_h}>={max_60m})"
                 elif engine == "bot_v7" and h_int == 30 and max_30m > 0 and open_h >= max_30m:
                     reason = f"horizon_slot_cap(30m:{open_h}>={max_30m})"
-                elif avail_eff < order_amt:
-                    reason = f"insufficient_balance({avail_eff:.2f}<{order_amt:.2f})"
+                elif sizing["insufficient"]:
+                    reason = f"insufficient_balance({avail_eff:.2f}<{sizing['sym_min']:.2f})"
                 elif binance_max_dl > 0 and daily_loss >= binance_max_dl:
                     reason = f"binance_daily_loss_limit({daily_loss:.2f}>={binance_max_dl:.2f})"
-                elif sym_info and (order_amt < sym_info["min"] or order_amt > sym_info["max"]):
-                    reason = f"amount_out_of_bounds({order_amt})"
 
             if reason:
                 self.store.log_signal(
@@ -781,15 +807,20 @@ class AccountRuntime:
             )
             res_token["pid"] = pid
             res_token["ts"] = time.time()
+            sz_tag = (
+                f"mode={sizing.get('mode','fixed')} E={sizing.get('equity_base',0):.0f} "
+                f"dd={sizing.get('dd',0)*100:.1f}% brk={sizing.get('dd_brake',1):.2f} cm={sizing.get('conf_mult',1):.2f}"
+                + (" [cash_floor]" if sizing.get("downgraded") else "")
+            )
             self.store.log_signal(
                 account_id=self.account_id, ts=float(cur_sec), engine=engine, symbol=symbol,
                 direction=direction, horizon_m=horizon_m, score=score, lead_bps=lead_bps,
                 med_bps=med_bps, perp_bps=perp_bps, n_live=n_live, idx_price=idx_price,
-                action="PLACED", detail=f"{order_amt:.0f}U payout={payout} rtt={lat_ms:.0f}ms",
+                action="PLACED", detail=f"{order_amt:.0f}U payout={payout} rtt={lat_ms:.0f}ms {sz_tag}",
             )
             print(
                 f"[{utc_str(time.time())}] [{self.slug}][PLACED:{engine}] {symbol} {horizon_m}m {direction:5s} "
-                f"{order_amt:.0f}U ({payout*100:.0f}%) | score={score:.4f} | rtt={lat_ms:.0f}ms",
+                f"{order_amt:.0f}U ({payout*100:.0f}%) | score={score:.4f} | {sz_tag} | rtt={lat_ms:.0f}ms",
                 flush=True,
             )
             asyncio.create_task(
@@ -874,6 +905,7 @@ class MultiAccountHub:
         n_live: int = 8,
         idx_price: float = 0.0,
         engine_cfg: dict[str, Any] | None = None,
+        v7_cur_thr: float | None = None,
     ) -> dict[str, Any]:
         """Fan-out a detected signal to ALL eligible accounts simultaneously via asyncio.gather."""
         t0 = time.perf_counter()
@@ -884,6 +916,9 @@ class MultiAccountHub:
         rts = list(self.runtimes.values())
         if not rts:
             return {"ok": True, "dispatched": 0, "placed": 0, "results": []}
+
+        v7_thr_pct = self.v7_status.get("threshold_pct")
+        v7_cur_thr = (float(v7_thr_pct) / 100.0) if (v7_thr_pct is not None and float(v7_thr_pct) > 0.0) else 0.625
 
         coros = [
             rt.try_place_order(
@@ -898,6 +933,7 @@ class MultiAccountHub:
                 n_live=n_live,
                 idx_price=idx_price,
                 engine_cfg=self.engine_cfg,
+                v7_cur_thr=v7_cur_thr,
             )
             for rt in rts
         ]

@@ -8,6 +8,7 @@ SQLite WAL Multi-Account Store for LimeEvent Live Hub (`event-live.limefinance.o
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import time
 from pathlib import Path
@@ -22,6 +23,141 @@ from hub_crypto import (
     slugify_name,
 )
 
+VALID_SIZING_MODES = ("fixed", "aggr_tiered_kelly", "safe_tiered_kelly", "custom_pct")
+
+
+def compute_event_drawdown_from_pnls(pnls_chrono: list[float]) -> tuple[float, float, float]:
+    """Return (event_dd, peak_cum_pnl, cur_cum_pnl) from chronological settled event-contract PnLs."""
+    cum = 0.0
+    peak = 0.0
+    for p in pnls_chrono:
+        cum += float(p or 0.0)
+        if cum > peak:
+            peak = cum
+    return max(0.0, peak - cum), peak, cum
+
+
+def default_symbol_bounds(symbol: str, sym_info: dict[str, Any] | None = None) -> tuple[float, float, float]:
+    sym_u = str(symbol or "BTCUSDT").upper()
+    fallback_max = 125.0 if sym_u == "ETHUSDT" else 250.0
+    if sym_info:
+        sym_min = float(sym_info.get("min") or 5.0)
+        sym_max = float(sym_info.get("max") or fallback_max)
+        sym_tick = float(sym_info.get("tick") or 1.0)
+    else:
+        sym_min, sym_max, sym_tick = 5.0, fallback_max, 1.0
+    if sym_min <= 0.0:
+        sym_min = 5.0
+    if sym_max < sym_min:
+        sym_max = max(sym_min, fallback_max)
+    if sym_tick <= 0.0:
+        sym_tick = 1.0
+    return sym_min, sym_max, sym_tick
+
+
+def _round_to_tick_nearest(val: float, tick: float) -> float:
+    t = tick if tick > 0.0 else 1.0
+    return round(math.floor(val / t + 0.5) * t, 6)
+
+
+def _round_to_tick_floor(val: float, tick: float) -> float:
+    t = tick if tick > 0.0 else 1.0
+    return round(math.floor((val + 1e-9) / t) * t, 6)
+
+
+def compute_event_sizing(
+    *,
+    acc: dict[str, Any],
+    equity_base: float,
+    event_dd: float,
+    symbol: str = "BTCUSDT",
+    sym_info: dict[str, Any] | None = None,
+    engine: str | None = None,
+    score: float | None = None,
+    v7_cur_thr: float | None = None,
+    avail_eff: float | None = None,
+) -> dict[str, Any]:
+    """
+    Adaptive dynamic compounding position sizing for Binance Event Contracts:
+      - `fixed`: configured order_amount
+      - `aggr_tiered_kelly`: tiered Kelly (7.5%/4.5%/3.2%) * signal strength (1.25x A+ / 0.95x std) * dd_brake
+      - `safe_tiered_kelly`: tiered Kelly (6.0%/3.5%/2.5%) * dd_brake
+      - `custom_pct`: E * (order_pct / 100.0)
+    All modes are rounded to Binance tick, clamped to live [sym_min, sym_max] (e.g. ETHUSDT<=125U, BTCUSDT<=250U),
+    and cash-downgraded to floor(avail_eff) when sym_min <= avail_eff < stake.
+    """
+    raw_mode = str(acc.get("sizing_mode") or "fixed").strip()
+    mode = raw_mode if raw_mode in VALID_SIZING_MODES else "fixed"
+    E = max(0.0, float(equity_base or 0.0))
+    ev_dd = max(0.0, float(event_dd or 0.0))
+    dd = ev_dd / max(E + ev_dd, 50.0)
+    if dd <= 0.18:
+        dd_brake = 1.0
+    else:
+        dd_brake = max(0.72, min(1.0, 1.0 - 1.1 * (dd - 0.18)))
+
+    conf_mult = 1.0
+    if mode == "fixed":
+        base_amt = float(acc.get("order_amount") or 5.0)
+        raw_stake = base_amt
+    elif mode == "aggr_tiered_kelly":
+        base_amt = (
+            min(E, 250.0) * 0.075
+            + min(max(E - 250.0, 0.0), 750.0) * 0.045
+            + max(E - 1000.0, 0.0) * 0.032
+        )
+        if engine == "bot_v7" and score is not None:
+            thr = float(v7_cur_thr) if (v7_cur_thr is not None and float(v7_cur_thr) > 0.0) else 0.625
+            conf_mult = 1.25 if (float(score) - thr) >= 0.025 else 0.95
+        elif engine == "bot_1s" and score is not None:
+            conf_mult = 1.25 if abs(float(score)) >= 1.15 else 0.95
+        else:
+            conf_mult = 1.0
+        raw_stake = base_amt * conf_mult * dd_brake
+    elif mode == "safe_tiered_kelly":
+        base_amt = (
+            min(E, 200.0) * 0.060
+            + min(max(E - 200.0, 0.0), 600.0) * 0.035
+            + max(E - 800.0, 0.0) * 0.025
+        )
+        raw_stake = base_amt * dd_brake
+    else:  # custom_pct
+        pct_raw = acc.get("order_pct")
+        pct = max(0.1, min(100.0, float(pct_raw if pct_raw is not None else 3.0)))
+        base_amt = E * (pct / 100.0)
+        raw_stake = base_amt
+
+    sym_min, sym_max, sym_tick = default_symbol_bounds(symbol, sym_info)
+    clamped = max(sym_min, min(sym_max, _round_to_tick_nearest(raw_stake, sym_tick)))
+    stake = clamped
+    downgraded = False
+    insufficient = False
+    if avail_eff is not None:
+        av = float(avail_eff)
+        if av < sym_min:
+            insufficient = True
+        elif av < stake:
+            stake = max(sym_min, min(sym_max, _round_to_tick_floor(av, sym_tick)))
+            downgraded = True
+
+    return {
+        "mode": mode,
+        "equity_base": round(E, 4),
+        "event_dd": round(ev_dd, 4),
+        "dd": round(dd, 6),
+        "dd_brake": round(dd_brake, 4),
+        "base_stake": round(base_amt, 4),
+        "conf_mult": conf_mult,
+        "raw_stake": round(raw_stake, 4),
+        "sym_min": sym_min,
+        "sym_max": sym_max,
+        "sym_tick": sym_tick,
+        "clamped_stake": clamped,
+        "stake": stake,
+        "downgraded": downgraded,
+        "insufficient": insufficient,
+    }
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -32,6 +168,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     visible INTEGER NOT NULL DEFAULT 1,
     initial_balance REAL NOT NULL DEFAULT 0.0,
     order_amount REAL NOT NULL DEFAULT 5.0,
+    sizing_mode TEXT DEFAULT 'fixed',
+    order_pct REAL DEFAULT 3.0,
     v7_enabled INTEGER NOT NULL DEFAULT 1,
     v7_horizons TEXT NOT NULL DEFAULT '[10,30,60]',
     v7_cooldown_sec INTEGER NOT NULL DEFAULT 120,
@@ -171,6 +309,12 @@ class HubStore:
         self.conn.execute("PRAGMA synchronous=NORMAL;")
         self.conn.execute("PRAGMA busy_timeout=15000;")
         self.conn.executescript(SCHEMA_SQL)
+        # Safe in-place schema migration for existing hub.db (NEVER recreate or clear tables!)
+        acc_cols = {str(r[1]) for r in self.conn.execute("PRAGMA table_info(accounts)").fetchall()}
+        if "sizing_mode" not in acc_cols:
+            self.conn.execute("ALTER TABLE accounts ADD COLUMN sizing_mode TEXT DEFAULT 'fixed'")
+        if "order_pct" not in acc_cols:
+            self.conn.execute("ALTER TABLE accounts ADD COLUMN order_pct REAL DEFAULT 3.0")
         self.conn.commit()
         self.conn.row_factory = sqlite3.Row
 
@@ -228,6 +372,10 @@ class HubStore:
         symbols = [str(s).upper() for s in _parse_json_list(row["symbols"], ["BTCUSDT", "ETHUSDT"])]
         if not symbols:
             symbols = ["BTCUSDT", "ETHUSDT"]
+        row_keys = set(row.keys())
+        raw_sm = str(row["sizing_mode"] or "fixed").strip() if "sizing_mode" in row_keys else "fixed"
+        sizing_mode = raw_sm if raw_sm in VALID_SIZING_MODES else "fixed"
+        order_pct = float(row["order_pct"]) if ("order_pct" in row_keys and row["order_pct"] is not None) else 3.0
         d: dict[str, Any] = {
             "id": int(row["id"]),
             "slug": str(row["slug"]),
@@ -237,6 +385,8 @@ class HubStore:
             "visible": bool(row["visible"]),
             "initial_balance": float(row["initial_balance"]),
             "order_amount": float(row["order_amount"]),
+            "sizing_mode": sizing_mode,
+            "order_pct": order_pct,
             "v7_enabled": bool(row["v7_enabled"]),
             "v7_horizons": horizons,
             "v7_cooldown_sec": int(row["v7_cooldown_sec"]),
@@ -334,6 +484,10 @@ class HubStore:
         visible = 1 if bool(data.get("visible", existing["visible"] if existing else True)) else 0
         initial_balance = float(data.get("initial_balance", existing["initial_balance"] if existing else 0.0))
         order_amount = max(5.0, float(data.get("order_amount", existing["order_amount"] if existing else 5.0)))
+        raw_sm = str(data.get("sizing_mode", existing["sizing_mode"] if existing else "fixed") or "fixed").strip()
+        sizing_mode = raw_sm if raw_sm in VALID_SIZING_MODES else "fixed"
+        order_pct_raw = data.get("order_pct", existing["order_pct"] if existing else 3.0)
+        order_pct = max(0.1, min(100.0, float(order_pct_raw if order_pct_raw is not None else 3.0)))
         v7_enabled = 1 if bool(data.get("v7_enabled", existing["v7_enabled"] if existing else True)) else 0
         v7_cd = max(10, int(data.get("v7_cooldown_sec", existing["v7_cooldown_sec"] if existing else 120)))
         s1_enabled = 1 if bool(data.get("shadow_1s_enabled", existing["shadow_1s_enabled"] if existing else True)) else 0
@@ -351,6 +505,7 @@ class HubStore:
                 """
                 UPDATE accounts SET
                     slug=?, name=?, enabled=?, visible=?, initial_balance=?, order_amount=?,
+                    sizing_mode=?, order_pct=?,
                     v7_enabled=?, v7_horizons=?, v7_cooldown_sec=?,
                     shadow_1s_enabled=?, shadow_1s_unlock_balance=?, shadow_1s_cooldown_sec=?,
                     symbols=?, max_open_orders=?, max_open_per_symbol=?, max_daily_loss_usdt=?,
@@ -359,6 +514,7 @@ class HubStore:
                 """,
                 (
                     slug, name, enabled, visible, initial_balance, order_amount,
+                    sizing_mode, order_pct,
                     v7_enabled, json.dumps(horizons), v7_cd,
                     s1_enabled, s1_unlock, s1_cd,
                     json.dumps(symbols), max_open, max_sym, max_dl,
@@ -373,14 +529,16 @@ class HubStore:
             """
             INSERT INTO accounts(
                 slug, name, sort_order, enabled, visible, initial_balance, order_amount,
+                sizing_mode, order_pct,
                 v7_enabled, v7_horizons, v7_cooldown_sec,
                 shadow_1s_enabled, shadow_1s_unlock_balance, shadow_1s_cooldown_sec,
                 symbols, max_open_orders, max_open_per_symbol, max_daily_loss_usdt,
                 min_balance_usdt, deployed_at_ts, creds_enc, notes, created_ts, updated_ts
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 slug, name, int(max_sort) + 1, enabled, visible, initial_balance, order_amount,
+                sizing_mode, order_pct,
                 v7_enabled, json.dumps(horizons), v7_cd,
                 s1_enabled, s1_unlock, s1_cd,
                 json.dumps(symbols), max_open, max_sym, max_dl,
@@ -678,6 +836,18 @@ class HubStore:
             (int(account_id), float(min_open_ts), int(limit)),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_event_drawdown(self, account_id: int, min_open_ts: float = 0.0) -> tuple[float, float, float]:
+        """Compute pure Event Contract realized peak drawdown (immune to transfers & regular futures PnL)."""
+        rows = self.conn.execute(
+            """
+            SELECT pnl FROM real_orders
+            WHERE account_id=? AND status='SETTLED' AND open_ts >= ?
+            ORDER BY COALESCE(expire_ts, open_ts) ASC, order_id ASC
+            """,
+            (int(account_id), float(min_open_ts)),
+        ).fetchall()
+        return compute_event_drawdown_from_pnls([float(r["pnl"] or 0.0) for r in rows])
 
     def record_balance_point(
         self, account_id: int, minute_ts: int, wallet_usdt: float, ongoing_usdt: float, effective_equity: float, settled_pnl: float

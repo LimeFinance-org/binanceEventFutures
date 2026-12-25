@@ -28,7 +28,7 @@ from hub_crypto import (
     totp_verify,
     verify_admin_token,
 )
-from hub_store import HubStore
+from hub_store import HubStore, compute_event_drawdown_from_pnls, compute_event_sizing
 
 BASE_DIR = Path(os.environ.get("LIME_HUB_DIR", Path(__file__).resolve().parent))
 DB_PATH = BASE_DIR / "data" / "hub.db"
@@ -208,6 +208,46 @@ def strategy_label(acc: dict[str, Any]) -> str:
     return " + ".join(parts) if parts else "暂停"
 
 
+def compute_account_display_sizing(
+    acc: dict[str, Any],
+    rt: dict[str, Any],
+    ong: list[dict[str, Any]],
+    settled: list[dict[str, Any]],
+) -> tuple[float, dict[str, Any]]:
+    ongoing_locked = sum(float(x.get("order_amount") or 0.0) for x in ong)
+    equity_base = max(0.0, float(rt.get("available_usdt") or 0.0) + ongoing_locked)
+    chrono = sorted(
+        settled,
+        key=lambda x: (float(x.get("expire_ts") or x.get("open_ts") or 0.0), int(x.get("order_id") or 0)),
+    )
+    event_dd, _, _ = compute_event_drawdown_from_pnls([float(x.get("pnl") or 0.0) for x in chrono])
+    sym_limits = rt.get("symbol_limits") if isinstance(rt.get("symbol_limits"), dict) else {}
+    btc_sz = compute_event_sizing(
+        acc=acc, equity_base=equity_base, event_dd=event_dd,
+        symbol="BTCUSDT", sym_info=sym_limits.get("BTCUSDT"),
+    )
+    eth_sz = compute_event_sizing(
+        acc=acc, equity_base=equity_base, event_dd=event_dd,
+        symbol="ETHUSDT", sym_info=sym_limits.get("ETHUSDT"),
+    )
+    mode = btc_sz["mode"]
+    display_stake = float(btc_sz["stake"])
+    info = {
+        "mode": mode,
+        "order_pct": float(acc.get("order_pct") if acc.get("order_pct") is not None else 3.0),
+        "equity_base": round(equity_base, 2),
+        "event_dd": round(event_dd, 2),
+        "dd_pct": round(float(btc_sz["dd"]) * 100.0, 2),
+        "dd_brake": float(btc_sz["dd_brake"]),
+        "base_stake": round(float(btc_sz["raw_stake"]), 2),
+        "btc_stake": float(btc_sz["stake"]),
+        "eth_stake": float(eth_sz["stake"]),
+        "btc_max": float(btc_sz["sym_max"]),
+        "eth_max": float(eth_sz["sym_max"]),
+    }
+    return display_stake, info
+
+
 def build_public_account_summary(
     store: HubStore,
     acc: dict[str, Any],
@@ -224,6 +264,7 @@ def build_public_account_summary(
     eff_bal = float(rt.get("effective_balance_usdt") or rt.get("wallet_usdt") or 0.0)
     event_pnl = stats["pnl"]
     event_equity = round((init_bal + event_pnl) if init_bal > 0 else event_pnl, 2)
+    display_stake, sizing_info = compute_account_display_sizing(acc, rt, ong, settled)
     av_hash = str(rt.get("avatar_hash") or "")
     av_file = str(rt.get("avatar_file") or "")
     avatar_url = f"{PUBLIC_API_ORIGIN}/api/avatar/{acc['slug']}?v={av_hash}" if (av_hash and av_file) else ""
@@ -236,7 +277,12 @@ def build_public_account_summary(
         "enabled": bool(acc["enabled"]),
         "visible": bool(acc["visible"]),
         "initial_balance": init_bal,
-        "order_amount": float(acc["order_amount"]),
+        "order_amount": display_stake,
+        "fixed_order_amount": float(acc["order_amount"]),
+        "effective_order_amount": display_stake,
+        "sizing_mode": sizing_info["mode"],
+        "order_pct": sizing_info["order_pct"],
+        "sizing_info": sizing_info,
         "v7_enabled": bool(acc["v7_enabled"]),
         "v7_horizons": acc["v7_horizons"],
         "shadow_1s_enabled": bool(acc["shadow_1s_enabled"]),
@@ -645,6 +691,7 @@ def make_app(store: HubStore) -> web.Application:
             ong = (store.get_kv(f"acc_ongoing:{aid}", {}) or {}).get("rows") or []
             settled = store.get_settled_orders(aid, min_open_ts=float(a.get("deployed_at_ts") or 0.0), limit=1000)
             stats, _ = compute_stats(settled, initial_balance=float(a.get("initial_balance") or 0.0))
+            display_stake, sizing_info = compute_account_display_sizing(a, rt, ong, settled)
             av_hash = str(rt.get("avatar_hash") or "")
             av_file = str(rt.get("avatar_file") or "")
             enriched.append({
@@ -657,6 +704,8 @@ def make_app(store: HubStore) -> web.Application:
                     "wallet_usdt": float(rt.get("wallet_usdt") or 0.0),
                     "available_usdt": float(rt.get("available_usdt") or 0.0),
                     "effective_balance_usdt": float(rt.get("effective_balance_usdt") or 0.0),
+                    "effective_order_amount": display_stake,
+                    "sizing_info": sizing_info,
                     "shadow_1s_unlocked": bool(rt.get("shadow_1s_unlocked", False)),
                     "ongoing_count": len(ong),
                     "last_sync_ts": int(rt.get("last_sync_ts") or 0),
