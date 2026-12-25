@@ -48,7 +48,26 @@ REC_DIR.mkdir(parents=True, exist_ok=True)
 EPS = 1e-12
 NEAR_DEPTH_BANDS = (("005", 0.0005), ("010", 0.0010))
 ALL_DEPTH_BANDS = NEAR_DEPTH_BANDS + tuple(DEPTH_BANDS)
-SPREAD_VENUES = ("bin", "byb", "okx", "cb_usd", "byb_perp", "okx_perp")
+OKX_SWAP_CTVAL = {"btc": 0.01, "eth": 0.1}  # Official OKX SWAP contract size in base coin
+COINM_USD_PER_CONT = {"btc": 100.0, "eth": 10.0}  # Official Binance COIN-M USD per contract
+FLOAT64_SUFFIXES = ("_idx", "_mark", "_fut_last", "_spot_last", "_mid", "_shadow_med", "_byb_oi_qv")
+INT64_COLS = ("ts_sec",)
+
+
+def _apply_compact_dtypes(df: pd.DataFrame) -> pd.DataFrame:
+    """Keep int64 timestamps & float64 prices/OI at full precision; store flow/depth/ratio/spread cols as float32."""
+    for col in df.columns:
+        if col in INT64_COLS:
+            df[col] = df[col].astype("int64")
+        elif col.endswith(FLOAT64_SUFFIXES):
+            df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
+        elif pd.api.types.is_numeric_dtype(df[col]):
+            # Preserve exact int32 for non-null integer cols (e.g. *_age_ms, *_n_const_live) when no NaN present
+            if (col.endswith("_age_ms") or col.endswith("_n_const_live")) and not df[col].isna().any():
+                df[col] = df[col].astype("int32")
+            else:
+                df[col] = pd.to_numeric(df[col], errors="coerce").astype("float32")
+    return df
 
 
 def compute_book_micro_snapshot(book: LocalL2OrderBook) -> dict[str, float] | None:
@@ -97,34 +116,144 @@ class Shadow1sState:
         # Live L2 Orderbooks (Binance Futures)
         self.books: dict[str, LocalL2OrderBook] = {s: LocalL2OrderBook(s) for s in SYMBOLS}
 
-        # 1-second Futures aggTrade rolling accumulators (reset every second on flush)
-        self.agg_sec: dict[str, list[float]] = {a: [0.0, 0.0, 0.0, 0.0] for a in self.assets}  # [qv, tbqv, cnt, last_px]
+        # 1-second Futures aggTrade rolling accumulators: [qv, tbqv, cnt, last_px, max_qv]
+        self.agg_sec: dict[str, list[float]] = {a: [0.0, 0.0, 0.0, 0.0, 0.0] for a in self.assets}
 
         # 1-second Binance Futures forceOrder (liquidation) accumulators: [sell_qv (long liq), buy_qv (short liq), cnt]
         self.liq_sec: dict[str, list[float]] = {a: [0.0, 0.0, 0.0] for a in self.assets}
 
-        # 1-second Binance Spot aggTrade accumulators: [qv, tbqv, cnt]
-        self.spot_agg_sec: dict[str, list[float]] = {a: [0.0, 0.0, 0.0] for a in self.assets}
+        # 1-second Binance Spot aggTrade accumulators: [qv, tbqv, cnt, last_px, max_qv]
+        self.spot_agg_sec: dict[str, list[float]] = {a: [0.0, 0.0, 0.0, 0.0, 0.0] for a in self.assets}
 
-        # Live BBO mid-prices & timestamps (ms) across all 8 official constituent spot venues + Coinbase USD + 2 external perps
+        # 1-second Coinbase ticker trade accumulators (deduplicated by trade_id): [qv, tbqv, cnt]
+        self.cb_agg_sec: dict[tuple[str, str], list[float]] = {
+            (v, a): [0.0, 0.0, 0.0] for v in ("cb", "cb_usd") for a in self.assets
+        }
+        self.cb_last_tid: dict[tuple[str, str], int] = {
+            (v, a): -1 for v in ("cb", "cb_usd") for a in self.assets
+        }
+
+        # Live BBO mid-prices, spreads, BBO imbalance, top-of-book notional & timestamps (ms) across all 11 venues
         self.venues = ("bin", "byb", "okx", "cb", "cb_usd", "gate", "kc", "bg", "mexc", "byb_perp", "okx_perp")
         self.mid: dict[tuple[str, str], float] = {(v, a): np.nan for v in self.venues for a in self.assets}
         self.spread_bps: dict[tuple[str, str], float] = {(v, a): np.nan for v in self.venues for a in self.assets}
+        self.imb: dict[tuple[str, str], float] = {(v, a): np.nan for v in self.venues for a in self.assets}
+        self.top_qv: dict[tuple[str, str], float] = {(v, a): np.nan for v in self.venues for a in self.assets}
         self.upd_ms: dict[tuple[str, str], int] = {(v, a): 0 for v in self.venues for a in self.assets}
 
-        # Bybit Perp instantaneous index/mark basis
+        # Bybit Perp instantaneous index/mark basis, open interest value (USDT), and funding rate
         self.byb_perp_prem: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.byb_oi_qv: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.byb_fund: dict[str, float] = {"btc": np.nan, "eth": np.nan}
 
-    def update_bbo(self, venue: str, asset: str, bid: float, ask: float, ts_ms: int | None = None) -> None:
+        # Binance zero-fee MM spot pairs (USDC & FDUSD) + FX conversion rates (USDCUSDT / FDUSDUSDT)
+        self.fx_mid: dict[str, float] = {"usdc": np.nan, "fdusd": np.nan}
+        self.fx_upd_ms: dict[str, int] = {"usdc": 0, "fdusd": 0}
+        self.alt_quotes = ("usdc", "fdusd")
+        self.alt_mid: dict[tuple[str, str], float] = {(q, a): np.nan for q in self.alt_quotes for a in self.assets}
+        self.alt_spread_bps: dict[tuple[str, str], float] = {(q, a): np.nan for q in self.alt_quotes for a in self.assets}
+        self.alt_imb: dict[tuple[str, str], float] = {(q, a): np.nan for q in self.alt_quotes for a in self.assets}
+        self.alt_top_qv: dict[tuple[str, str], float] = {(q, a): np.nan for q in self.alt_quotes for a in self.assets}
+        self.alt_upd_ms: dict[tuple[str, str], int] = {(q, a): 0 for q in self.alt_quotes for a in self.assets}
+        # 1-second Binance USDC spot aggTrade accumulators: [qv_usdc, tbqv_usdc, cnt, max_qv_usdc]
+        self.usdc_agg_sec: dict[str, list[float]] = {a: [0.0, 0.0, 0.0, 0.0] for a in self.assets}
+
+        # Binance COIN-M (dstream) BBO & forceOrder liquidations (USD notional: BTC=$100/cont, ETH=$10/cont)
+        self.cm_mid: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.cm_spread_bps: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.cm_imb: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.cm_top_qv: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.cm_upd_ms: dict[str, int] = {"btc": 0, "eth": 0}
+        self.cm_liq_sec: dict[str, list[float]] = {a: [0.0, 0.0, 0.0] for a in self.assets}  # [sell_usd, buy_usd, cnt]
+
+    def update_fx(self, quote: str, bid: float, ask: float, ts_ms: int | None = None) -> None:
+        if bid > 0.0 and ask > 0.0 and ask >= bid * 0.99:
+            self.fx_mid[quote] = 0.5 * (bid + ask)
+            self.fx_upd_ms[quote] = ts_ms if ts_ms else int(time.time() * 1000)
+
+    def update_alt_spot_bbo(
+        self,
+        quote: str,
+        asset: str,
+        bid: float,
+        ask: float,
+        ts_ms: int | None = None,
+        bid_qty: float | None = None,
+        ask_qty: float | None = None,
+    ) -> None:
+        if bid > 0.0 and ask > 0.0 and ask >= bid * 0.99:
+            mid = 0.5 * (bid + ask)
+            self.alt_mid[(quote, asset)] = mid
+            self.alt_spread_bps[(quote, asset)] = (ask - bid) / mid * 10000.0
+            self.alt_upd_ms[(quote, asset)] = ts_ms if ts_ms else int(time.time() * 1000)
+            if bid_qty is not None and ask_qty is not None and bid_qty >= 0.0 and ask_qty >= 0.0:
+                tot_q = bid_qty + ask_qty
+                self.alt_imb[(quote, asset)] = ((bid_qty - ask_qty) / tot_q) if tot_q > 0.0 else 0.0
+                self.alt_top_qv[(quote, asset)] = bid * bid_qty + ask * ask_qty
+
+    def update_coinm_bbo(
+        self,
+        asset: str,
+        bid: float,
+        ask: float,
+        ts_ms: int | None = None,
+        bid_cont: float | None = None,
+        ask_cont: float | None = None,
+    ) -> None:
+        if bid > 0.0 and ask > 0.0 and ask >= bid * 0.99:
+            mid = 0.5 * (bid + ask)
+            self.cm_mid[asset] = mid
+            self.cm_spread_bps[asset] = (ask - bid) / mid * 10000.0
+            self.cm_upd_ms[asset] = ts_ms if ts_ms else int(time.time() * 1000)
+            if bid_cont is not None and ask_cont is not None and bid_cont >= 0.0 and ask_cont >= 0.0:
+                tot_c = bid_cont + ask_cont
+                self.cm_imb[asset] = ((bid_cont - ask_cont) / tot_c) if tot_c > 0.0 else 0.0
+                self.cm_top_qv[asset] = tot_c * COINM_USD_PER_CONT[asset]
+
+    def update_bbo(
+        self,
+        venue: str,
+        asset: str,
+        bid: float,
+        ask: float,
+        ts_ms: int | None = None,
+        bid_qty: float | None = None,
+        ask_qty: float | None = None,
+    ) -> None:
         if bid > 0.0 and ask > 0.0 and ask >= bid * 0.99:
             mid = 0.5 * (bid + ask)
             self.mid[(venue, asset)] = mid
             self.spread_bps[(venue, asset)] = (ask - bid) / mid * 10000.0
             self.upd_ms[(venue, asset)] = ts_ms if ts_ms else int(time.time() * 1000)
+            if bid_qty is not None and ask_qty is not None and bid_qty >= 0.0 and ask_qty >= 0.0:
+                tot_q = bid_qty + ask_qty
+                self.imb[(venue, asset)] = ((bid_qty - ask_qty) / tot_q) if tot_q > 0.0 else 0.0
+                self.top_qv[(venue, asset)] = bid * bid_qty + ask * ask_qty
+
+    def record_cb_trade(self, venue: str, asset: str, trade_id: int, price: float, last_size: float, side: str) -> None:
+        """Record deduplicated Coinbase ticker trade (Coinbase ticker `side` is empirically taker side: 'buy'=taker buy)."""
+        if trade_id <= 0 or price <= 0.0 or last_size <= 0.0:
+            return
+        key = (venue, asset)
+        if trade_id <= self.cb_last_tid[key]:
+            return
+        self.cb_last_tid[key] = trade_id
+        notl = price * last_size
+        acc = self.cb_agg_sec[key]
+        acc[0] += notl
+        if side == "buy":
+            acc[1] += notl
+        acc[2] += 1.0
 
     def snapshot_row(self, sec_ts: int) -> dict:
         now_ms = int(time.time() * 1000)
-        row: dict[str, float | int] = {"ts_sec": sec_ts}
+        usdc_fx = self.fx_mid["usdc"]
+        fdusd_fx = self.fx_mid["fdusd"]
+        row: dict[str, float | int] = {
+            "ts_sec": sec_ts,
+            "usdcusdt_mid": usdc_fx,
+            "fdusdusdt_mid": fdusd_fx,
+        }
         for sym, a in (("BTCUSDT", "btc"), ("ETHUSDT", "eth")):
             idx_p = self.fut_idx[a]
             mk_p = self.fut_mark[a]
@@ -135,13 +264,16 @@ class Shadow1sState:
             row[f"{a}_idx_age_ms"] = (now_ms - self.fut_idx_ms[a]) if self.fut_idx_ms[a] > 0 else -1
 
             # 1-second Futures aggTrade flow (consume & reset)
-            qv, tbqv, cnt, lpx = self.agg_sec[a]
-            self.agg_sec[a] = [0.0, 0.0, 0.0, lpx]
+            qv, tbqv, cnt, lpx, fmax = self.agg_sec[a]
+            self.agg_sec[a] = [0.0, 0.0, 0.0, lpx, 0.0]
             row[f"{a}_fut_qv1s"] = qv
             row[f"{a}_fut_flow1s"] = ((2.0 * tbqv - qv) / qv) if qv > 0.0 else 0.0
             row[f"{a}_fut_cnt1s"] = cnt
             row[f"{a}_fut_last"] = lpx if lpx > 0.0 else np.nan
+            row[f"{a}_fut_max_qv1s"] = fmax
             row[f"{a}_byb_prem"] = self.byb_perp_prem[a]
+            row[f"{a}_byb_oi_qv"] = self.byb_oi_qv[a]
+            row[f"{a}_byb_fund"] = self.byb_fund[a]
 
             # 1-second Futures forceOrder liquidations (consume & reset)
             liq_sell, liq_buy, liq_cnt = self.liq_sec[a]
@@ -151,11 +283,21 @@ class Shadow1sState:
             row[f"{a}_liq_cnt1s"] = liq_cnt
 
             # 1-second Binance Spot aggTrade flow (consume & reset)
-            sqv, stbq, scnt = self.spot_agg_sec[a]
-            self.spot_agg_sec[a] = [0.0, 0.0, 0.0]
+            sqv, stbq, scnt, slpx, smax = self.spot_agg_sec[a]
+            self.spot_agg_sec[a] = [0.0, 0.0, 0.0, slpx, 0.0]
             row[f"{a}_spot_qv1s"] = sqv
             row[f"{a}_spot_flow1s"] = ((2.0 * stbq - sqv) / sqv) if sqv > 0.0 else 0.0
             row[f"{a}_spot_cnt1s"] = scnt
+            row[f"{a}_spot_last"] = slpx if slpx > 0.0 else np.nan
+            row[f"{a}_spot_max_qv1s"] = smax
+
+            # 1-second Coinbase ticker trade flow (cb_usd & cb)
+            for cb_v in ("cb_usd", "cb"):
+                cqv, ctbq, ccnt = self.cb_agg_sec[(cb_v, a)]
+                self.cb_agg_sec[(cb_v, a)] = [0.0, 0.0, 0.0]
+                row[f"{a}_{cb_v}_qv1s"] = cqv
+                row[f"{a}_{cb_v}_flow1s"] = ((2.0 * ctbq - cqv) / cqv) if cqv > 0.0 else 0.0
+                row[f"{a}_{cb_v}_cnt1s"] = ccnt
 
             # Ultra-near (±5bp, ±10bp) + 12-level L2 orderbook depth & BBO micro-imbalance/spread
             snap = compute_book_micro_snapshot(self.books[sym])
@@ -174,24 +316,61 @@ class Shadow1sState:
                     row[f"{a}_ask{tag}"] = np.nan
                 row[f"{a}_book_age_ms"] = -1
 
-            # All 8 constituent spot venues + Coinbase USD + 2 external perps
+            # All 11 venues: lossless mid, spread_bps, age_ms, BBO imbalance, top-of-book notional
             spot_mids = []
             for v in self.venues:
-                m_px = self.mid[(v, a)]
-                sp_bps = self.spread_bps[(v, a)]
                 upd = self.upd_ms[(v, a)]
+                age_ms = (now_ms - upd) if upd > 0 else -1
                 max_stale = 180000 if v == "cb" else 30000
-                if upd <= 0 or (now_ms - upd) > max_stale:
-                    m_px = np.nan
-                    sp_bps = np.nan
+                m_px = self.mid[(v, a)] if upd > 0 else np.nan
+                sp_bps = self.spread_bps[(v, a)] if upd > 0 else np.nan
+                v_imb = self.imb[(v, a)] if upd > 0 else np.nan
+                v_tqv = self.top_qv[(v, a)] if upd > 0 else np.nan
                 row[f"{a}_{v}_mid"] = m_px
-                if v in SPREAD_VENUES:
-                    row[f"{a}_{v}_spread_bps"] = sp_bps
-                if v in ("bin", "byb", "okx", "cb", "gate", "kc", "bg", "mexc") and np.isfinite(m_px):
+                row[f"{a}_{v}_spread_bps"] = sp_bps
+                row[f"{a}_{v}_age_ms"] = age_ms
+                row[f"{a}_{v}_imb"] = v_imb
+                row[f"{a}_{v}_top_qv"] = v_tqv
+                if v in ("bin", "byb", "okx", "cb", "gate", "kc", "bg", "mexc") and upd > 0 and age_ms <= max_stale and np.isfinite(m_px):
                     spot_mids.append(m_px)
             # Shadow constituent median (robust outlier-trimmed live spot index!)
             row[f"{a}_n_const_live"] = len(spot_mids)
             row[f"{a}_shadow_med"] = float(np.median(spot_mids)) if spot_mids else np.nan
+
+            # Binance zero-fee MM spot pairs (USDC & FDUSD) converted to USDT equivalent
+            for q_tag, fx_val in (("usdc", usdc_fx), ("fdusd", fdusd_fx)):
+                q_upd = self.alt_upd_ms[(q_tag, a)]
+                q_age = (now_ms - q_upd) if q_upd > 0 else -1
+                raw_mid = self.alt_mid[(q_tag, a)] if q_upd > 0 else np.nan
+                raw_tqv = self.alt_top_qv[(q_tag, a)] if q_upd > 0 else np.nan
+                fx_ok = np.isfinite(fx_val) and fx_val > 0.0
+                row[f"{a}_{q_tag}_eq_mid"] = (raw_mid * fx_val) if (fx_ok and np.isfinite(raw_mid)) else np.nan
+                row[f"{a}_{q_tag}_spread_bps"] = self.alt_spread_bps[(q_tag, a)] if q_upd > 0 else np.nan
+                row[f"{a}_{q_tag}_imb"] = self.alt_imb[(q_tag, a)] if q_upd > 0 else np.nan
+                row[f"{a}_{q_tag}_top_qv"] = (raw_tqv * fx_val) if (fx_ok and np.isfinite(raw_tqv)) else np.nan
+                row[f"{a}_{q_tag}_age_ms"] = q_age
+
+            # Binance USDC spot 1s aggTrade (converted to USDT equivalent)
+            uqv, utbq, ucnt, umax = self.usdc_agg_sec[a]
+            self.usdc_agg_sec[a] = [0.0, 0.0, 0.0, 0.0]
+            ufx = usdc_fx if (np.isfinite(usdc_fx) and usdc_fx > 0.0) else 1.0
+            row[f"{a}_usdc_qv1s"] = uqv * ufx
+            row[f"{a}_usdc_flow1s"] = ((2.0 * utbq - uqv) / uqv) if uqv > 0.0 else 0.0
+            row[f"{a}_usdc_cnt1s"] = ucnt
+            row[f"{a}_usdc_max_qv1s"] = umax * ufx
+
+            # Binance COIN-M (BTCUSD_PERP / ETHUSD_PERP) BBO & liquidations
+            cm_upd = self.cm_upd_ms[a]
+            row[f"{a}_cm_mid"] = self.cm_mid[a] if cm_upd > 0 else np.nan
+            row[f"{a}_cm_spread_bps"] = self.cm_spread_bps[a] if cm_upd > 0 else np.nan
+            row[f"{a}_cm_imb"] = self.cm_imb[a] if cm_upd > 0 else np.nan
+            row[f"{a}_cm_top_qv"] = self.cm_top_qv[a] if cm_upd > 0 else np.nan
+            row[f"{a}_cm_age_ms"] = (now_ms - cm_upd) if cm_upd > 0 else -1
+            cm_ls, cm_lb, cm_lc = self.cm_liq_sec[a]
+            self.cm_liq_sec[a] = [0.0, 0.0, 0.0]
+            row[f"{a}_cm_liq_sell_qv1s"] = cm_ls
+            row[f"{a}_cm_liq_buy_qv1s"] = cm_lb
+            row[f"{a}_cm_liq_cnt1s"] = cm_lc
         return row
 
 
@@ -261,6 +440,8 @@ async def ws_binance_futures_market(session: aiohttp.ClientSession, state: Shado
                             acc[1] += notl
                         acc[2] += 1.0
                         acc[3] = px
+                        if notl > acc[4]:
+                            acc[4] = notl
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -302,13 +483,38 @@ async def ws_binance_futures_depth(session: aiohttp.ClientSession, state: Shadow
             await asyncio.sleep(delay)
 
 
+async def _seed_binance_fx(session: aiohttp.ClientSession, state: Shadow1sState, proxy: str | None) -> None:
+    """Seed USDCUSDT & FDUSDUSDT FX pegs immediately on startup so eq_mid is non-NaN from second 1."""
+    url = 'https://api.binance.com/api/v3/ticker/bookTicker?symbols=["USDCUSDT","FDUSDUSDT"]'
+    try:
+        async with session.get(url, proxy=proxy, timeout=aiohttp.ClientTimeout(total=6)) as r:
+            if r.status == 200:
+                rows = await r.json()
+                for d in rows if isinstance(rows, list) else []:
+                    s = str(d.get("symbol", "")).upper()
+                    if s == "USDCUSDT":
+                        state.update_fx("usdc", float(d["bidPrice"]), float(d["askPrice"]))
+                    elif s == "FDUSDUSDT":
+                        state.update_fx("fdusd", float(d["bidPrice"]), float(d["askPrice"]))
+    except Exception:
+        pass
+
+
 async def ws_binance_spot(session: aiohttp.ClientSession, state: Shadow1sState, proxy: str | None) -> None:
-    """Binance Spot combined stream: `@bookTicker` (BBO + spread) + `@aggTrade` (spot volume & taker net flow)."""
-    streams = "btcusdt@bookTicker/ethusdt@bookTicker/btcusdt@aggTrade/ethusdt@aggTrade"
+    """Binance Spot combined stream: USDT/USDC/FDUSD BBO + FX pegs + USDT/USDC aggTrade."""
+    streams = (
+        "btcusdt@bookTicker/ethusdt@bookTicker/"
+        "btcusdt@aggTrade/ethusdt@aggTrade/"
+        "btcusdc@bookTicker/ethusdc@bookTicker/"
+        "btcfdusd@bookTicker/ethfdusd@bookTicker/"
+        "usdcusdt@bookTicker/fdusdusdt@bookTicker/"
+        "btcusdc@aggTrade/ethusdc@aggTrade"
+    )
     url = f"wss://stream.binance.com:9443/stream?streams={streams}"
     attempt = 0
     while True:
         try:
+            await _seed_binance_fx(session, state, proxy)
             async with session.ws_connect(url, proxy=proxy, heartbeat=25.0, timeout=15.0) as ws:
                 attempt = 0
                 async for msg in ws:
@@ -320,26 +526,115 @@ async def ws_binance_spot(session: aiohttp.ClientSession, state: Shadow1sState, 
                     st_name = str(raw.get("stream", ""))
                     d = raw.get("data", raw)
                     sym = str(d.get("s", "")).upper()
+                    if sym == "USDCUSDT":
+                        if "b" in d and "a" in d:
+                            state.update_fx("usdc", float(d["b"]), float(d["a"]))
+                        continue
+                    if sym == "FDUSDUSDT":
+                        if "b" in d and "a" in d:
+                            state.update_fx("fdusd", float(d["b"]), float(d["a"]))
+                        continue
                     a = "eth" if sym.startswith("ETH") else ("btc" if sym.startswith("BTC") else "")
                     if not a:
                         continue
-                    if d.get("e") == "aggTrade" or "@aggTrade" in st_name:
-                        px = float(d.get("p", 0.0))
-                        qty = float(d.get("q", 0.0))
-                        notl = px * qty
-                        sacc = state.spot_agg_sec[a]
-                        sacc[0] += notl
-                        if not bool(d.get("m", False)):
-                            sacc[1] += notl
-                        sacc[2] += 1.0
-                    elif "b" in d and "a" in d:
-                        state.update_bbo("bin", a, float(d["b"]), float(d["a"]))
+                    is_agg = (d.get("e") == "aggTrade") or ("@aggTrade" in st_name)
+                    if sym.endswith("USDT"):
+                        if is_agg:
+                            px = float(d.get("p", 0.0))
+                            qty = float(d.get("q", 0.0))
+                            notl = px * qty
+                            sacc = state.spot_agg_sec[a]
+                            sacc[0] += notl
+                            if not bool(d.get("m", False)):
+                                sacc[1] += notl
+                            sacc[2] += 1.0
+                            sacc[3] = px
+                            if notl > sacc[4]:
+                                sacc[4] = notl
+                        elif "b" in d and "a" in d:
+                            bq = float(d["B"]) if d.get("B") is not None else None
+                            aq = float(d["A"]) if d.get("A") is not None else None
+                            state.update_bbo("bin", a, float(d["b"]), float(d["a"]), bid_qty=bq, ask_qty=aq)
+                    elif sym.endswith("USDC"):
+                        if is_agg:
+                            px = float(d.get("p", 0.0))
+                            qty = float(d.get("q", 0.0))
+                            notl = px * qty
+                            uacc = state.usdc_agg_sec[a]
+                            uacc[0] += notl
+                            if not bool(d.get("m", False)):
+                                uacc[1] += notl
+                            uacc[2] += 1.0
+                            if notl > uacc[3]:
+                                uacc[3] = notl
+                        elif "b" in d and "a" in d:
+                            bq = float(d["B"]) if d.get("B") is not None else None
+                            aq = float(d["A"]) if d.get("A") is not None else None
+                            state.update_alt_spot_bbo("usdc", a, float(d["b"]), float(d["a"]), bid_qty=bq, ask_qty=aq)
+                    elif sym.endswith("FDUSD"):
+                        if "b" in d and "a" in d:
+                            bq = float(d["B"]) if d.get("B") is not None else None
+                            aq = float(d["A"]) if d.get("A") is not None else None
+                            state.update_alt_spot_bbo("fdusd", a, float(d["b"]), float(d["a"]), bid_qty=bq, ask_qty=aq)
         except asyncio.CancelledError:
             raise
         except Exception as e:
             delay = min(30, 1 << min(5, attempt))
             attempt += 1
             print(f"[{utc_str(time.time())}] [WS binance_spot] err: {e} (retry {delay}s)", flush=True)
+            await asyncio.sleep(delay)
+
+
+async def ws_binance_coinm(session: aiohttp.ClientSession, state: Shadow1sState, proxy: str | None) -> None:
+    """Binance COIN-M (dstream): `btcusd_perp`/`ethusd_perp` `@bookTicker` & `@forceOrder` liquidations."""
+    streams = (
+        "btcusd_perp@bookTicker/ethusd_perp@bookTicker/"
+        "btcusd_perp@forceOrder/ethusd_perp@forceOrder"
+    )
+    url = f"wss://dstream.binance.com/stream?streams={streams}"
+    attempt = 0
+    while True:
+        try:
+            async with session.ws_connect(url, proxy=proxy, heartbeat=25.0, timeout=15.0) as ws:
+                attempt = 0
+                async for msg in ws:
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+                        continue
+                    raw = json.loads(msg.data)
+                    d = raw.get("data", raw)
+                    ev = d.get("e")
+                    if ev == "forceOrder":
+                        o = d.get("o") or {}
+                        sym = str(o.get("s", "")).upper()
+                        a = "eth" if sym.startswith("ETHUSD") else ("btc" if sym.startswith("BTCUSD") else "")
+                        if not a:
+                            continue
+                        qty_c = float(o.get("z") or 0.0) or float(o.get("l") or 0.0) or float(o.get("q") or 0.0)
+                        notl_usd = qty_c * COINM_USD_PER_CONT[a]
+                        side = str(o.get("S", "")).upper()
+                        cacc = state.cm_liq_sec[a]
+                        if side == "SELL":
+                            cacc[0] += notl_usd
+                        elif side == "BUY":
+                            cacc[1] += notl_usd
+                        cacc[2] += 1.0
+                    elif ev == "bookTicker" or ("b" in d and "a" in d):
+                        sym = str(d.get("s", "")).upper()
+                        a = "eth" if sym.startswith("ETHUSD") else ("btc" if sym.startswith("BTCUSD") else "")
+                        if not a:
+                            continue
+                        bc = float(d["B"]) if d.get("B") is not None else None
+                        ac = float(d["A"]) if d.get("A") is not None else None
+                        ts_ms = int(d.get("E") or d.get("T") or int(time.time() * 1000))
+                        state.update_coinm_bbo(a, float(d["b"]), float(d["a"]), ts_ms=ts_ms, bid_cont=bc, ask_cont=ac)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            delay = min(30, 1 << min(5, attempt))
+            attempt += 1
+            print(f"[{utc_str(time.time())}] [WS binance_coinm] err: {e} (retry {delay}s)", flush=True)
             await asyncio.sleep(delay)
 
 
@@ -374,18 +669,33 @@ async def ws_bybit(session: aiohttp.ClientSession, state: Shadow1sState, categor
                         asks = d.get("a") or []
                         if bs:
                             cache[a]["b"] = float(bs[0][0])
+                            cache[a]["bq"] = float(bs[0][1])
                         if asks:
                             cache[a]["a"] = float(asks[0][0])
+                            cache[a]["aq"] = float(asks[0][1])
                         if "b" in cache[a] and "a" in cache[a]:
-                            state.update_bbo(venue, a, cache[a]["b"], cache[a]["a"], ts_ms)
+                            state.update_bbo(venue, a, cache[a]["b"], cache[a]["a"], ts_ms, cache[a].get("bq"), cache[a].get("aq"))
                     else:
-                        for k_src, k_dst in (("bid1Price", "b"), ("ask1Price", "a"), ("markPrice", "mk"), ("indexPrice", "ix")):
-                            if k_src in d and d[k_src]:
+                        for k_src, k_dst in (
+                            ("bid1Price", "b"),
+                            ("bid1Size", "bq"),
+                            ("ask1Price", "a"),
+                            ("ask1Size", "aq"),
+                            ("markPrice", "mk"),
+                            ("indexPrice", "ix"),
+                            ("openInterestValue", "oi_qv"),
+                            ("fundingRate", "fund"),
+                        ):
+                            if k_src in d and d[k_src] not in (None, ""):
                                 cache[a][k_dst] = float(d[k_src])
                         if "b" in cache[a] and "a" in cache[a]:
-                            state.update_bbo(venue, a, cache[a]["b"], cache[a]["a"], ts_ms)
+                            state.update_bbo(venue, a, cache[a]["b"], cache[a]["a"], ts_ms, cache[a].get("bq"), cache[a].get("aq"))
                         if "mk" in cache[a] and "ix" in cache[a] and cache[a]["ix"] > 0:
                             state.byb_perp_prem[a] = cache[a]["mk"] / cache[a]["ix"] - 1.0
+                        if "oi_qv" in cache[a]:
+                            state.byb_oi_qv[a] = cache[a]["oi_qv"]
+                        if "fund" in cache[a]:
+                            state.byb_fund[a] = cache[a]["fund"]
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -429,7 +739,10 @@ async def ws_okx(session: aiohttp.ClientSession, state: Shadow1sState, proxy: st
                     bs = d0.get("bids") or []
                     asks = d0.get("asks") or []
                     if a and bs and asks:
-                        state.update_bbo(venue, a, float(bs[0][0]), float(asks[0][0]), int(d0.get("ts") or time.time() * 1000))
+                        mult = OKX_SWAP_CTVAL[a] if venue == "okx_perp" else 1.0
+                        bq = float(bs[0][1]) * mult if len(bs[0]) > 1 else None
+                        aq = float(asks[0][1]) * mult if len(asks[0]) > 1 else None
+                        state.update_bbo(venue, a, float(bs[0][0]), float(asks[0][0]), int(d0.get("ts") or time.time() * 1000), bq, aq)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -461,7 +774,17 @@ async def ws_coinbase(session: aiohttp.ClientSession, state: Shadow1sState, prox
                     venue = "cb" if pid.endswith("-USDT") else ("cb_usd" if pid.endswith("-USD") else "")
                     bb, ba = js.get("best_bid"), js.get("best_ask")
                     if a and venue and bb and ba:
-                        state.update_bbo(venue, a, float(bb), float(ba))
+                        bq = float(js["best_bid_size"]) if js.get("best_bid_size") not in (None, "") else None
+                        aq = float(js["best_ask_size"]) if js.get("best_ask_size") not in (None, "") else None
+                        state.update_bbo(venue, a, float(bb), float(ba), bid_qty=bq, ask_qty=aq)
+                    if a and venue and js.get("trade_id") and js.get("last_size") and js.get("price"):
+                        state.record_cb_trade(
+                            venue, a,
+                            int(js["trade_id"]),
+                            float(js["price"]),
+                            float(js["last_size"]),
+                            str(js.get("side") or "").lower(),
+                        )
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -497,7 +820,9 @@ async def ws_gateio(session: aiohttp.ClientSession, state: Shadow1sState, proxy:
                     a = "eth" if pair.startswith("ETH") else ("btc" if pair.startswith("BTC") else "")
                     bb, ba = res.get("b"), res.get("a")
                     if a and bb and ba:
-                        state.update_bbo("gate", a, float(bb), float(ba), int(res.get("t") or time.time() * 1000))
+                        bq = float(res["B"]) if res.get("B") not in (None, "") else None
+                        aq = float(res["A"]) if res.get("A") not in (None, "") else None
+                        state.update_bbo("gate", a, float(bb), float(ba), int(res.get("t") or time.time() * 1000), bq, aq)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -538,7 +863,9 @@ async def ws_kucoin(session: aiohttp.ClientSession, state: Shadow1sState, proxy:
                     a = "eth" if "ETH-USDT" in topic else ("btc" if "BTC-USDT" in topic else "")
                     bb, ba = d.get("bestBid"), d.get("bestAsk")
                     if a and bb and ba:
-                        state.update_bbo("kc", a, float(bb), float(ba), int(d.get("time") or time.time() * 1000))
+                        bq = float(d["bestBidSize"]) if d.get("bestBidSize") not in (None, "") else None
+                        aq = float(d["bestAskSize"]) if d.get("bestAskSize") not in (None, "") else None
+                        state.update_bbo("kc", a, float(bb), float(ba), int(d.get("time") or time.time() * 1000), bq, aq)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -580,7 +907,9 @@ async def ws_bitget(session: aiohttp.ClientSession, state: Shadow1sState, proxy:
                     d0 = rows[0]
                     bb, ba = d0.get("bidPr"), d0.get("askPr")
                     if a and bb and ba:
-                        state.update_bbo("bg", a, float(bb), float(ba), int(d0.get("ts") or time.time() * 1000))
+                        bq = float(d0["bidSz"]) if d0.get("bidSz") not in (None, "") else None
+                        aq = float(d0["askSz"]) if d0.get("askSz") not in (None, "") else None
+                        state.update_bbo("bg", a, float(bb), float(ba), int(d0.get("ts") or time.time() * 1000), bq, aq)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -597,11 +926,15 @@ async def poll_mexc_bbo(session: aiohttp.ClientSession, state: Shadow1sState, pr
             async with session.get("https://api.mexc.com/api/v3/ticker/bookTicker?symbol=BTCUSDT", proxy=proxy, timeout=aiohttp.ClientTimeout(total=4)) as r1:
                 if r1.status == 200:
                     d1 = await r1.json()
-                    state.update_bbo("mexc", "btc", float(d1["bidPrice"]), float(d1["askPrice"]))
+                    bq1 = float(d1["bidQty"]) if d1.get("bidQty") not in (None, "") else None
+                    aq1 = float(d1["askQty"]) if d1.get("askQty") not in (None, "") else None
+                    state.update_bbo("mexc", "btc", float(d1["bidPrice"]), float(d1["askPrice"]), bid_qty=bq1, ask_qty=aq1)
             async with session.get("https://api.mexc.com/api/v3/ticker/bookTicker?symbol=ETHUSDT", proxy=proxy, timeout=aiohttp.ClientTimeout(total=4)) as r2:
                 if r2.status == 200:
                     d2 = await r2.json()
-                    state.update_bbo("mexc", "eth", float(d2["bidPrice"]), float(d2["askPrice"]))
+                    bq2 = float(d2["bidQty"]) if d2.get("bidQty") not in (None, "") else None
+                    aq2 = float(d2["askQty"]) if d2.get("askQty") not in (None, "") else None
+                    state.update_bbo("mexc", "eth", float(d2["bidPrice"]), float(d2["askPrice"]), bid_qty=bq2, ask_qty=aq2)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -642,6 +975,7 @@ def flush_rows_to_parquet(rows: list[dict], out_dir: Path) -> Path | None:
                 continue
         else:
             df_all = grp_clean.drop_duplicates(subset=["ts_sec"], keep="last").sort_values("ts_sec").reset_index(drop=True)
+        df_all = _apply_compact_dtypes(df_all)
         tmp_path = out_path.with_suffix(".parquet.tmp")
         df_all.to_parquet(tmp_path, engine="pyarrow", compression="snappy", index=False)
         tmp_path.replace(out_path)
@@ -674,6 +1008,7 @@ async def run_recorder(duration_sec: int, flush_interval: int, proxy: str | None
             asyncio.create_task(ws_binance_futures_market(session, state, proxy)),
             asyncio.create_task(ws_binance_futures_depth(session, state, proxy)),
             asyncio.create_task(ws_binance_spot(session, state, proxy)),
+            asyncio.create_task(ws_binance_coinm(session, state, proxy)),
             asyncio.create_task(ws_bybit(session, state, "spot", proxy)),
             asyncio.create_task(ws_bybit(session, state, "linear", proxy)),
             asyncio.create_task(ws_okx(session, state, proxy)),
