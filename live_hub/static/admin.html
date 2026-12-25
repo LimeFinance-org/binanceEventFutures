@@ -307,18 +307,12 @@ tr:hover td{background:rgba(52,211,153,.05)}
 
   <div class="section-box">
     <div class="section-head-row">
-      <span class="section-title">策略 2：1s 影子指数（8 成分所 10m）</span>
-      <label class="switch"><input id="m-1s-on" type="checkbox"><span class="slider"></span></label>
+      <span class="section-title">策略 2：1s V2 影子指数（8 成分所 10m）</span>
+      <label class="switch"><input id="m-1s-on" type="checkbox" checked><span class="slider"></span></label>
     </div>
-    <div class="grid-2">
-      <div>
-        <label class="field-label" style="margin-top:0">资金解锁门槛 USDT（0 = 立即开启；50 = 权益 &gt; 50U 解锁）</label>
-        <input id="m-1s-unlock" type="number" step="any" min="0" value="0">
-      </div>
-      <div>
-        <label class="field-label" style="margin-top:0">1s 冷却秒数</label>
-        <input id="m-1s-cd" type="number" min="10" value="180">
-      </div>
+    <div>
+      <label class="field-label" style="margin-top:0">1s 冷却秒数</label>
+      <input id="m-1s-cd" type="number" min="10" value="180">
     </div>
   </div>
 
@@ -452,9 +446,6 @@ function renderTable(){
     const authBadge = !cs.has_token
       ? '<span class="badge muted">未配置凭证</span>'
       : (rt.auth_ok ? '<span class="badge ok">凭证正常</span>' : `<span class="badge err" title="${esc(rt.auth_msg)}">凭证异常</span>`);
-    const s1GateText = a.shadow_1s_unlock_balance > 0
-      ? (rt.shadow_1s_unlocked ? `> ${a.shadow_1s_unlock_balance}U 已解锁` : `> ${a.shadow_1s_unlock_balance}U 解锁`)
-      : '立即启用';
     const pnlCls = (st.pnl||0) >= 0 ? '#4ade80' : '#f87171';
     return `
       <tr>
@@ -482,7 +473,7 @@ function renderTable(){
             </div>
             <div class="strat-row">
               <label class="switch"><input type="checkbox" ${a.shadow_1s_enabled?'checked':''} onchange="toggleField(${a.id},'shadow_1s_enabled',this.checked)"><span class="slider"></span></label>
-              <span>1s (${esc(s1GateText)})</span>
+              <span>1s V2 (${a.shadow_1s_enabled?'已启用':'已关闭'})</span>
             </div>
           </div>
         </td>
@@ -595,8 +586,7 @@ function openAddModal(){
   document.getElementById('m-h30').checked = true;
   document.getElementById('m-h60').checked = true;
   document.getElementById('m-v7-cd').value = '120';
-  document.getElementById('m-1s-on').checked = false;
-  document.getElementById('m-1s-unlock').value = '0';
+  document.getElementById('m-1s-on').checked = true;
   document.getElementById('m-1s-cd').value = '180';
   document.getElementById('m-enabled').checked = true;
   document.getElementById('m-visible').checked = true;
@@ -635,7 +625,6 @@ function openEditModal(i){
   document.getElementById('m-h60').checked = hs.includes(60);
   document.getElementById('m-v7-cd').value = a.v7_cooldown_sec ?? 120;
   document.getElementById('m-1s-on').checked = !!a.shadow_1s_enabled;
-  document.getElementById('m-1s-unlock').value = a.shadow_1s_unlock_balance ?? 0;
   document.getElementById('m-1s-cd').value = a.shadow_1s_cooldown_sec ?? 180;
   document.getElementById('m-enabled').checked = !!a.enabled;
   document.getElementById('m-visible').checked = !!a.visible;
@@ -729,7 +718,7 @@ async function saveAccount(){
     v7_horizons: horizons.length ? horizons : [10, 30, 60],
     v7_cooldown_sec: parseInt(document.getElementById('m-v7-cd').value, 10) || 120,
     shadow_1s_enabled: document.getElementById('m-1s-on').checked,
-    shadow_1s_unlock_balance: parseFloat(document.getElementById('m-1s-unlock').value) || 0,
+    shadow_1s_unlock_balance: 0,
     shadow_1s_cooldown_sec: parseInt(document.getElementById('m-1s-cd').value, 10) || 180,
     enabled: document.getElementById('m-enabled').checked,
     visible: document.getElementById('m-visible').checked,

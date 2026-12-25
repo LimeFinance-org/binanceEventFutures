@@ -306,7 +306,7 @@ function renderAll(){
     <div class="kpi">
       <div class="kpi-top"><span>运行策略</span><span>${acc.enabled?'自动实盘':'已暂停'}</span></div>
       <div class="kpi-val" style="font-size:20px">${esc(acc.strategy_label)}</div>
-      <div class="kpi-sub">V7:${acc.v7_enabled?'开':'关'} · 1s:${acc.shadow_1s_enabled?(acc.shadow_1s_unlocked?'已解锁':'待解锁'):'关'}</div>
+      <div class="kpi-sub">V8:${acc.v7_enabled?'开':'关'} · 1s:${acc.shadow_1s_enabled?'开':'关'}</div>
     </div>
   `;
 

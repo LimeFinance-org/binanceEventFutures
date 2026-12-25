@@ -14,7 +14,7 @@ Architecture:
         `asyncio.gather(*tasks, return_exceptions=True)` on the exact same event-loop tick —
         strictly ZERO sequential delay between accounts!
       * Each account has completely independent risk limits, cooldown timers, balance checks,
-        capital unlock gates (`shadow_1s_unlock_balance`), and 5-order cap.
+        and 5-order cap.
 """
 
 from __future__ import annotations
@@ -325,17 +325,9 @@ class AccountRuntime:
         ongoing_locked = sum(float(x.get("order_amount") or 0.0) for x in self.ongoing_rows)
         return round(float(self.account_state.get("wallet_usdt") or 0.0) + ongoing_locked, 4)
 
-    def is_shadow_1s_unlocked(self) -> bool:
-        if not bool(self.acc.get("shadow_1s_enabled", False)):
-            return False
-        unlock_thr = float(self.acc.get("shadow_1s_unlock_balance") or 0.0)
-        if unlock_thr <= 0.0:
-            return True
-        return self.effective_balance() > unlock_thr
-
     def _persist_kv(self) -> None:
         self.account_state["effective_balance_usdt"] = self.effective_balance()
-        self.account_state["shadow_1s_unlocked"] = self.is_shadow_1s_unlocked()
+        self.account_state["shadow_1s_unlocked"] = bool(self.acc.get("shadow_1s_enabled", False))
         self.store.set_kv(f"acc_state:{self.account_id}", self.account_state)
 
     async def _notify_auth_expired(self, where: str, err_detail: str, is_reminder: bool = False) -> None:
@@ -686,16 +678,6 @@ class AccountRuntime:
         elif engine == "bot_1s":
             if not bool(acc.get("shadow_1s_enabled", False)):
                 return {"account": self.slug, "accepted": False, "reason": "shadow_1s_disabled"}
-            unlock_thr = float(acc.get("shadow_1s_unlock_balance") or 0.0)
-            eff_bal = self.effective_balance()
-            if unlock_thr > 0.0 and eff_bal <= unlock_thr:
-                self.store.log_signal(
-                    account_id=self.account_id, ts=float(cur_sec), engine=engine, symbol=symbol,
-                    direction=direction, horizon_m=horizon_m, score=score, lead_bps=lead_bps,
-                    med_bps=med_bps, perp_bps=perp_bps, n_live=n_live, idx_price=idx_price,
-                    action="SKIP_GATE", detail=f"eff_bal={eff_bal:.2f}<={unlock_thr:.0f}U",
-                )
-                return {"account": self.slug, "accepted": False, "reason": f"gate({eff_bal:.2f}<={unlock_thr:.0f}U)"}
             cd_sec = int(acc.get("shadow_1s_cooldown_sec") or 180)
             if (now_f - self.last_fire_1s.get(symbol, 0.0)) < cd_sec:
                 return {"account": self.slug, "accepted": False, "reason": f"cooldown({cd_sec}s)"}
@@ -1213,7 +1195,7 @@ class MultiAccountHub:
                         "enabled": bool(rt.acc.get("enabled")),
                         "v7_enabled": bool(rt.acc.get("v7_enabled")),
                         "shadow_1s_enabled": bool(rt.acc.get("shadow_1s_enabled")),
-                        "shadow_1s_unlocked": rt.is_shadow_1s_unlocked(),
+                        "shadow_1s_unlocked": bool(rt.acc.get("shadow_1s_enabled")),
                         "auth_ok": rt.auth_ok,
                         "available_usdt": rt.account_state.get("available_usdt", 0.0),
                         "effective_balance_usdt": rt.effective_balance(),
@@ -1480,7 +1462,7 @@ class MultiAccountHub:
                         b_lag = int(self.last_sig_info.get("btc", {}).get("e_delta_ms", 0))
                         e_lag = int(self.last_sig_info.get("eth", {}).get("e_delta_ms", 0))
                         acc_summary = " | ".join(
-                            f"{rt.slug}:{'ON' if rt.acc.get('enabled') else 'OFF'}(bal={rt.effective_balance():.1f}U,open={len(rt.ongoing_rows)},v7={int(rt.acc.get('v7_enabled',0))},1s={int(rt.is_shadow_1s_unlocked())})"
+                            f"{rt.slug}:{'ON' if rt.acc.get('enabled') else 'OFF'}(bal={rt.effective_balance():.1f}U,open={len(rt.ongoing_rows)},v7={int(rt.acc.get('v7_enabled',0))},1s={int(bool(rt.acc.get('shadow_1s_enabled',0)))})"
                             for rt in self.runtimes.values()
                         )
                         print(

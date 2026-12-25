@@ -45,7 +45,7 @@ def cmd_status() -> None:
                 f"    [{aid}] {a['name']} ({a['slug']}): enabled={a['enabled']} visible={a['visible']} "
                 f"| auth={rt.get('auth_ok')} avail={rt.get('available_usdt', 0):.2f}U eff={rt.get('effective_balance_usdt', 0):.2f}U "
                 f"| init={a['initial_balance']:.2f}U stake={a['order_amount']:.1f}U "
-                f"| V7={a['v7_enabled']}({a['v7_horizons']}) 1s={a['shadow_1s_enabled']}(gate>{a['shadow_1s_unlock_balance']:.0f}U,unlocked={rt.get('shadow_1s_unlocked')}) "
+                f"| V7={a['v7_enabled']}({a['v7_horizons']}) 1s={a['shadow_1s_enabled']} "
                 f"| open={len(ong)}"
             )
     finally:

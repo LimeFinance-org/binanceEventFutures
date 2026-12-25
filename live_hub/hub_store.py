@@ -173,7 +173,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     v7_horizons TEXT NOT NULL DEFAULT '[10,30,60]',
     v7_cooldown_sec INTEGER NOT NULL DEFAULT 120,
     shadow_1s_enabled INTEGER NOT NULL DEFAULT 1,
-    shadow_1s_unlock_balance REAL NOT NULL DEFAULT 5.0,
+    shadow_1s_unlock_balance REAL NOT NULL DEFAULT 0.0,
     shadow_1s_cooldown_sec INTEGER NOT NULL DEFAULT 180,
     symbols TEXT NOT NULL DEFAULT '["BTCUSDT","ETHUSDT"]',
     max_open_orders INTEGER NOT NULL DEFAULT 5,
@@ -314,6 +314,9 @@ class HubStore:
             self.conn.execute("ALTER TABLE accounts ADD COLUMN sizing_mode TEXT DEFAULT 'fixed'")
         if "order_pct" not in acc_cols:
             self.conn.execute("ALTER TABLE accounts ADD COLUMN order_pct REAL DEFAULT 3.0")
+        # Clear deprecated 1s capital unlock threshold on all existing accounts
+        if "shadow_1s_unlock_balance" in acc_cols:
+            self.conn.execute("UPDATE accounts SET shadow_1s_unlock_balance = 0.0 WHERE shadow_1s_unlock_balance != 0.0")
         self.conn.commit()
         self.conn.row_factory = sqlite3.Row
 
@@ -389,7 +392,7 @@ class HubStore:
             "v7_horizons": horizons,
             "v7_cooldown_sec": int(row["v7_cooldown_sec"]),
             "shadow_1s_enabled": bool(row["shadow_1s_enabled"]),
-            "shadow_1s_unlock_balance": float(row["shadow_1s_unlock_balance"]),
+            "shadow_1s_unlock_balance": 0.0,
             "shadow_1s_cooldown_sec": int(row["shadow_1s_cooldown_sec"]),
             "symbols": symbols,
             "max_open_orders": int(row["max_open_orders"]),
@@ -488,7 +491,7 @@ class HubStore:
         v7_enabled = 1 if bool(data.get("v7_enabled", existing["v7_enabled"] if existing else True)) else 0
         v7_cd = max(10, int(data.get("v7_cooldown_sec", existing["v7_cooldown_sec"] if existing else 120)))
         s1_enabled = 1 if bool(data.get("shadow_1s_enabled", existing["shadow_1s_enabled"] if existing else True)) else 0
-        s1_unlock = max(0.0, float(data.get("shadow_1s_unlock_balance", existing["shadow_1s_unlock_balance"] if existing else 5.0)))
+        s1_unlock = 0.0
         s1_cd = max(10, int(data.get("shadow_1s_cooldown_sec", existing["shadow_1s_cooldown_sec"] if existing else 180)))
         max_open = max(1, min(10, int(data.get("max_open_orders", existing["max_open_orders"] if existing else 5))))
         max_sym = max(1, min(10, int(data.get("max_open_per_symbol", existing["max_open_per_symbol"] if existing else 5))))
