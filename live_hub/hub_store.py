@@ -837,6 +837,77 @@ class HubStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_settled_signal_events(self, limit: int = 2000) -> list[dict[str, Any]]:
+        """
+        Return deduplicated settled bot signals across all accounts (newest first).
+        Multi-account fills of the same (source, symbol, direction, horizon_m) within 15s
+        are merged into one canonical signal event so win rate reflects pure signal accuracy.
+        """
+        rows = self.conn.execute(
+            """
+            SELECT r.source, r.symbol, r.direction, r.horizon_m, r.open_ts, r.expire_ts,
+                   r.open_price, r.close_price, r.result
+            FROM real_orders r
+            INNER JOIN accounts a ON a.id = r.account_id
+            WHERE r.status = 'SETTLED'
+              AND r.source IN ('bot_v7', 'bot_1s')
+              AND r.open_ts >= a.deployed_at_ts
+            ORDER BY r.open_ts DESC, r.order_id ASC
+            LIMIT ?
+            """,
+            (int(limit) * 4,),
+        ).fetchall()
+        clusters: list[dict[str, Any]] = []
+        for r in rows:
+            src = str(r["source"] or "")
+            sym = str(r["symbol"] or "").upper()
+            dir_ = str(r["direction"] or "").upper()
+            hor = int(r["horizon_m"] or 10)
+            ots = float(r["open_ts"] or 0.0)
+            won = str(r["result"] or "").upper() == "ITM"
+            matched = None
+            for c in reversed(clusters):
+                if c["open_ts"] - ots > 15.0:
+                    break
+                if c["source"] == src and c["symbol"] == sym and c["direction"] == dir_ and c["horizon_m"] == hor:
+                    matched = c
+                    break
+            if matched is None:
+                clusters.append({
+                    "source": src,
+                    "symbol": sym,
+                    "direction": dir_,
+                    "horizon_m": hor,
+                    "open_ts": ots,
+                    "expire_ts": float(r["expire_ts"] or 0.0),
+                    "open_price": float(r["open_price"]) if r["open_price"] is not None else None,
+                    "close_price": float(r["close_price"]) if r["close_price"] is not None else None,
+                    "wins": 1 if won else 0,
+                    "n": 1,
+                })
+                if len(clusters) >= limit:
+                    break
+            else:
+                matched["n"] += 1
+                if won:
+                    matched["wins"] += 1
+        out: list[dict[str, Any]] = []
+        for c in clusters:
+            won_final = c["wins"] * 2 >= c["n"]
+            out.append({
+                "source": c["source"],
+                "symbol": c["symbol"],
+                "direction": c["direction"],
+                "horizon_m": c["horizon_m"],
+                "open_ts": c["open_ts"],
+                "expire_ts": c["expire_ts"],
+                "open_price": c["open_price"],
+                "close_price": c["close_price"],
+                "won": won_final,
+                "result": "ITM" if won_final else "OTM",
+            })
+        return out
+
     def get_event_drawdown(self, account_id: int, min_open_ts: float = 0.0) -> tuple[float, float, float]:
         """Compute pure Event Contract realized peak drawdown (immune to transfers & regular futures PnL)."""
         rows = self.conn.execute(

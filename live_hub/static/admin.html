@@ -8,152 +8,277 @@
 <style>
 *{box-sizing:border-box}
 body{
-  font-family:system-ui,-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
-  margin:0;padding:36px 16px;min-height:100vh;color:#e7f6ec;
+  font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','SF Pro Display','PingFang SC','Hiragino Sans GB','Microsoft YaHei','微软雅黑',sans-serif;
+  font-variant-numeric:tabular-nums;
+  margin:0;padding:30px 16px;min-height:100vh;color:#e7f6ec;
   background:
-    radial-gradient(1200px 800px at 15% -10%, rgba(34,197,94,.30), transparent 60%),
-    radial-gradient(1000px 700px at 110% 15%, rgba(16,185,129,.24), transparent 55%),
-    radial-gradient(900px 900px at 50% 120%, rgba(5,150,105,.22), transparent 60%),
+    radial-gradient(1200px 800px at 15% -10%, rgba(34,197,94,.28), transparent 60%),
+    radial-gradient(1000px 700px at 110% 15%, rgba(16,185,129,.22), transparent 55%),
+    radial-gradient(900px 900px at 50% 120%, rgba(5,150,105,.20), transparent 60%),
     linear-gradient(160deg,#07120c 0%,#0a1a10 45%,#06110b 100%);
   background-attachment:fixed;
+  -webkit-font-smoothing:antialiased;
 }
-.orb{position:fixed;border-radius:50%;filter:blur(70px);opacity:.5;pointer-events:none;z-index:0}
-.orb1{width:420px;height:420px;background:rgba(34,197,94,.40);top:-120px;left:-80px}
-.orb2{width:360px;height:360px;background:rgba(45,212,191,.30);bottom:-100px;right:-60px}
-.orb3{width:280px;height:280px;background:rgba(134,239,172,.25);top:40%;left:55%}
+.orb{position:fixed;border-radius:50%;filter:blur(70px);opacity:.48;pointer-events:none;z-index:0}
+.orb1{width:420px;height:420px;background:rgba(34,197,94,.38);top:-120px;left:-80px}
+.orb2{width:360px;height:360px;background:rgba(45,212,191,.28);bottom:-100px;right:-60px}
+.orb3{width:280px;height:280px;background:rgba(134,239,172,.22);top:40%;left:55%}
 h1{
-  font-size:22px;font-weight:700;margin:0 0 18px;
-  background:linear-gradient(90deg,#4ade80,#22d3ee);
+  font-size:21px;font-weight:700;margin:0;letter-spacing:-.01em;
+  background:linear-gradient(90deg,#86efac,#34d399,#22d3ee);
   -webkit-background-clip:text;background-clip:text;color:transparent;
 }
-.admin-heading{display:flex;align-items:center;gap:10px;margin-bottom:18px;flex-wrap:wrap}
-.admin-heading h1{margin:0}
-.admin-home-logo{
-  width:32px;height:32px;display:inline-flex;align-items:center;justify-content:center;
-  flex:0 0 auto;transition:transform .15s;
-}
+.admin-heading{display:flex;align-items:center;gap:10px;margin-bottom:16px;padding-bottom:14px;border-bottom:1px solid rgba(255,255,255,.09);flex-wrap:wrap}
+.admin-home-logo{width:30px;height:30px;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;transition:transform .15s}
 .admin-home-logo:hover{transform:translateY(-1px) scale(1.04)}
 .admin-home-logo img{display:block;width:100%;height:100%;object-fit:contain}
 .card{
   position:relative;z-index:1;
-  background:rgba(255,255,255,.055);
+  background:rgba(255,255,255,.05);
   backdrop-filter:blur(22px) saturate(160%);
   -webkit-backdrop-filter:blur(22px) saturate(160%);
-  border:1px solid rgba(255,255,255,.12);
+  border:1px solid rgba(134,239,172,.16);
   border-radius:20px;
-  box-shadow:0 8px 40px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.08);
-  padding:28px;max-width:1180px;margin:0 auto;
+  box-shadow:0 12px 44px rgba(0,0,0,.48), inset 0 1px 0 rgba(255,255,255,.07);
+  padding:24px 26px;max-width:1180px;margin:0 auto;
 }
-#loginCard{max-width:480px}
-input,textarea,select{
-  background:rgba(255,255,255,.06);
-  border:1px solid rgba(255,255,255,.14);
-  color:#e7f6ec;border-radius:12px;padding:10px 14px;font-size:14px;margin:4px 6px 4px 0;
-  outline:none;transition:border-color .2s, box-shadow .2s;font-family:inherit;
+#loginCard{max-width:460px}
+input,textarea{
+  background:rgba(0,0,0,.28);
+  border:1px solid rgba(255,255,255,.12);
+  color:#ecfdf5;border-radius:10px;padding:0 11px;height:36px;font-size:13px;
+  outline:none;transition:border-color .18s, box-shadow .18s;font-family:inherit;
 }
-textarea{width:100%;min-height:84px;resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-input:focus,textarea:focus,select:focus{border-color:rgba(52,211,153,.7);box-shadow:0 0 0 3px rgba(52,211,153,.15)}
+textarea{width:100%;height:auto;min-height:66px;max-height:132px;padding:8px 10px;resize:vertical;font-size:11.5px;line-height:1.45;word-break:break-all}
+input:focus,textarea:focus{border-color:rgba(52,211,153,.65);box-shadow:0 0 0 2px rgba(52,211,153,.15)}
 input::placeholder,textarea::placeholder{color:rgba(231,246,236,.35)}
 button{
   background:linear-gradient(135deg,#22c55e,#059669);
-  border:none;color:#fff;border-radius:12px;padding:10px 18px;font-size:14px;cursor:pointer;
-  margin:4px 6px 4px 0;font-weight:600;
-  box-shadow:0 4px 14px rgba(34,197,94,.35);
-  transition:transform .15s, box-shadow .2s, opacity .2s;
+  border:none;color:#fff;border-radius:10px;height:35px;padding:0 15px;font-size:13px;cursor:pointer;
+  font-weight:600;font-family:inherit;
+  box-shadow:0 4px 14px rgba(34,197,94,.28);
+  transition:transform .14s, box-shadow .18s, opacity .18s, background .15s, border-color .15s;
 }
-button:hover{transform:translateY(-1px);box-shadow:0 6px 20px rgba(34,197,94,.45)}
+button:hover{transform:translateY(-1px);box-shadow:0 6px 18px rgba(34,197,94,.38)}
 button:active{transform:translateY(0)}
 button:disabled{opacity:.55;cursor:not-allowed;transform:none}
-button.danger{background:linear-gradient(135deg,#f87171,#dc2626);box-shadow:0 4px 14px rgba(220,38,38,.3)}
-button.ghost{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.15);box-shadow:none;color:#d1fae5}
-.admin-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:14px}
-.admin-toolbar button{margin:0}
+button.ghost{background:rgba(255,255,255,.065);border:1px solid rgba(255,255,255,.13);box-shadow:none;color:#d1fae5}
+button.ghost:hover{background:rgba(255,255,255,.11);box-shadow:none}
+button.danger-soft{background:rgba(239,68,68,.13);border:1px solid rgba(248,113,113,.3);box-shadow:none;color:#fca5a5}
+button.danger-soft:hover{background:rgba(239,68,68,.22);box-shadow:none}
+.admin-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px}
 .engine-bar{
-  display:flex;flex-wrap:wrap;align-items:center;gap:12px;
-  padding:12px 16px;margin-bottom:16px;border-radius:14px;
-  background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.1);
-  font-size:13px;
+  display:flex;flex-wrap:wrap;align-items:center;gap:10px;
+  padding:10px 14px;margin-bottom:12px;border-radius:14px;
+  background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.09);font-size:12.5px;
 }
 .engine-pill{
-  display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:999px;
-  background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.1);
+  display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border-radius:999px;
+  background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.09);white-space:nowrap;
 }
-.dot{width:8px;height:8px;border-radius:50%;background:#4ade80;box-shadow:0 0 8px #4ade80;display:inline-block}
+.dot{width:7px;height:7px;border-radius:50%;background:#4ade80;box-shadow:0 0 8px #4ade80;display:inline-block;flex:0 0 auto}
 .dot.off{background:#f87171;box-shadow:0 0 8px #f87171}
 .dot.warn{background:#fbbf24;box-shadow:0 0 8px #fbbf24}
-.badge{
-  display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:999px;
-  font-size:11px;font-weight:700;white-space:nowrap;
-}
-.badge.ok{background:rgba(34,197,94,.16);color:#4ade80;border:1px solid rgba(34,197,94,.35)}
-.badge.err{background:rgba(248,113,113,.16);color:#fca5a5;border:1px solid rgba(248,113,113,.35)}
-.badge.muted{background:rgba(255,255,255,.07);color:rgba(209,250,229,.65);border:1px solid rgba(255,255,255,.12)}
-.badge.warn{background:rgba(251,191,36,.15);color:#fcd34d;border:1px solid rgba(251,191,36,.32)}
-.table-wrap{overflow-x:auto}
-table{width:100%;border-collapse:separate;border-spacing:0;margin-top:8px;font-size:13px}
-th,td{text-align:left;padding:12px 10px;vertical-align:middle}
-th{
-  color:#6ee7b7;font-weight:600;font-size:11.5px;text-transform:uppercase;letter-spacing:.05em;
-  border-bottom:1px solid rgba(255,255,255,.14);white-space:nowrap;
-}
-td{border-bottom:1px solid rgba(255,255,255,.07)}
-tr:hover td{background:rgba(52,211,153,.05)}
-#tbl td:last-child{white-space:nowrap}
-#tbl button{padding:5px 10px;font-size:12px;margin:2px}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}
-.sub{font-size:11.5px;color:rgba(209,250,229,.58);margin-top:3px}
+.badge{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}
+.badge.ok{background:rgba(34,197,94,.16);color:#4ade80;border:1px solid rgba(34,197,94,.32)}
+.mono{font-variant-numeric:tabular-nums}
+.code{font-family:'SF Mono',ui-monospace,'Cascadia Mono',Consolas,'PingFang SC','Microsoft YaHei',monospace;font-variant-numeric:tabular-nums}
+.sub{font-size:11.5px;color:rgba(209,250,229,.56)}
 #loginMsg{color:#fca5a5;font-size:13px;min-height:18px;margin:10px 0 0}
-.hint{color:rgba(209,250,229,.6);font-size:12px;margin:6px 0 12px;line-height:1.5}
-.switch{position:relative;display:inline-block;width:36px;height:20px;vertical-align:middle}
+.hint{color:rgba(209,250,229,.56);font-size:12.5px;margin:0 0 10px;line-height:1.55}
+.switch{position:relative;display:inline-block;width:32px;height:18px;vertical-align:middle;flex:0 0 auto}
 .switch input{opacity:0;width:0;height:0}
-.slider{position:absolute;cursor:pointer;top:0;left:0;right:0;bottom:0;background:rgba(255,255,255,.16);border-radius:999px;transition:.2s}
-.slider:before{content:"";position:absolute;height:14px;width:14px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
+.slider{position:absolute;cursor:pointer;top:0;left:0;right:0;bottom:0;background:rgba(255,255,255,.15);border-radius:999px;transition:.2s}
+.slider:before{content:"";position:absolute;height:12px;width:12px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
 .switch input:checked + .slider{background:linear-gradient(135deg,#22c55e,#059669)}
-.switch input:checked + .slider:before{transform:translateX(16px)}
-.strat-cell{display:flex;flex-direction:column;gap:6px}
-.strat-row{display:flex;align-items:center;gap:6px;white-space:nowrap}
-.move-btn{padding:3px 7px!important;font-size:12px!important}
-.modal-mask{
-  position:fixed;inset:0;background:rgba(4,12,8,.68);
-  backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);z-index:40;
+.switch input:checked + .slider:before{transform:translateX(14px)}
+
+/* Modular Responsive Account Cards */
+.acc-list{display:flex;flex-direction:column;gap:10px;margin-top:8px}
+.empty-card{padding:26px 16px;text-align:center;border-radius:14px;background:rgba(13,24,18,.68);border:1px solid rgba(134,239,172,.14);color:rgba(209,250,229,.6);font-size:13px}
+.acc-card{
+  background:rgba(13,24,18,.94);
+  border:1px solid rgba(134,239,172,.18);
+  border-radius:14px;
+  box-shadow:0 4px 18px rgba(0,0,0,.28), inset 0 1px 0 rgba(255,255,255,.06);
+  padding:11px 15px;
+  display:grid;
+  grid-template-columns:minmax(168px,1.08fr) minmax(340px,2.22fr) auto auto auto;
+  grid-template-areas:"head metrics chips master actions";
+  align-items:center;
+  gap:12px;
+  transition:border-color .18s, background .18s;
 }
+.acc-card:hover{border-color:rgba(52,211,153,.34);background:rgba(15,28,21,.96)}
+.acc-card.is-paused{border-color:rgba(255,255,255,.1);opacity:.9}
+.card-head{grid-area:head;display:flex;align-items:center;gap:10px;min-width:0}
+.card-avatar{width:30px;height:30px;border-radius:50%;object-fit:cover;flex:0 0 auto;border:1px solid rgba(134,239,172,.32);background:rgba(16,185,129,.16)}
+.card-avatar-fb{
+  width:30px;height:30px;border-radius:50%;flex:0 0 auto;
+  display:inline-flex;align-items:center;justify-content:center;
+  font-size:12px;font-weight:700;color:#86efac;
+  background:rgba(16,185,129,.18);border:1px solid rgba(134,239,172,.32);
+}
+.card-id{min-width:0;flex:1}
+.card-title-row{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:nowrap}
+.acc-name{font-size:14px;font-weight:700;color:#f0fdf4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.slug-pill{font-size:11px;padding:1px 6px;border-radius:6px;background:rgba(255,255,255,.055);border:1px solid rgba(255,255,255,.1);color:rgba(209,250,229,.62);flex:0 0 auto;white-space:nowrap}
+.cred-meta{display:flex;align-items:center;gap:6px;margin-top:3px;min-width:0}
+.cred-inline{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:600;white-space:nowrap}
+.cred-inline.ok{color:#4ade80}
+.cred-inline.err{color:#fca5a5}
+.cred-inline.muted{color:rgba(209,250,229,.52)}
+.cred-pill-mob{display:none}
+.card-note{font-size:11px;color:rgba(209,250,229,.5);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:120px}
+.card-metrics{grid-area:metrics;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;min-width:0}
+.metric{min-width:0}
+.metric-top{display:flex;align-items:center;gap:5px;min-width:0}
+.metric-lbl{font-size:11.5px;color:rgba(134,239,172,.78);white-space:nowrap}
+.metric-val{font-size:14px;font-weight:700;color:#f0fdf4;margin-top:2px;white-space:nowrap;letter-spacing:-.01em}
+.metric-sub{font-size:11.5px;color:rgba(209,250,229,.56);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.metric-tag{
+  display:inline-flex;align-items:center;padding:0 6px;height:17px;border-radius:999px;
+  font-size:10.5px;font-weight:600;white-space:nowrap;flex:0 0 auto;
+  background:rgba(52,211,153,.14);color:#6ee7b7;border:1px solid rgba(52,211,153,.28);
+}
+.card-chips{grid-area:chips;display:flex;align-items:center;gap:5px;flex-wrap:nowrap}
+.card-master{grid-area:master;display:flex;align-items:center}
+.card-actions{grid-area:actions;display:flex;align-items:center;gap:5px;flex-wrap:nowrap}
+.chip{
+  margin:0;height:28px;padding:0 9px;border-radius:8px;font-size:12px;font-weight:600;
+  display:inline-flex;align-items:center;justify-content:center;gap:4px;white-space:nowrap;
+  box-shadow:none;
+}
+.chip:hover{transform:translateY(-1px);box-shadow:none}
+.chip.is-on{background:rgba(34,197,94,.14);border:1px solid rgba(52,211,153,.42);color:#d1fae5}
+.chip.is-off{background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.1);color:rgba(209,250,229,.45)}
+.chip-master{border-radius:999px;padding:0 10px}
+.chip-master.is-on{color:#86efac}
+.btn-move{
+  margin:0;width:26px;height:28px;padding:0;border-radius:8px;font-size:12px;font-weight:600;
+  background:rgba(255,255,255,.065);border:1px solid rgba(255,255,255,.13);color:#d1fae5;
+  box-shadow:none;display:inline-flex;align-items:center;justify-content:center;
+}
+.btn-move:hover{background:rgba(255,255,255,.12);box-shadow:none}
+.btn-edit{margin:0;height:28px;padding:0 12px;border-radius:8px;font-size:12px;font-weight:600;white-space:nowrap}
+
+/* Streamlined Edit Modal */
+.modal-mask{position:fixed;inset:0;background:rgba(3,10,6,.68);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);z-index:40}
 .modal-card{
   position:fixed;z-index:50;top:50%;left:50%;transform:translate(-50%,-50%);
-  width:min(620px,94vw);max-height:92vh;overflow-y:auto;
-  background:rgba(16,28,22,.96);
-  backdrop-filter:blur(24px) saturate(160%);-webkit-backdrop-filter:blur(24px) saturate(160%);
-  border:1px solid rgba(255,255,255,.14);border-radius:20px;
-  padding:24px;box-shadow:0 20px 60px rgba(0,0,0,.6), inset 0 1px 0 rgba(255,255,255,.08);
-  display:flex;flex-direction:column;gap:8px;
+  width:min(490px,94vw);max-height:92vh;overflow-y:auto;
+  background:rgba(13,24,18,.96);
+  backdrop-filter:blur(26px) saturate(165%);-webkit-backdrop-filter:blur(26px) saturate(165%);
+  border:1px solid rgba(134,239,172,.2);border-radius:18px;
+  padding:20px;box-shadow:0 28px 80px rgba(0,0,0,.68), inset 0 1px 0 rgba(255,255,255,.08);
+  display:flex;flex-direction:column;gap:11px;
 }
-.modal-card h2{margin:0 0 6px;font-size:18px;background:linear-gradient(90deg,#4ade80,#22d3ee);-webkit-background-clip:text;background-clip:text;color:transparent}
-.modal-card input:not([type="checkbox"]){width:100%;margin:0}
-.field-label{margin-top:6px;font-size:11.5px;color:rgba(209,250,229,.7);font-weight:600;letter-spacing:.3px}
+.modal-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:11px;border-bottom:1px solid rgba(255,255,255,.09)}
+.modal-head h2{margin:0;font-size:16.5px;font-weight:700;background:linear-gradient(90deg,#86efac,#34d399,#22d3ee);-webkit-background-clip:text;background-clip:text;color:transparent}
+.modal-close{width:28px;height:28px;padding:0;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;font-size:17px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);color:rgba(209,250,229,.7);box-shadow:none}
+.modal-close:hover{background:rgba(255,255,255,.13);color:#fff;transform:none;box-shadow:none}
+.modal-card input:not([type="checkbox"]){width:100%;height:35px}
+.field-label{display:block;margin:0 0 5px;font-size:11.5px;color:rgba(209,250,229,.72);font-weight:500}
 .grid-2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.grid-3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
-.ib-row{display:flex;gap:8px;align-items:center}
-.ib-row input{flex:1}
-.ib-status{font-size:12px;line-height:1.4;color:rgba(209,250,229,.72)}
+.ib-row{display:flex;gap:6px;align-items:center}
+.ib-row input{flex:1;min-width:0}
+.ib-row button{height:35px;padding:0 10px;font-size:12px;border-radius:9px;white-space:nowrap}
+.ib-status{font-size:12px;line-height:1.45;color:rgba(209,250,229,.72)}
 .ib-status.is-ok{color:#4ade80}
 .ib-status.is-err{color:#fca5a5}
-.section-box{
-  padding:12px 14px;border-radius:14px;margin-top:4px;
-  background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.1);
+.box{
+  padding:11px 12px;border-radius:12px;
+  background:rgba(255,255,255,.038);border:1px solid rgba(255,255,255,.085);
   display:flex;flex-direction:column;gap:8px;
 }
-.section-head-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
-.section-title{font-size:13px;font-weight:700;color:#86efac}
-.check-group{display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:13px}
-.check-group label{display:inline-flex;align-items:center;gap:5px;cursor:pointer}
-.modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:12px;flex-wrap:wrap}
-.signals-box{margin-top:20px;padding-top:16px;border-top:1px solid rgba(255,255,255,.1)}
-.signals-title{font-size:13px;font-weight:700;color:#6ee7b7;margin-bottom:8px}
-.sig-list{display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;font-size:12px}
-.sig-item{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 10px;border-radius:10px;background:rgba(255,255,255,.035)}
-@media (max-width:720px){
+.box-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;font-weight:600;color:#86efac}
+.seg-track{
+  display:grid;grid-template-columns:repeat(3,1fr);gap:3px;
+  padding:3px;border-radius:999px;
+  background:rgba(0,0,0,.32);border:1px solid rgba(255,255,255,.1);
+}
+.seg-btn{
+  margin:0;height:28px;padding:0 8px;border-radius:999px;border:0;
+  background:transparent;box-shadow:none;
+  color:rgba(209,250,229,.58);font-size:12px;font-weight:600;
+}
+.seg-btn:hover{transform:none;box-shadow:none;color:#d1fae5}
+.seg-btn.is-active{background:linear-gradient(135deg,#22c55e,#059669);color:#fff;box-shadow:0 3px 10px rgba(34,197,94,.28)}
+.sizing-desc{font-size:11.5px;line-height:1.45;color:rgba(209,250,229,.62)}
+.inline-field{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:2px}
+.inline-field label{margin:0;font-size:12px;color:rgba(209,250,229,.8);font-weight:500;white-space:nowrap}
+.inline-field input{width:108px!important;height:32px!important;text-align:right;font-weight:600}
+.switch-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.toggle-pill{
+  position:relative;display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:9px 11px;border-radius:11px;font-size:12.5px;font-weight:600;
+  cursor:pointer;user-select:none;transition:background .15s, border-color .15s, color .15s;
+}
+.toggle-pill input[type="checkbox"]{position:absolute;opacity:0;width:0;height:0;margin:0;pointer-events:none}
+.toggle-pill.is-on{background:rgba(34,197,94,.14);border:1px solid rgba(52,211,153,.42);color:#d1fae5}
+.toggle-pill.is-off{background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.1);color:rgba(209,250,229,.48)}
+.toggle-state{font-size:11.5px;font-weight:600;white-space:nowrap}
+.toggle-pill.is-on .toggle-state{color:#4ade80}
+.toggle-pill.is-off .toggle-state{color:rgba(209,250,229,.42)}
+.cred-bar{display:flex;align-items:center;justify-content:space-between;gap:6px 8px;flex-wrap:wrap;min-width:0}
+.cred-summary{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;min-width:0;max-width:100%}
+.cred-summary.ok{color:#4ade80}
+.cred-summary.err{color:#fca5a5}
+.cred-summary.warn{color:#fcd34d}
+.cred-mini-btns{display:inline-flex;align-items:center;gap:5px;flex:0 0 auto;margin-left:auto}
+.cred-mini-btns button{margin:0;height:25px;padding:0 8px;font-size:11.5px;border-radius:7px;display:inline-flex;align-items:center;justify-content:center}
+.cred-body{display:flex;flex-direction:column;gap:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,.09)}
+.modal-foot{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  margin-top:4px;padding-top:12px;border-top:1px solid rgba(255,255,255,.09);flex-wrap:wrap;
+}
+.modal-foot-l,.modal-foot-r{display:flex;align-items:center;gap:7px}
+.modal-foot button{margin:0;height:33px;padding:0 13px;font-size:12.5px;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;line-height:1}
+
+@media (max-width:1100px) and (min-width:821px){
+  .acc-card{
+    grid-template-columns:minmax(160px,1.1fr) minmax(300px,2.1fr) auto;
+    grid-template-areas:"head metrics master" "head metrics chips" "head metrics actions";
+    row-gap:6px;
+  }
+  .card-master,.card-chips,.card-actions{justify-content:flex-end}
+}
+@media (max-width:820px){
+  .acc-card{
+    padding:13px;border-radius:16px;
+    grid-template-columns:minmax(0,1fr) auto;
+    grid-template-areas:"head master" "metrics metrics" "chips actions";
+    row-gap:10px;column-gap:8px;
+  }
+  .card-head{gap:8px}
+  .card-avatar,.card-avatar-fb{width:28px;height:28px;font-size:11px}
+  .cred-meta{display:none}
+  .cred-pill-mob{
+    display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;
+    font-size:11px;font-weight:600;white-space:nowrap;flex:0 0 auto;
+  }
+  .cred-pill-mob.ok{background:rgba(16,185,129,.15);color:#4ade80;border:1px solid rgba(52,211,153,.32)}
+  .cred-pill-mob.err{background:rgba(248,113,113,.15);color:#fca5a5;border:1px solid rgba(248,113,113,.32)}
+  .cred-pill-mob.muted{background:rgba(255,255,255,.06);color:rgba(209,250,229,.55);border:1px solid rgba(255,255,255,.11)}
+  .card-metrics{grid-template-columns:1fr 1fr;gap:8px}
+  .metric{padding:9px 10px;border-radius:11px;background:rgba(255,255,255,.038);border:1px solid rgba(255,255,255,.085)}
+  .metric-top{justify-content:space-between}
+  .card-chips{padding-top:9px;border-top:1px solid rgba(255,255,255,.09);gap:5px;flex-wrap:wrap}
+  .card-actions{padding-top:9px;border-top:1px solid rgba(255,255,255,.09);justify-content:flex-end;gap:4px}
+  .chip{height:27px;padding:0 8px;font-size:11.5px}
+  .btn-move{width:24px;height:27px}
+  .btn-edit{height:27px;padding:0 11px;font-size:11.5px}
+}
+@media (max-width:640px){
   body{padding:14px 10px}
-  .card{padding:18px 14px;border-radius:16px}
-  .grid-2,.grid-3{grid-template-columns:1fr}
+  .card{padding:16px 12px;border-radius:16px}
+  .grid-2{grid-template-columns:1fr}
+  .top-grid{grid-template-columns:1fr 1fr!important}
+  .switch-grid{grid-template-columns:1fr 1fr!important}
+  .toggle-pill{padding:8px 9px;font-size:12px}
+  .modal-card{padding:16px 15px}
+  .modal-foot{position:sticky;bottom:-16px;margin:4px -15px -16px;padding:10px 15px 15px;background:rgba(13,24,18,.98)}
+  .modal-foot button{padding:0 11px;font-size:12px}
   #loginView input{width:100%!important;margin-bottom:8px}
   #loginView button{width:100%}
 }
@@ -196,141 +321,115 @@ tr:hover td{background:rgba(52,211,153,.05)}
     <button type="button" class="ghost" style="margin-left:auto" onclick="doLogout()">退出登录</button>
   </div>
 
-  <p class="hint">底层 V7 六家族 与 1s 影子指数 引擎持续运行。任一策略触发信号时，对所有「总开关开启 + 对应策略开启」的账户并发同时下单（无串行延迟），风控与冷却各账户完全独立。</p>
+  <p class="hint">底层 V8 八家族 + 1s V2 影子指数引擎持续运行。点击卡片胶囊可实时热切换策略与下单状态，编辑后立即生效。</p>
 
-  <div class="table-wrap">
-    <table id="tbl">
-      <thead>
-        <tr>
-          <th>账户</th>
-          <th>凭证与实时余额</th>
-          <th>初始 / 每单</th>
-          <th>实盘战绩</th>
-          <th>策略开关（V7 / 1s）</th>
-          <th>总开关 / 展示</th>
-          <th>操作</th>
-        </tr>
-      </thead>
-      <tbody id="tblBody"></tbody>
-    </table>
+  <div class="acc-list" id="accList">
+    <div class="empty-card">正在加载实盘账户…</div>
   </div>
 </div>
 
 <!-- 新增 / 编辑账户弹窗 -->
 <div class="modal-mask" id="editMask" style="display:none" onclick="closeModal()"></div>
 <div class="modal-card" id="editModal" style="display:none">
-  <h2 id="modalTitle">新增账户</h2>
-  <div class="grid-2">
+  <div class="modal-head">
+    <h2 id="modalTitle">新增账户</h2>
+    <button type="button" class="modal-close" onclick="closeModal()" aria-label="关闭">×</button>
+  </div>
+  <div class="grid-2 top-grid">
     <div>
       <label class="field-label">账户名称</label>
-      <input id="m-name" placeholder="例如 K1 / 主账户">
+      <input id="m-name" placeholder="例如 Kiwi / 主号">
     </div>
-    <div>
-      <label class="field-label">URL 标识（可选，自动生成）</label>
-      <input id="m-slug" placeholder="例如 k1">
-    </div>
-  </div>
-
-  <div class="section-box">
-    <div class="section-head-row">
-      <span class="section-title">币安事件合约凭证（AES-256 加密存储）</span>
-      <span id="m-cred-hint" class="sub" style="margin:0"></span>
-    </div>
-    <label class="field-label" style="margin-top:0">方式 A：完整凭证 JSON / 一键粘贴抓包请求头 / cURL（自动提取 x-token、bnc-uuid、cookie 等）</label>
-    <textarea id="m-raw-capture" placeholder="可直接粘贴 Reqable / Charles / Markdown 抓包头或 JSON；编辑已有账户时会直接显示已保存凭证"></textarea>
-    <div class="grid-2">
-      <div>
-        <label class="field-label" style="margin-top:0">方式 B：x-token</label>
-        <input id="m-xtoken" placeholder="粘贴或直接编辑 x-token">
-      </div>
-      <div>
-        <label class="field-label" style="margin-top:0">bnc-uuid（可选）</label>
-        <input id="m-bncuuid" placeholder="可选">
-      </div>
-    </div>
-    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <button type="button" class="ghost" id="btnTestCreds" onclick="testCreds(true)">测试凭证并获取余额</button>
-      <button type="button" class="ghost" onclick="copySavedCreds()">复制凭证</button>
-      <span class="ib-status" id="credStatus"></span>
-    </div>
-  </div>
-
-  <div class="grid-2">
     <div>
       <label class="field-label">初始金额 (USDT)</label>
       <div class="ib-row">
-        <input id="m-init" type="number" step="any" placeholder="点击右侧按钮自动填入当前权益">
-        <button type="button" class="ghost" style="margin:0;white-space:nowrap" onclick="testCreds(true)">取当前权益</button>
+        <input id="m-init" class="mono" type="number" step="any" placeholder="自动获取">
+        <button type="button" class="ghost" onclick="testCreds(true)">取当前</button>
       </div>
     </div>
-    <div>
-      <label class="field-label">仓位管理模式</label>
-      <select id="m-sizing-mode" onchange="syncSizingFields()" style="width:100%;height:38px;padding:0 10px;border-radius:10px;border:1px solid rgba(52,211,153,.28);background:rgba(4,20,14,.8);color:#ecfdf5;font-size:13px">
-        <option value="fixed">固定金额</option>
-        <option value="aggr_tiered_kelly">自动复利</option>
-        <option value="custom_pct">自定义百分比</option>
-      </select>
-    </div>
   </div>
-  <div class="grid-2">
-    <div id="m-stake-wrap">
-      <label class="field-label">固定每单金额 (USDT，≥5)</label>
-      <input id="m-stake" type="number" step="1" min="5" value="5">
-    </div>
-    <div id="m-pct-wrap" style="display:none">
-      <label class="field-label">自定义单笔占比 (% 事件净值)</label>
-      <input id="m-order-pct" type="number" step="0.1" min="0.1" max="100" value="3.0">
-    </div>
-    <div id="m-sizing-desc" class="sub" style="margin-top:22px;line-height:1.5"></div>
+  <div>
+    <label class="field-label">备注（可选）</label>
+    <input id="m-notes" placeholder="例如：主力账户（选填）">
   </div>
 
-  <div class="section-box">
-    <div class="section-head-row">
-      <span class="section-title">策略 1：V7 六家族（1m 多周期）</span>
-      <label class="switch"><input id="m-v7-on" type="checkbox" checked><span class="slider"></span></label>
+  <div class="box">
+    <div class="box-head">
+      <span>仓位模式</span>
+      <span id="m-sizing-preview" class="mono" style="font-size:11.5px;color:#6ee7b7"></span>
     </div>
-    <div class="grid-2">
-      <div>
-        <div class="field-label" style="margin-top:0">启用周期</div>
-        <div class="check-group" style="margin-top:6px">
-          <label><input type="checkbox" id="m-h10" checked> 10m</label>
-          <label><input type="checkbox" id="m-h30" checked> 30m</label>
-          <label><input type="checkbox" id="m-h60" checked> 60m</label>
+    <div class="seg-track" id="m-sizing-group" role="radiogroup" aria-label="仓位模式">
+      <button type="button" class="seg-btn" data-sz="aggr_tiered_kelly" onclick="selectSizingMode('aggr_tiered_kelly')">自动复利</button>
+      <button type="button" class="seg-btn is-active" data-sz="fixed" onclick="selectSizingMode('fixed')">固定金额</button>
+      <button type="button" class="seg-btn" data-sz="custom_pct" onclick="selectSizingMode('custom_pct')">自定义百分比</button>
+    </div>
+    <div id="m-sizing-desc" class="sizing-desc" style="display:none"></div>
+    <div id="m-stake-wrap" class="inline-field">
+      <label for="m-stake">固定每单金额 (USDT，≥5)</label>
+      <input id="m-stake" class="mono" type="number" step="1" min="5" value="5" oninput="syncSizingFields()">
+    </div>
+    <div id="m-pct-wrap" class="inline-field" style="display:none">
+      <label for="m-order-pct">单笔占事件净值比例 (%)</label>
+      <input id="m-order-pct" class="mono" type="number" step="0.1" min="0.1" max="100" value="3.0" oninput="syncSizingFields()">
+    </div>
+  </div>
+
+  <div class="switch-grid">
+    <label class="toggle-pill is-on">
+      <input id="m-enabled" type="checkbox" checked onchange="syncSwitchPills()">
+      <span>自动实盘下单</span><span class="toggle-state" data-on="● 开启" data-off="○ 暂停">● 开启</span>
+    </label>
+    <label class="toggle-pill is-on">
+      <input id="m-visible" type="checkbox" checked onchange="syncSwitchPills()">
+      <span>前台直播展示</span><span class="toggle-state" data-on="● 可见" data-off="○ 隐藏">● 可见</span>
+    </label>
+    <label class="toggle-pill is-on">
+      <input id="m-v7-on" type="checkbox" checked onchange="syncSwitchPills()">
+      <span>V8 分钟引擎</span><span class="toggle-state" data-on="● 开启" data-off="○ 关闭">● 开启</span>
+    </label>
+    <label class="toggle-pill is-on">
+      <input id="m-1s-on" type="checkbox" checked onchange="syncSwitchPills()">
+      <span>1s V2 秒级引擎</span><span class="toggle-state" data-on="● 开启" data-off="○ 关闭">● 开启</span>
+    </label>
+  </div>
+
+  <div class="box">
+    <div class="cred-bar">
+      <span id="m-cred-summary" class="cred-summary warn"><span class="dot warn"></span><span>尚未配置币安凭证</span></span>
+      <span class="cred-mini-btns">
+        <button type="button" class="ghost" id="btnTestCreds" onclick="testCreds(false)">测试</button>
+        <button type="button" class="ghost" onclick="copySavedCreds()">复制</button>
+        <button type="button" class="ghost" id="btnCredToggle" onclick="toggleCredDrawer()">展开更新 ▾</button>
+      </span>
+    </div>
+    <span class="ib-status" id="credStatus" style="display:none"></span>
+    <div class="cred-body" id="credBody" style="display:none">
+      <div class="grid-2">
+        <div>
+          <label class="field-label">x-token</label>
+          <input id="m-xtoken" class="code" placeholder="粘贴或直接编辑 x-token">
+        </div>
+        <div>
+          <label class="field-label">bnc-uuid（可选）</label>
+          <input id="m-bncuuid" class="code" placeholder="可选">
         </div>
       </div>
       <div>
-        <label class="field-label" style="margin-top:0">V7 冷却秒数</label>
-        <input id="m-v7-cd" type="number" min="10" value="120">
+        <label class="field-label">完整凭证 JSON / 一键粘贴抓包头或 cURL</label>
+        <textarea id="m-raw-capture" class="code" placeholder="直接粘贴抓包请求头或 JSON；编辑账户时自动回显已保存凭证"></textarea>
       </div>
     </div>
   </div>
 
-  <div class="section-box">
-    <div class="section-head-row">
-      <span class="section-title">策略 2：1s V2 影子指数（8 成分所 10m）</span>
-      <label class="switch"><input id="m-1s-on" type="checkbox" checked><span class="slider"></span></label>
+  <div class="modal-foot">
+    <div class="modal-foot-l">
+      <button type="button" id="btnDeleteAcc" class="danger-soft" style="display:none" onclick="delEditingAcc()">删除账户</button>
+      <button type="button" id="btnResetStart" class="ghost" style="display:none" onclick="resetStartNow()">重置起点</button>
     </div>
-    <div>
-      <label class="field-label" style="margin-top:0">1s 冷却秒数</label>
-      <input id="m-1s-cd" type="number" min="10" value="180">
+    <div class="modal-foot-r">
+      <button type="button" class="ghost" onclick="closeModal()">取消</button>
+      <button type="button" id="btnSave" onclick="saveAccount()">保存并生效</button>
     </div>
-  </div>
-
-  <div class="grid-2">
-    <div class="check-group" style="margin-top:8px">
-      <label><input type="checkbox" id="m-enabled" checked> 启用自动实盘下单</label>
-      <label><input type="checkbox" id="m-visible" checked> 在前台 / 官网 Live 展示</label>
-    </div>
-    <div>
-      <label class="field-label">备注（可选）</label>
-      <input id="m-notes" placeholder="例如：主力账户">
-    </div>
-  </div>
-
-  <div class="modal-actions">
-    <button type="button" id="btnResetStart" class="danger" style="margin-right:auto;display:none" onclick="resetStartNow()">重置统计起点</button>
-    <button type="button" id="btnSave" onclick="saveAccount()">保存并即时生效</button>
-    <button type="button" class="ghost" onclick="closeModal()">取消</button>
   </div>
 </div>
 
@@ -339,13 +438,20 @@ let accountsCache = [];
 let engineCfg = {};
 let editingId = null;
 let origCredsSnapshot = null;
+let editingMeta = null;
+let editingSizingCtx = null;
+let curSizingMode = 'fixed';
 
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
-function fmtTs(ts){
-  if(!ts) return '—';
-  const d = new Date((Number(ts)+8*3600)*1000);
-  const p = n => String(n).padStart(2,'0');
-  return `${p(d.getUTCMonth()+1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+function fmtMoney(v){
+  const n = Number(v || 0);
+  return Number.isFinite(n) ? n.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}) : '0.00';
+}
+function calcKellyRange(E, ddBrake, symMax){
+  const base = (Math.min(E,250)*0.075 + Math.min(Math.max(E-250,0),750)*0.045 + Math.max(E-1000,0)*0.032) * (ddBrake != null ? ddBrake : 1.0);
+  const lo = Math.max(5, Math.min(symMax, Math.floor(base * 0.95 + 0.5)));
+  const hi = Math.max(5, Math.min(symMax, Math.floor(base * 1.25 + 0.5)));
+  return lo === hi ? `${lo}U` : `${lo}~${hi}U`;
 }
 async function api(path, opts, silentAuth){
   const r = await fetch(path, opts);
@@ -394,15 +500,15 @@ async function loadAll(silentAuth){
   accountsCache = j.accounts || [];
   engineCfg = j.engine_config || {};
   renderEngineBar(j.market || {}, j.v7_runtime || {});
-  renderTable();
+  renderList();
 }
 
 function renderEngineBar(mkt, v7){
   const globalOn = engineCfg.global_trading_enabled !== false;
   const v7On = engineCfg.v7_engine_enabled !== false;
   const s1On = engineCfg.shadow_1s_engine_enabled !== false;
-  const btcPx = mkt.btc_idx ? Number(mkt.btc_idx).toFixed(2) : '—';
-  const ethPx = mkt.eth_idx ? Number(mkt.eth_idx).toFixed(2) : '—';
+  const btcPx = mkt.btc_idx ? fmtMoney(mkt.btc_idx) : '—';
+  const ethPx = mkt.eth_idx ? fmtMoney(mkt.eth_idx) : '—';
   const v7Ready = !!v7.ready;
   document.getElementById('engineBar').innerHTML = `
     <div class="engine-pill">
@@ -412,16 +518,16 @@ function renderEngineBar(mkt, v7){
     </div>
     <div class="engine-pill">
       <span class="dot ${v7On && v7Ready ? '' : (v7On ? 'warn' : 'off')}"></span>
-      <span>V7 六家族 ${v7.threshold_pct ? `(阈值 ${v7.threshold_pct}%)` : '(初始化中)'}</span>
+      <span>V8 八家族 <span class="sub">${v7.threshold_pct ? `阈值 ${esc(v7.threshold_pct)}%` : '初始化中'}${v7.eval_ms ? ` · ${Math.round(v7.eval_ms)}ms` : ''}</span></span>
       <label class="switch"><input type="checkbox" ${v7On?'checked':''} onchange="toggleEngine('v7_engine_enabled', this.checked)"><span class="slider"></span></label>
     </div>
     <div class="engine-pill">
       <span class="dot ${s1On && (mkt.btc_n_live||0)>=5 ? '' : 'off'}"></span>
-      <span>1s 影子指数 (${mkt.btc_n_live||0}/8 所)</span>
+      <span>1s V2 影子指数 <span class="sub">${mkt.btc_n_live||0}/8 所</span></span>
       <label class="switch"><input type="checkbox" ${s1On?'checked':''} onchange="toggleEngine('shadow_1s_engine_enabled', this.checked)"><span class="slider"></span></label>
     </div>
-    <div style="margin-left:auto;color:rgba(209,250,229,.75)" class="mono">
-      BTC $${btcPx} · ETH $${ethPx}
+    <div style="margin-left:auto;color:rgba(209,250,229,.84);font-weight:600;white-space:nowrap" class="mono">
+      BTC $${btcPx} <span style="opacity:.4;margin:0 4px">·</span> ETH $${ethPx}
     </div>
   `;
 }
@@ -433,98 +539,99 @@ async function toggleEngine(field, val){
   }catch(e){ alert('更新失败：'+e.message); await loadAll(); }
 }
 
-function renderTable(){
-  const body = document.getElementById('tblBody');
+function renderList(){
+  const list = document.getElementById('accList');
   if(!accountsCache.length){
-    body.innerHTML = '<tr><td colspan="7" style="text-align:center;color:rgba(209,250,229,.55);padding:32px">暂无实盘账户，点击上方「+ 新增账户」添加。</td></tr>';
+    list.innerHTML = '<div class="empty-card">暂无实盘账户，点击上方「+ 新增账户」添加。</div>';
     return;
   }
-  body.innerHTML = accountsCache.map((a, i) => {
+  list.innerHTML = accountsCache.map((a, i) => {
     const rt = a.runtime || {};
     const st = a.stats || {};
     const cs = a.creds_summary || {};
-    const authBadge = !cs.has_token
-      ? '<span class="badge muted">未配置凭证</span>'
-      : (rt.auth_ok ? '<span class="badge ok">凭证正常</span>' : `<span class="badge err" title="${esc(rt.auth_msg)}">凭证异常</span>`);
-    const pnlCls = (st.pnl||0) >= 0 ? '#4ade80' : '#f87171';
+    const credCls = !cs.has_token ? 'muted' : (rt.auth_ok ? 'ok' : 'err');
+    const credDot = !cs.has_token ? 'warn' : (rt.auth_ok ? '' : 'off');
+    const credTextDesk = !cs.has_token ? '未配置凭证' : (rt.auth_ok ? '凭证正常' : '凭证异常');
+    const credTextMob = !cs.has_token ? '未配置' : (rt.auth_ok ? '正常' : '异常');
+    const credTip = !cs.has_token ? '尚未配置凭证' : (rt.auth_ok ? (cs.token_mask || '凭证正常') : (rt.auth_msg || '凭证异常'));
+    const pnl = Number(st.pnl || 0);
+    const pnlCls = pnl >= 0 ? '#4ade80' : '#f87171';
+    const initials = String(a.name || a.slug || '?').trim().slice(0,2).toUpperCase();
+    const avHtml = rt.avatar_url
+      ? `<img class="card-avatar" src="${esc(rt.avatar_url)}" alt="" decoding="async" onerror="this.style.display='none'">`
+      : `<span class="card-avatar-fb">${esc(initials)}</span>`;
+    const szMode = (a.sizing_mode === 'safe_tiered_kelly') ? 'aggr_tiered_kelly' : (a.sizing_mode || 'fixed');
+    const szInfo = rt.sizing_info || {};
+    const effStake = Number(rt.effective_order_amount ?? a.order_amount ?? 5);
+    let stakeDisplay = `${effStake.toFixed(0)} U`;
+    if(szMode === 'aggr_tiered_kelly' && szInfo.equity_base != null){
+      stakeDisplay = calcKellyRange(Number(szInfo.equity_base || 0), szInfo.dd_brake != null ? Number(szInfo.dd_brake) : 1.0, Number(szInfo.btc_max || 250)).replace('~',' ~ ').replace('U',' U');
+    }
+    const szLabel = szMode === 'aggr_tiered_kelly' ? '自动复利' : (szMode === 'custom_pct' ? `${Number(a.order_pct||3).toFixed(1)}%` : '固定金额');
+    const szTagHtml = szMode !== 'fixed' ? `<span class="metric-tag">${esc(szLabel)}</span>` : '';
+    const stratParts = [];
+    if(a.v7_enabled) stratParts.push('V8');
+    if(a.shadow_1s_enabled) stratParts.push('1s V2');
+    const stratTxt = stratParts.length ? stratParts.join(' + ') : '策略未开';
+    const noteChip = a.notes ? `<span class="card-note" title="${esc(a.notes)}">· ${esc(a.notes)}</span>` : '';
     return `
-      <tr>
-        <td>
-          <div style="font-weight:700;font-size:14px">${esc(a.name)}</div>
-          <div class="sub mono">/${esc(a.slug)}${a.notes ? ' · ' + esc(a.notes) : ''}</div>
-        </td>
-        <td>
-          <div>${authBadge} <span class="mono" style="font-weight:700;margin-left:4px">${Number(rt.effective_balance_usdt||0).toFixed(2)} U</span></div>
-          <div class="sub mono">可用 ${Number(rt.available_usdt||0).toFixed(2)} U · 进行中 ${rt.ongoing_count||0} 单 · ${esc(cs.token_mask||'')}</div>
-        </td>
-        <td class="mono">
-          <div>初始 ${Number(a.initial_balance||0).toFixed(2)} U</div>
-          <div class="sub">每单 ${Number(rt.effective_order_amount ?? a.order_amount ?? 5).toFixed(0)} U${a.sizing_mode && a.sizing_mode !== 'fixed' ? ' · ' + ({aggr_tiered_kelly:'自动复利',safe_tiered_kelly:'自动复利',custom_pct:(Number(a.order_pct||3).toFixed(1)+'%')}[a.sizing_mode]||'') : ''}</div>
-        </td>
-        <td class="mono">
-          <div>${st.wins||0}胜/${st.losses||0}负 (${Number(st.win_rate_pct||0).toFixed(1)}%)</div>
-          <div class="sub" style="color:${pnlCls};font-weight:700">${(st.pnl||0)>=0?'+':''}${Number(st.pnl||0).toFixed(2)} USDT</div>
-        </td>
-        <td>
-          <div class="strat-cell">
-            <div class="strat-row">
-              <label class="switch"><input type="checkbox" ${a.v7_enabled?'checked':''} onchange="toggleField(${a.id},'v7_enabled',this.checked)"><span class="slider"></span></label>
-              <span>V7 (${(a.v7_horizons||[]).join('/')}m)</span>
+      <div class="acc-card${a.enabled ? '' : ' is-paused'}">
+        <div class="card-head">
+          ${avHtml}
+          <div class="card-id">
+            <div class="card-title-row">
+              <span class="acc-name" title="${esc(a.name)}">${esc(a.name)}</span>
+              <span class="slug-pill code">/${esc(a.slug)}</span>
+              <span class="cred-pill-mob ${credCls}" title="${esc(credTip)}"><span class="dot ${credDot}"></span>${credTextMob}</span>
             </div>
-            <div class="strat-row">
-              <label class="switch"><input type="checkbox" ${a.shadow_1s_enabled?'checked':''} onchange="toggleField(${a.id},'shadow_1s_enabled',this.checked)"><span class="slider"></span></label>
-              <span>1s V2 (${a.shadow_1s_enabled?'已启用':'已关闭'})</span>
+            <div class="cred-meta">
+              <span class="cred-inline ${credCls}" title="${esc(credTip)}"><span class="dot ${credDot}"></span>${credTextDesk}</span>
+              ${noteChip}
             </div>
           </div>
-        </td>
-        <td>
-          <div class="strat-cell">
-            <div class="strat-row">
-              <label class="switch"><input type="checkbox" ${a.enabled?'checked':''} onchange="toggleField(${a.id},'enabled',this.checked)"><span class="slider"></span></label>
-              <span>${a.enabled?'下单中':'已暂停'}</span>
-            </div>
-            <div class="strat-row">
-              <label class="switch"><input type="checkbox" ${a.visible?'checked':''} onchange="toggleField(${a.id},'visible',this.checked)"><span class="slider"></span></label>
-              <span class="sub" style="margin:0">${a.visible?'前台可见':'已隐藏'}</span>
-            </div>
+        </div>
+        <div class="card-master">
+          <button type="button" class="chip chip-master ${a.enabled?'is-on':'is-off'}" onclick="toggleField(${a.id},'enabled',${!a.enabled})" title="点击切换自动实盘下单">${a.enabled?'● 下单中':'○ 已暂停'}</button>
+        </div>
+        <div class="card-metrics mono">
+          <div class="metric">
+            <div class="metric-top"><span class="metric-lbl">当前权益</span></div>
+            <div class="metric-val">${fmtMoney(rt.effective_balance_usdt)} U</div>
+            <div class="metric-sub">可用 ${fmtMoney(rt.available_usdt)} · 在途 ${rt.ongoing_count||0}</div>
           </div>
-        </td>
-        <td>
-          <button type="button" class="ghost move-btn" onclick="moveAcc(${i},-1)" title="上移">↑</button>
-          <button type="button" class="ghost move-btn" onclick="moveAcc(${i},1)" title="下移">↓</button>
-          <button type="button" class="ghost" onclick="openEditModal(${i})">编辑</button>
-          <button type="button" class="danger" onclick="delAcc(${i})">删除</button>
-        </td>
-      </tr>`;
-  }).join('');
-}
-
-function renderSignals(rows){
-  const el = document.getElementById('sigList');
-  if(!rows.length){
-    el.innerHTML = '<div class="sub">暂无信号日志</div>';
-    return;
-  }
-  const idToName = {};
-  accountsCache.forEach(a => { idToName[a.id] = a.name; });
-  el.innerHTML = rows.map(s => {
-    const cls = s.action === 'PLACED' ? 'ok' : (s.action === 'FAIL' ? 'err' : (s.action === 'SKIP_GATE' ? 'warn' : 'muted'));
-    const accName = s.account_id ? (idToName[s.account_id] || ('#' + s.account_id)) : '全局';
-    return `<div class="sig-item mono">
-      <span style="color:rgba(209,250,229,.55)">${fmtTs(s.ts)}</span>
-      <span class="badge muted">${esc(accName)}</span>
-      <span class="badge muted">${esc(s.engine)}</span>
-      <strong>${esc(s.symbol)} ${s.horizon_m}m ${esc(s.direction)}</strong>
-      <span>score=${Number(s.score||0).toFixed(4)}</span>
-      <span class="badge ${cls}">${esc(s.action)}</span>
-      <span style="color:rgba(209,250,229,.65)">${esc(s.detail||'')}</span>
-    </div>`;
+          <div class="metric">
+            <div class="metric-top"><span class="metric-lbl">单笔仓位</span>${szTagHtml}</div>
+            <div class="metric-val">${stakeDisplay}</div>
+            <div class="metric-sub">初始 ${fmtMoney(a.initial_balance)} U</div>
+          </div>
+          <div class="metric">
+            <div class="metric-top"><span class="metric-lbl">累计盈亏</span></div>
+            <div class="metric-val" style="color:${pnlCls}">${pnl>=0?'+':''}${fmtMoney(pnl)} U</div>
+            <div class="metric-sub">${st.wins||0}胜 / ${st.losses||0}负</div>
+          </div>
+          <div class="metric">
+            <div class="metric-top"><span class="metric-lbl">实盘胜率</span></div>
+            <div class="metric-val">${Number(st.win_rate_pct||0).toFixed(1)}%</div>
+            <div class="metric-sub">${esc(stratTxt)}</div>
+          </div>
+        </div>
+        <div class="card-chips">
+          <button type="button" class="chip ${a.v7_enabled?'is-on':'is-off'}" onclick="toggleField(${a.id},'v7_enabled',${!a.v7_enabled})">${a.v7_enabled?'✓':'○'} V8</button>
+          <button type="button" class="chip ${a.shadow_1s_enabled?'is-on':'is-off'}" onclick="toggleField(${a.id},'shadow_1s_enabled',${!a.shadow_1s_enabled})">${a.shadow_1s_enabled?'✓':'○'} 1s V2</button>
+          <button type="button" class="chip ${a.visible?'is-on':'is-off'}" onclick="toggleField(${a.id},'visible',${!a.visible})">👁 ${a.visible?'前台':'隐藏'}</button>
+        </div>
+        <div class="card-actions">
+          <button type="button" class="btn-move" onclick="moveAcc(${i},-1)" title="上移">↑</button>
+          <button type="button" class="btn-move" onclick="moveAcc(${i},1)" title="下移">↓</button>
+          <button type="button" class="btn-edit" onclick="openEditModal(${i})">编辑</button>
+        </div>
+      </div>`;
   }).join('');
 }
 
 async function toggleField(id, field, val){
   try{
-    await api('/admin/api/accounts/toggle', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id, field, value:val})});
+    await api('/admin/api/accounts/toggle', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id, field, value:!!val})});
     await loadAll();
   }catch(e){ alert('切换失败：'+e.message); await loadAll(); }
 }
@@ -538,12 +645,14 @@ async function moveAcc(i, dir){
   }catch(e){ alert('排序失败：'+e.message); }
 }
 
-async function delAcc(i){
-  const a = accountsCache[i];
-  if(!a) return;
-  if(!confirm(`确认删除账户「${a.name}」？删除后将立即停止该账户下单（历史订单记录仍保留在数据库）。`)) return;
+async function delEditingAcc(){
+  if(!editingId) return;
+  const name = (editingMeta && editingMeta.name) || document.getElementById('m-name').value.trim() || ('#' + editingId);
+  if(!confirm(`确认删除账户「${name}」？删除后将立即停止该账户下单。`)) return;
+  if(!confirm(`二次确认：确定永久移除账户「${name}」的配置与凭证？（历史订单记录仍保留在数据库）`)) return;
   try{
-    await api('/admin/api/accounts/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id:a.id})});
+    await api('/admin/api/accounts/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id:editingId})});
+    closeModal();
     await loadAll();
   }catch(e){ alert('删除失败：'+e.message); }
 }
@@ -551,47 +660,99 @@ async function delAcc(i){
 function setCredStatus(msg, cls){
   const el = document.getElementById('credStatus');
   el.textContent = msg || '';
+  el.style.display = msg ? 'block' : 'none';
   el.className = 'ib-status' + (cls ? ' ' + cls : '');
 }
-
+function setSizingMode(val){
+  let v = val === 'safe_tiered_kelly' ? 'aggr_tiered_kelly' : (val || 'fixed');
+  if(v !== 'fixed' && v !== 'aggr_tiered_kelly' && v !== 'custom_pct') v = 'fixed';
+  curSizingMode = v;
+  document.querySelectorAll('#m-sizing-group .seg-btn').forEach(btn => {
+    const active = btn.getAttribute('data-sz') === v;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+}
+function selectSizingMode(val){
+  setSizingMode(val);
+  syncSizingFields();
+}
+function syncSwitchPills(){
+  document.querySelectorAll('#editModal .toggle-pill').forEach(pill => {
+    const inp = pill.querySelector('input[type="checkbox"]');
+    const st = pill.querySelector('.toggle-state');
+    if(!inp) return;
+    const on = !!inp.checked;
+    pill.classList.toggle('is-on', on);
+    pill.classList.toggle('is-off', !on);
+    if(st) st.textContent = on ? st.getAttribute('data-on') : st.getAttribute('data-off');
+  });
+}
+function setCredDrawer(open){
+  document.getElementById('credBody').style.display = open ? 'flex' : 'none';
+  document.getElementById('btnCredToggle').textContent = open ? '收起 ▴' : '展开更新 ▾';
+}
+function toggleCredDrawer(){
+  const body = document.getElementById('credBody');
+  setCredDrawer(body.style.display === 'none');
+}
 function syncSizingFields(){
-  const m = document.getElementById('m-sizing-mode').value || 'fixed';
-  document.getElementById('m-stake-wrap').style.display = m === 'fixed' ? 'block' : 'none';
-  document.getElementById('m-pct-wrap').style.display = m === 'custom_pct' ? 'block' : 'none';
-  const desc = {
-    fixed: '按固定金额下单，自动按品种上限削顶（BTC≤250U / ETH≤125U）。',
-    aggr_tiered_kelly: '自动复利：0~250U 7.5% / 250~1000U 4.5% / 1000U+ 3.2% · A+ 1.25× / 普通 0.95× · 18% 回撤软刹车。',
-    custom_pct: '按事件合约净值 E 的自定义百分比下单，自动削顶与现金兜底。',
-  };
-  document.getElementById('m-sizing-desc').textContent = desc[m] || '';
+  const m = curSizingMode || 'fixed';
+  document.getElementById('m-stake-wrap').style.display = m === 'fixed' ? 'flex' : 'none';
+  document.getElementById('m-pct-wrap').style.display = m === 'custom_pct' ? 'flex' : 'none';
+  const desc = document.getElementById('m-sizing-desc');
+  desc.style.display = m === 'aggr_tiered_kelly' ? 'block' : 'none';
+  if(m === 'aggr_tiered_kelly'){
+    const eTxt = (editingSizingCtx && editingSizingCtx.E >= 0) ? `事件净值 E=${fmtMoney(editingSizingCtx.E)}U 阶梯复利 · ` : '0~250U 7.5% / 250~1000U 4.5% / 1000U+ 3.2% · ';
+    desc.textContent = eTxt + 'A+强信号 1.25× / 普通 0.95× · 18% 回撤软刹车';
+  }
+  const prev = document.getElementById('m-sizing-preview');
+  if(editingSizingCtx && editingSizingCtx.E >= 0){
+    const E = editingSizingCtx.E;
+    const brk = (m === 'aggr_tiered_kelly' && editingSizingCtx.dd_brake != null) ? editingSizingCtx.dd_brake : 1.0;
+    if(m === 'aggr_tiered_kelly'){
+      prev.textContent = `预计每单：BTC ${calcKellyRange(E, brk, 250)} / ETH ${calcKellyRange(E, brk, 125)}${brk < 0.999 ? ` · 刹车${(brk*100).toFixed(0)}%` : ''}`;
+    } else {
+      const raw = m === 'fixed' ? (parseFloat(document.getElementById('m-stake').value) || 5) : (E * ((parseFloat(document.getElementById('m-order-pct').value) || 3.0) / 100));
+      prev.textContent = `预计每单：BTC ${Math.max(5, Math.min(250, Math.floor(raw+0.5)))}U / ETH ${Math.max(5, Math.min(125, Math.floor(raw+0.5)))}U`;
+    }
+  } else {
+    if(m === 'fixed'){
+      const sv = parseFloat(document.getElementById('m-stake').value) || 5;
+      prev.textContent = `预计每单：BTC ${Math.max(5, Math.min(250, Math.round(sv)))}U / ETH ${Math.max(5, Math.min(125, Math.round(sv)))}U`;
+    } else {
+      prev.textContent = '预计每单：按实时净值自动削顶';
+    }
+  }
 }
 
 function openAddModal(){
   editingId = null;
   origCredsSnapshot = null;
-  document.getElementById('modalTitle').textContent = '新增实盘账户';
+  editingMeta = null;
+  editingSizingCtx = null;
+  document.getElementById('modalTitle').textContent = '新增事件合约账户';
   document.getElementById('m-name').value = '';
-  document.getElementById('m-slug').value = '';
+  document.getElementById('m-notes').value = '';
   document.getElementById('m-raw-capture').value = '';
   document.getElementById('m-xtoken').value = '';
   document.getElementById('m-bncuuid').value = '';
-  document.getElementById('m-cred-hint').textContent = '';
+  const sumEl = document.getElementById('m-cred-summary');
+  sumEl.className = 'cred-summary warn';
+  sumEl.innerHTML = '<span class="dot warn"></span><span>请填写币安事件合约凭证</span>';
+  setCredDrawer(true);
   document.getElementById('m-init').value = '';
-  document.getElementById('m-sizing-mode').value = 'fixed';
+  setSizingMode('aggr_tiered_kelly');
   document.getElementById('m-stake').value = '5';
   document.getElementById('m-order-pct').value = '3.0';
   syncSizingFields();
   document.getElementById('m-v7-on').checked = true;
-  document.getElementById('m-h10').checked = true;
-  document.getElementById('m-h30').checked = true;
-  document.getElementById('m-h60').checked = true;
-  document.getElementById('m-v7-cd').value = '120';
   document.getElementById('m-1s-on').checked = true;
-  document.getElementById('m-1s-cd').value = '180';
   document.getElementById('m-enabled').checked = true;
   document.getElementById('m-visible').checked = true;
-  document.getElementById('m-notes').value = '';
+  syncSwitchPills();
   document.getElementById('btnResetStart').style.display = 'none';
+  document.getElementById('btnDeleteAcc').style.display = 'none';
   setCredStatus('', '');
   document.getElementById('editMask').style.display = 'block';
   document.getElementById('editModal').style.display = 'flex';
@@ -602,34 +763,53 @@ function openEditModal(i){
   if(!a) return;
   editingId = a.id;
   const creds = a.creds && typeof a.creds === 'object' ? a.creds : {};
+  const rt = a.runtime || {};
+  const cs = a.creds_summary || {};
   const rawJson = Object.keys(creds).length ? JSON.stringify(creds, null, 2) : '';
   const xtok = String(creds.x_token || '');
   const uid = String(creds.bnc_uuid || '');
   origCredsSnapshot = { rawJson, xtok, uid };
-  document.getElementById('modalTitle').textContent = `编辑账户：${a.name}`;
+  editingMeta = {
+    name: a.name || '',
+    slug: a.slug || '',
+    v7_horizons: a.v7_horizons || [10,30,60],
+    v7_cooldown_sec: a.v7_cooldown_sec ?? 120,
+    shadow_1s_cooldown_sec: a.shadow_1s_cooldown_sec ?? 180,
+  };
+  document.getElementById('modalTitle').textContent = `编辑事件合约账户：${a.name}`;
   document.getElementById('m-name').value = a.name || '';
-  document.getElementById('m-slug').value = a.slug || '';
+  document.getElementById('m-notes').value = a.notes || '';
   document.getElementById('m-raw-capture').value = rawJson;
   document.getElementById('m-xtoken').value = xtok;
   document.getElementById('m-bncuuid').value = uid;
-  document.getElementById('m-cred-hint').textContent = xtok ? '已载入当前保存凭证（可直接查看、复制或修改）' : '尚未配置凭证';
+  const sumEl = document.getElementById('m-cred-summary');
+  const credReady = !!(cs.has_token && rt.auth_ok);
+  const maskStr = cs.token_mask ? ` (${esc(cs.token_mask)})` : '';
+  if(credReady){
+    sumEl.className = 'cred-summary ok';
+    sumEl.innerHTML = `<span class="dot"></span><span>币安凭证已就绪${maskStr}</span>`;
+  } else if(cs.has_token){
+    sumEl.className = 'cred-summary err';
+    sumEl.innerHTML = `<span class="dot off"></span><span>币安凭证异常${maskStr}</span>`;
+  } else {
+    sumEl.className = 'cred-summary warn';
+    sumEl.innerHTML = '<span class="dot warn"></span><span>尚未配置币安凭证</span>';
+  }
+  setCredDrawer(!credReady);
+  const szInfo = rt.sizing_info || null;
+  editingSizingCtx = szInfo ? { E: Number(szInfo.equity_base || 0), dd_brake: Number(szInfo.dd_brake != null ? szInfo.dd_brake : 1.0) } : null;
   document.getElementById('m-init').value = a.initial_balance ?? 0;
-  document.getElementById('m-sizing-mode').value = (a.sizing_mode === 'safe_tiered_kelly' ? 'aggr_tiered_kelly' : (a.sizing_mode || 'fixed'));
+  setSizingMode(a.sizing_mode || 'fixed');
   document.getElementById('m-stake').value = a.order_amount ?? 5;
   document.getElementById('m-order-pct').value = a.order_pct ?? 3.0;
   syncSizingFields();
   document.getElementById('m-v7-on').checked = !!a.v7_enabled;
-  const hs = a.v7_horizons || [10,30,60];
-  document.getElementById('m-h10').checked = hs.includes(10);
-  document.getElementById('m-h30').checked = hs.includes(30);
-  document.getElementById('m-h60').checked = hs.includes(60);
-  document.getElementById('m-v7-cd').value = a.v7_cooldown_sec ?? 120;
   document.getElementById('m-1s-on').checked = !!a.shadow_1s_enabled;
-  document.getElementById('m-1s-cd').value = a.shadow_1s_cooldown_sec ?? 180;
   document.getElementById('m-enabled').checked = !!a.enabled;
   document.getElementById('m-visible').checked = !!a.visible;
-  document.getElementById('m-notes').value = a.notes || '';
-  document.getElementById('btnResetStart').style.display = 'inline-block';
+  syncSwitchPills();
+  document.getElementById('btnResetStart').style.display = 'inline-flex';
+  document.getElementById('btnDeleteAcc').style.display = 'inline-flex';
   setCredStatus('', '');
   document.getElementById('editMask').style.display = 'block';
   document.getElementById('editModal').style.display = 'flex';
@@ -638,6 +818,8 @@ function openEditModal(i){
 function closeModal(){
   editingId = null;
   origCredsSnapshot = null;
+  editingMeta = null;
+  editingSizingCtx = null;
   document.getElementById('editMask').style.display = 'none';
   document.getElementById('editModal').style.display = 'none';
 }
@@ -686,12 +868,7 @@ async function testCreds(fillInit){
     if(editingId) body.account_id = editingId;
     const j = await api('/admin/api/test-creds', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
     setCredStatus(`校验通过！当前权益 ${j.effective_balance_usdt} USDT（可用 ${j.available_usdt} U，进行中 ${j.ongoing_count}/${j.max_open_orders}）`, 'is-ok');
-    if(fillInit){
-      const initEl = document.getElementById('m-init');
-      if(!initEl.value || Number(initEl.value) <= 0 || fillInit === true){
-        initEl.value = j.effective_balance_usdt;
-      }
-    }
+    if(fillInit) document.getElementById('m-init').value = j.effective_balance_usdt;
   }catch(e){
     setCredStatus('校验失败：' + e.message, 'is-err');
   }finally{
@@ -701,25 +878,22 @@ async function testCreds(fillInit){
 
 async function saveAccount(){
   const btn = document.getElementById('btnSave');
-  const horizons = [];
-  if(document.getElementById('m-h10').checked) horizons.push(10);
-  if(document.getElementById('m-h30').checked) horizons.push(30);
-  if(document.getElementById('m-h60').checked) horizons.push(60);
+  const meta = editingMeta || {};
   const body = {
     id: editingId,
     name: document.getElementById('m-name').value.trim(),
-    slug: document.getElementById('m-slug').value.trim(),
+    slug: meta.slug || '',
     creds: collectCredsPayload(),
     initial_balance: parseFloat(document.getElementById('m-init').value) || 0,
-    sizing_mode: document.getElementById('m-sizing-mode').value || 'fixed',
+    sizing_mode: curSizingMode || 'fixed',
     order_amount: parseFloat(document.getElementById('m-stake').value) || 5,
     order_pct: parseFloat(document.getElementById('m-order-pct').value) || 3.0,
     v7_enabled: document.getElementById('m-v7-on').checked,
-    v7_horizons: horizons.length ? horizons : [10, 30, 60],
-    v7_cooldown_sec: parseInt(document.getElementById('m-v7-cd').value, 10) || 120,
+    v7_horizons: meta.v7_horizons || [10,30,60],
+    v7_cooldown_sec: meta.v7_cooldown_sec ?? 120,
     shadow_1s_enabled: document.getElementById('m-1s-on').checked,
     shadow_1s_unlock_balance: 0,
-    shadow_1s_cooldown_sec: parseInt(document.getElementById('m-1s-cd').value, 10) || 180,
+    shadow_1s_cooldown_sec: meta.shadow_1s_cooldown_sec ?? 180,
     enabled: document.getElementById('m-enabled').checked,
     visible: document.getElementById('m-visible').checked,
     notes: document.getElementById('m-notes').value.trim(),

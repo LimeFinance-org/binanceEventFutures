@@ -1006,45 +1006,53 @@ class MultiAccountHub:
             else:
                 sig_str = f"信号强度 <code>{'+' if score >= 0 else ''}{score:.2f}</code>"
 
-            acc_tags = " · ".join(
-                f"<b>{html_lib.escape(rt.name)}</b> ({float(r.get('order_amount') or 5.0):.0f}U)"
-                for rt, r in placed_items
-            )
-
             lines = [
-                f"{dir_icon} <b>[{short_eng}] 实盘新单 · {html_lib.escape(symbol)} {dir_cn}</b>",
+                f"{dir_icon} <b>[{short_eng}] 实盘信号 · {html_lib.escape(symbol)} {dir_cn}</b>",
                 f"📌 引擎：<code>{eng_name}</code> · <b>{int(horizon_m)}m</b>（赔率 {payout_pct}%）",
                 f"🕒 开仓：<code>{open_str}</code> → 结算 <code>{exp_hm}</code>",
                 f"💲 锁仓指数价：<code>{px_str}</code> · {sig_str}",
-                f"⚡ 成交账户：{acc_tags}",
                 "",
-                "🏆 <b>实盘战绩（上一单 &amp; 累计）</b>",
+                "🎯 <b>信号准确率统计</b>",
             ]
 
-            for rt, _ in placed_items:
-                deployed_at = float(rt.acc.get("deployed_at_ts") or 0.0)
-                settled = self.store.get_settled_orders(rt.account_id, min_open_ts=deployed_at, limit=1000)
-                name_esc = html_lib.escape(rt.name)
-                if not settled:
-                    lines.append(f"• <b>{name_esc}</b>：暂无已结算订单")
-                    continue
-                total = len(settled)
-                wins = sum(1 for x in settled if str(x.get("result") or "").upper() == "ITM")
+            sig_events = self.store.get_settled_signal_events(limit=2000)
+            if not sig_events:
+                lines.append("• 暂无已结算信号")
+            else:
+                last_s = sig_events[0]
+                l_tag = "✅" if last_s["won"] else "❌"
+                l_eng = "V8" if last_s["source"] == "bot_v7" else "1s V2"
+                l_sym = str(last_s["symbol"]).replace("USDT", "")
+                l_dir = "多" if last_s["direction"] == "LONG" else "空"
+                l_hor = int(last_s["horizon_m"])
+                if last_s.get("open_price") and last_s.get("close_price"):
+                    l_px = f"（<code>{last_s['open_price']:,.2f}</code> → <code>{last_s['close_price']:,.2f}</code>）"
+                else:
+                    l_px = ""
+                lines.append(f"• 上一信号：{l_tag} [{l_eng}] {l_sym}{l_dir} {l_hor}m{l_px}")
+
+                total = len(sig_events)
+                wins = sum(1 for x in sig_events if x["won"])
                 losses = total - wins
-                cum_pnl = sum(float(x.get("pnl") or 0.0) for x in settled)
                 wr = (wins / total * 100.0) if total > 0 else 0.0
-                last_o = settled[0]
-                l_win = str(last_o.get("result") or "").upper() == "ITM"
-                l_pnl = float(last_o.get("pnl") or 0.0)
-                l_sym = str(last_o.get("symbol") or "").replace("USDT", "")
-                l_dir = "多" if str(last_o.get("direction") or "").upper() == "LONG" else "空"
-                l_tag = "✅" if l_win else "❌"
-                l_pnl_s = f"{'+' if l_pnl >= 0 else ''}{l_pnl:.2f}U"
-                c_pnl_s = f"{'+' if cum_pnl >= 0 else ''}{cum_pnl:.2f}U"
+                recent20 = sig_events[:20]
+                r20_w = sum(1 for x in recent20 if x["won"])
+                r20_wr = (r20_w / len(recent20) * 100.0) if recent20 else 0.0
                 lines.append(
-                    f"• <b>{name_esc}</b>：上单 {l_tag} {l_sym}{l_dir} <code>{l_pnl_s}</code>"
-                    f"｜累计 <b>{wr:.1f}%</b>（{wins}胜/{losses}负）<code>{c_pnl_s}</code>"
+                    f"• 综合胜率：<b>{wr:.1f}%</b>（{wins}胜 / {losses}负）｜近{len(recent20)}单 <b>{r20_wr:.1f}%</b>"
                 )
+
+                v7_ev = [x for x in sig_events if x["source"] == "bot_v7"]
+                s1_ev = [x for x in sig_events if x["source"] == "bot_1s"]
+                parts = []
+                if v7_ev:
+                    v7_w = sum(1 for x in v7_ev if x["won"])
+                    parts.append(f"V8 <b>{v7_w / len(v7_ev) * 100.0:.1f}%</b>（{v7_w}/{len(v7_ev)}）")
+                if s1_ev:
+                    s1_w = sum(1 for x in s1_ev if x["won"])
+                    parts.append(f"1s V2 <b>{s1_w / len(s1_ev) * 100.0:.1f}%</b>（{s1_w}/{len(s1_ev)}）")
+                if parts:
+                    lines.append("• 分引擎：" + " ｜ ".join(parts))
 
             lines.append("")
             lines.append('🔗 <a href="https://www.limefinance.org/live">查看 LimeFinance 实盘监控面板</a>')
