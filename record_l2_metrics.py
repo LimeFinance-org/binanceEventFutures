@@ -22,6 +22,7 @@ import pandas as pd
 
 SYMBOLS = ("BTCUSDT", "ETHUSDT")
 DEPTH_BANDS = (("02", 0.002), ("10", 0.010), ("20", 0.020), ("30", 0.030), ("40", 0.040), ("50", 0.050))
+BYB_EXTRA_NEAR_BANDS = (("005", 0.0005), ("010", 0.0010))
 FAPI_REST = "https://fapi.binance.com"
 SPOT_REST = "https://api.binance.com"
 DAPI_REST = "https://dapi.binance.com"
@@ -33,7 +34,7 @@ def utc_str(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def compute_12_depth_levels(bids: list, asks: list) -> dict[str, float]:
+def compute_12_depth_levels(bids: list, asks: list, include_near: bool = False) -> dict[str, float]:
     out: dict[str, float] = {}
     if not bids or not asks:
         return out
@@ -51,7 +52,11 @@ def compute_12_depth_levels(bids: list, asks: list) -> dict[str, float]:
         an = ap * aq
         out["mid"] = float(mid)
         out["spread_bps"] = float((ap[0] - bp[0]) / mid * 10000.0)
-        for tag, pct in DEPTH_BANDS:
+        b_span = max(0.0, (mid - float(bp[-1])) / mid * 10000.0)
+        a_span = max(0.0, (float(ap[-1]) - mid) / mid * 10000.0)
+        out["ob_span_bps"] = float(min(b_span, a_span))
+        bands = (BYB_EXTRA_NEAR_BANDS + DEPTH_BANDS) if include_near else DEPTH_BANDS
+        for tag, pct in bands:
             out[f"dep_bid{tag}"] = float(bn[bp >= mid * (1.0 - pct)].sum())
             out[f"dep_ask{tag}"] = float(an[ap <= mid * (1.0 + pct)].sum())
     except Exception:
@@ -283,9 +288,129 @@ async def fetch_json(session: aiohttp.ClientSession, url: str, timeout_s: float 
     return None
 
 
+def _extract_bybit_kline_pair(rows: list | None, cur_min: int) -> tuple[list | None, list | None]:
+    """
+    Bybit V5 klines are returned newest-first (`list[0]` = current candle, `list[1]` = previous completed candle).
+    Match explicitly by UTC minute start_ms with safe chronological fallback so clock skew never mixes bars.
+    Returns `(prev_completed_row, cur_open_row)`.
+    """
+    if not isinstance(rows, list) or not rows:
+        return None, None
+    parsed: list[tuple[int, list]] = []
+    for r in rows:
+        if isinstance(r, list) and len(r) >= 5:
+            try:
+                parsed.append((int(r[0]), r))
+            except Exception:
+                continue
+    if not parsed:
+        return None, None
+    parsed.sort(key=lambda x: x[0])
+    cur_ms = cur_min * 60000
+    prev_ms = (cur_min - 1) * 60000
+    by_ts = {ts: r for ts, r in parsed}
+    k_prev = by_ts.get(prev_ms)
+    k_cur = by_ts.get(cur_ms)
+    if k_cur is None and parsed[-1][0] >= cur_ms - 60000:
+        k_cur = parsed[-1][1]
+    if k_prev is None:
+        older = [r for ts, r in parsed if ts < (int(k_cur[0]) if k_cur is not None else cur_ms)]
+        k_prev = older[-1] if older else (parsed[-2][1] if len(parsed) >= 2 else parsed[0][1])
+    return k_prev, k_cur
+
+
+def compute_bybit_delivery_basis(
+    lin_rows: list[dict] | None,
+    inv_rows: list[dict] | None,
+    now_ts: float,
+) -> dict[str, float]:
+    """
+    Extract Bybit BTC/ETH quarterly (Q1/Q2) delivery futures basis relative to Bybit official indexPrice:
+      - Linear USDT delivery (`BTCUSDT-26MAR27`, `BTCUSDT-25JUN27`, ...): `{a}_byb_q{1,2}_{basis,ann_basis,dte_d}`
+      - Inverse COIN-M delivery (`BTCUSDH27`, `BTCUSDM27`, ...): `{a}_byb_inv_q{1,2}_{basis,ann_basis,dte_d}`
+    """
+    out: dict[str, float] = {}
+    for a in ("btc", "eth"):
+        for pfx in ("byb", "byb_inv"):
+            for q in ("q1", "q2"):
+                for k in ("basis", "ann_basis", "dte_d"):
+                    out[f"{a}_{pfx}_{q}_{k}"] = np.nan
+
+    q_months = ("MAR", "JUN", "SEP", "DEC")
+    if isinstance(lin_rows, list):
+        for coin, a in (("BTC", "btc"), ("ETH", "eth")):
+            q_cands: list[tuple[float, float, float]] = []
+            all_cands: list[tuple[float, float, float]] = []
+            for r in lin_rows:
+                if not isinstance(r, dict):
+                    continue
+                sym = str(r.get("symbol", "")).upper()
+                if not (sym.startswith(f"{coin}USDT-") or sym.startswith(f"{coin}-")):
+                    continue
+                try:
+                    deliv_ms = int(r.get("deliveryTime") or 0)
+                    mk = float(r.get("markPrice") or 0.0)
+                    ix = float(r.get("indexPrice") or 0.0)
+                except Exception:
+                    continue
+                if deliv_ms <= 0 or mk <= 0.0 or ix <= 0.0:
+                    continue
+                exp_ts = deliv_ms / 1000.0
+                if (exp_ts - now_ts) <= 3600.0:
+                    continue
+                item = (exp_ts, mk, ix)
+                all_cands.append(item)
+                if any(m in sym for m in q_months):
+                    q_cands.append(item)
+            chosen = sorted(q_cands, key=lambda t: t[0])
+            if len(chosen) < 2:
+                chosen = sorted(all_cands, key=lambda t: t[0])
+            for q_idx, q_tag in ((0, "q1"), (1, "q2")):
+                if len(chosen) > q_idx:
+                    exp_ts, mk, ix = chosen[q_idx]
+                    dte_d = max(1.0 / 24.0, (exp_ts - now_ts) / 86400.0)
+                    basis = (mk / ix) - 1.0
+                    out[f"{a}_byb_{q_tag}_basis"] = basis
+                    out[f"{a}_byb_{q_tag}_ann_basis"] = basis * (365.0 / dte_d)
+                    out[f"{a}_byb_{q_tag}_dte_d"] = dte_d
+
+    if isinstance(inv_rows, list):
+        for coin, a in (("BTCUSD", "btc"), ("ETHUSD", "eth")):
+            inv_cands: list[tuple[float, float, float]] = []
+            for r in inv_rows:
+                if not isinstance(r, dict):
+                    continue
+                sym = str(r.get("symbol", "")).upper()
+                if not sym.startswith(coin) or sym == coin:
+                    continue
+                try:
+                    deliv_ms = int(r.get("deliveryTime") or 0)
+                    mk = float(r.get("markPrice") or 0.0)
+                    ix = float(r.get("indexPrice") or 0.0)
+                except Exception:
+                    continue
+                if deliv_ms <= 0 or mk <= 0.0 or ix <= 0.0:
+                    continue
+                exp_ts = deliv_ms / 1000.0
+                if (exp_ts - now_ts) <= 3600.0:
+                    continue
+                inv_cands.append((exp_ts, mk, ix))
+            inv_cands.sort(key=lambda t: t[0])
+            for q_idx, q_tag in ((0, "q1"), (1, "q2")):
+                if len(inv_cands) > q_idx:
+                    exp_ts, mk, ix = inv_cands[q_idx]
+                    dte_d = max(1.0 / 24.0, (exp_ts - now_ts) / 86400.0)
+                    basis = (mk / ix) - 1.0
+                    out[f"{a}_byb_inv_{q_tag}_basis"] = basis
+                    out[f"{a}_byb_inv_{q_tag}_ann_basis"] = basis * (365.0 / dte_d)
+                    out[f"{a}_byb_inv_{q_tag}_dte_d"] = dte_d
+    return out
+
+
 async def sample_symbol_minute(
     session: aiohttp.ClientSession,
     sym: str,
+    cur_min: int,
     last_metrics: dict[str, dict[str, float]],
     fetch_metrics: bool,
 ) -> dict[str, float]:
@@ -296,6 +421,11 @@ async def sample_symbol_minute(
         fetch_json(session, f"{FAPI_REST}/fapi/v1/indexPriceKlines?pair={sym}&interval=1m&limit=2"),
         fetch_json(session, f"{FAPI_REST}/fapi/v1/klines?symbol={sym}&interval=1m&limit=2"),
         fetch_json(session, f"{SPOT_REST}/api/v3/klines?symbol={sym}&interval=1m&limit=2"),
+        # Bybit V5 official 1m index/mark/linear klines (float64) + 500-level linear depth snapshot
+        fetch_json(session, f"{BYBIT_REST}/v5/market/index-price-kline?category=linear&symbol={sym}&interval=1&limit=3"),
+        fetch_json(session, f"{BYBIT_REST}/v5/market/mark-price-kline?category=linear&symbol={sym}&interval=1&limit=3"),
+        fetch_json(session, f"{BYBIT_REST}/v5/market/kline?category=linear&symbol={sym}&interval=1&limit=3"),
+        fetch_json(session, f"{BYBIT_REST}/v5/market/orderbook?category=linear&symbol={sym}&limit=500", timeout_s=7.0),
     ]
     if fetch_metrics:
         tasks.extend([
@@ -304,6 +434,7 @@ async def sample_symbol_minute(
             fetch_json(session, f"{FAPI_REST}/futures/data/topLongShortPositionRatio?symbol={sym}&period=5m&limit=1"),
             fetch_json(session, f"{FAPI_REST}/futures/data/globalLongShortAccountRatio?symbol={sym}&period=5m&limit=1"),
             fetch_json(session, f"{FAPI_REST}/futures/data/takerlongshortRatio?symbol={sym}&period=5m&limit=1"),
+            fetch_json(session, f"{BYBIT_REST}/v5/market/account-ratio?category=linear&symbol={sym}&period=5min&limit=1"),
         ])
     res = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -312,7 +443,8 @@ async def sample_symbol_minute(
     if depth_js:
         d12 = compute_12_depth_levels(depth_js.get("bids") or [], depth_js.get("asks") or [])
         for k, v in d12.items():
-            row[f"{a}_{k}"] = v
+            if k != "ob_span_bps":
+                row[f"{a}_{k}"] = v
 
     prem_js = res[1] if isinstance(res[1], dict) else None
     if prem_js:
@@ -346,17 +478,79 @@ async def sample_symbol_minute(
         row[f"{a}_spot_prev_qv"] = float(k0[7])
         row[f"{a}_spot_prev_tbqv"] = float(k0[10])
 
-    if fetch_metrics and len(res) >= 10:
+    # Bybit V5 1m official index-price-kline (float64)
+    byb_ix_js = res[5] if isinstance(res[5], dict) else None
+    if byb_ix_js:
+        kp, kc = _extract_bybit_kline_pair((byb_ix_js.get("result") or {}).get("list"), cur_min)
+        if kp is not None:
+            row[f"{a}_byb_idx_prev_open"] = float(kp[1])
+            row[f"{a}_byb_idx_prev_high"] = float(kp[2])
+            row[f"{a}_byb_idx_prev_low"] = float(kp[3])
+            row[f"{a}_byb_idx_prev_close"] = float(kp[4])
+        if kc is not None:
+            row[f"{a}_byb_idx_cur_open"] = float(kc[1])
+
+    # Bybit V5 1m official mark-price-kline (float64)
+    byb_mk_js = res[6] if isinstance(res[6], dict) else None
+    if byb_mk_js:
+        kp, kc = _extract_bybit_kline_pair((byb_mk_js.get("result") or {}).get("list"), cur_min)
+        if kp is not None:
+            row[f"{a}_byb_mark_prev_open"] = float(kp[1])
+            row[f"{a}_byb_mark_prev_high"] = float(kp[2])
+            row[f"{a}_byb_mark_prev_low"] = float(kp[3])
+            row[f"{a}_byb_mark_prev_close"] = float(kp[4])
+        if kc is not None:
+            row[f"{a}_byb_mark_cur_open"] = float(kc[1])
+
+    # Bybit V5 1m linear perp kline (OHLC + base vol + USDT turnover, float64)
+    byb_kl_js = res[7] if isinstance(res[7], dict) else None
+    if byb_kl_js:
+        kp, kc = _extract_bybit_kline_pair((byb_kl_js.get("result") or {}).get("list"), cur_min)
+        if kp is not None:
+            row[f"{a}_byb_fut_prev_open"] = float(kp[1])
+            row[f"{a}_byb_fut_prev_high"] = float(kp[2])
+            row[f"{a}_byb_fut_prev_low"] = float(kp[3])
+            row[f"{a}_byb_fut_prev_close"] = float(kp[4])
+            if len(kp) >= 7:
+                row[f"{a}_byb_fut_prev_vol"] = float(kp[5])
+                row[f"{a}_byb_fut_prev_qv"] = float(kp[6])
+        if kc is not None:
+            row[f"{a}_byb_fut_cur_open"] = float(kc[1])
+
+    # Bybit V5 linear 500-level depth snapshot (±0.05%/0.10% + full ±0.2%~±5% 12-level depth)
+    byb_ob_js = res[8] if isinstance(res[8], dict) else None
+    if byb_ob_js:
+        ob_res = byb_ob_js.get("result") or {}
+        bd = compute_12_depth_levels(ob_res.get("b") or [], ob_res.get("a") or [], include_near=True)
+        for k, v in bd.items():
+            if k == "ob_span_bps":
+                row[f"{a}_byb_ob500_span_bps"] = v
+            elif k in ("mid", "spread_bps"):
+                row[f"{a}_byb_dep_{k}"] = v
+            else:
+                row[f"{a}_byb_{k}"] = v
+
+    if fetch_metrics and len(res) >= 15:
         m = last_metrics.setdefault(sym, {})
-        oi_js = res[5] if isinstance(res[5], dict) else None
+        oi_js = res[9] if isinstance(res[9], dict) else None
         if oi_js and "openInterest" in oi_js:
             m["met_oi"] = float(oi_js["openInterest"])
-        for idx_r, key in ((6, "met_top_acct_ls"), (7, "met_top_pos_ls"), (8, "met_global_ls"), (9, "met_taker_ls")):
+        for idx_r, key in ((10, "met_top_acct_ls"), (11, "met_top_pos_ls"), (12, "met_global_ls"), (13, "met_taker_ls")):
             lst = res[idx_r] if isinstance(res[idx_r], list) and len(res[idx_r]) > 0 else None
             if lst and isinstance(lst[0], dict):
                 val = lst[0].get("longShortRatio") or lst[0].get("buySellRatio")
                 if val is not None:
                     m[key] = float(val)
+        byb_ar_js = res[14] if isinstance(res[14], dict) else None
+        if byb_ar_js:
+            ar_lst = ((byb_ar_js.get("result") or {}).get("list")) or []
+            if ar_lst and isinstance(ar_lst[0], dict):
+                br = float(ar_lst[0].get("buyRatio") or np.nan)
+                sr = float(ar_lst[0].get("sellRatio") or np.nan)
+                if np.isfinite(br) and np.isfinite(sr):
+                    m["byb_buy_ratio"] = br
+                    m["byb_sell_ratio"] = sr
+                    m["byb_acct_ls"] = (br / sr) if sr > 0.0 else np.nan
 
     for k, v in last_metrics.get(sym, {}).items():
         row[f"{a}_{k}"] = v
@@ -491,16 +685,28 @@ def compute_bybit_options_iv_surface(
     return out
 
 
-async def sample_global_derivatives(session: aiohttp.ClientSession, now_ts: float) -> dict[str, float]:
-    """Fetch COIN-M term-structure basis + Binance Options IV + Bybit V5 Options IV surface in parallel."""
-    dapi_res, eapi_mark, eapi_ticker, byb_btc, byb_eth = await asyncio.gather(
+async def sample_global_derivatives(
+    session: aiohttp.ClientSession,
+    now_ts: float,
+    last_global_5m: dict[str, float],
+    fetch_5m: bool,
+) -> dict[str, float]:
+    """Fetch COIN-M basis + Binance/Bybit Options IV (1m) + Bybit delivery term-structure basis (5m)."""
+    coros = [
         fetch_json(session, f"{DAPI_REST}/dapi/v1/premiumIndex", timeout_s=7.0),
         fetch_json(session, f"{EAPI_REST}/eapi/v1/mark", timeout_s=8.0),
         fetch_json(session, f"{EAPI_REST}/eapi/v1/ticker", timeout_s=8.0),
         fetch_json(session, f"{BYBIT_REST}/v5/market/tickers?category=option&baseCoin=BTC", timeout_s=8.0),
         fetch_json(session, f"{BYBIT_REST}/v5/market/tickers?category=option&baseCoin=ETH", timeout_s=8.0),
-        return_exceptions=True,
-    )
+    ]
+    if fetch_5m:
+        coros.extend([
+            fetch_json(session, f"{BYBIT_REST}/v5/market/tickers?category=linear", timeout_s=8.0),
+            fetch_json(session, f"{BYBIT_REST}/v5/market/tickers?category=inverse", timeout_s=8.0),
+        ])
+    res = await asyncio.gather(*coros, return_exceptions=True)
+    dapi_res, eapi_mark, eapi_ticker, byb_btc, byb_eth = res[:5]
+
     out: dict[str, float] = {}
     out.update(compute_coinm_term_structure(dapi_res if isinstance(dapi_res, list) else None, now_ts))
     out.update(
@@ -513,6 +719,15 @@ async def sample_global_derivatives(session: aiohttp.ClientSession, now_ts: floa
     byb_btc_list = ((byb_btc.get("result") or {}).get("list")) if isinstance(byb_btc, dict) else None
     byb_eth_list = ((byb_eth.get("result") or {}).get("list")) if isinstance(byb_eth, dict) else None
     out.update(compute_bybit_options_iv_surface(byb_btc_list, byb_eth_list, now_ts))
+
+    if fetch_5m and len(res) >= 7:
+        byb_lin_list = ((res[5].get("result") or {}).get("list")) if isinstance(res[5], dict) else None
+        byb_inv_list = ((res[6].get("result") or {}).get("list")) if isinstance(res[6], dict) else None
+        deliv = compute_bybit_delivery_basis(byb_lin_list, byb_inv_list, now_ts)
+        for k, v in deliv.items():
+            if np.isfinite(v) or k not in last_global_5m:
+                last_global_5m[k] = v
+    out.update(last_global_5m)
     return out
 
 
@@ -559,6 +774,7 @@ def flush_parquet(rows: list[dict], out_dir: Path) -> Path | None:
 async def run_recorder(out_dir: Path, flush_every_min: int = 5) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     last_metrics: dict[str, dict[str, float]] = {}
+    last_global_5m: dict[str, float] = {}
     buf: list[dict] = []
     last_min = -1
     did_first_flush = False
@@ -570,9 +786,9 @@ async def run_recorder(out_dir: Path, flush_every_min: int = 5) -> None:
     except (NotImplementedError, RuntimeError):
         pass
 
-    print(f"=== 1m L2 12-Level + 5m Metrics + COIN-M Basis + Options IV Recorder -> {out_dir} ===", flush=True)
+    print(f"=== 1m L2 12-Level + 5m Metrics + COIN-M Basis + Options IV + Bybit 1m/5m Recorder -> {out_dir} ===", flush=True)
 
-    connector = aiohttp.TCPConnector(limit=32, ttl_dns_cache=300)
+    connector = aiohttp.TCPConnector(limit=40, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as session:
         try:
             while not stop_event.is_set():
@@ -580,11 +796,11 @@ async def run_recorder(out_dir: Path, flush_every_min: int = 5) -> None:
                 cur_min = int(now // 60)
                 if cur_min > last_min and (now % 60.0) >= 0.4:
                     last_min = cur_min
-                    fetch_met = (cur_min % 5 == 0) or (len(last_metrics) < 2)
+                    fetch_met = (cur_min % 5 == 0) or (len(last_metrics) < 2) or (not last_global_5m)
                     r_btc, r_eth, r_glob = await asyncio.gather(
-                        sample_symbol_minute(session, "BTCUSDT", last_metrics, fetch_met),
-                        sample_symbol_minute(session, "ETHUSDT", last_metrics, fetch_met),
-                        sample_global_derivatives(session, now),
+                        sample_symbol_minute(session, "BTCUSDT", cur_min, last_metrics, fetch_met),
+                        sample_symbol_minute(session, "ETHUSDT", cur_min, last_metrics, fetch_met),
+                        sample_global_derivatives(session, now, last_global_5m, fetch_met),
                     )
                     rec: dict[str, float | int | str] = {
                         "ts_min": cur_min,
@@ -602,12 +818,11 @@ async def run_recorder(out_dir: Path, flush_every_min: int = 5) -> None:
                         if p:
                             print(
                                 f"[{utc_str(time.time())}] Flushed {p.name} ({p.stat().st_size/1024:.1f} KB) | "
-                                f"BTC_idx={rec.get('btc_live_idx', 0):.2f} bid10={rec.get('btc_dep_bid10', 0)/1e6:.1f}M "
-                                f"cmQ1={rec.get('btc_cm_q1_ann_basis', np.nan)*100:+.2f}% "
+                                f"BTC_idx={rec.get('btc_live_idx', 0):.2f} BybIdx={rec.get('btc_byb_idx_cur_open', np.nan):.2f} "
+                                f"bid10={rec.get('btc_dep_bid10', 0)/1e6:.1f}M BybLS={rec.get('btc_byb_acct_ls', np.nan):.2f} "
+                                f"BybQ1={rec.get('btc_byb_q1_ann_basis', np.nan)*100:+.2f}% "
                                 f"IV1={rec.get('btc_opt1_atm_iv', np.nan)*100:.1f}% "
-                                f"BybIV1={rec.get('btc_byb_opt1_atm_iv', np.nan)*100:.1f}% "
-                                f"RR25={rec.get('btc_opt1_rr25_skew', np.nan)*100:+.2f}% "
-                                f"BybRR25={rec.get('btc_byb_opt1_rr25_skew', np.nan)*100:+.2f}%",
+                                f"BybIV1={rec.get('btc_byb_opt1_atm_iv', np.nan)*100:.1f}%",
                                 flush=True,
                             )
                 next_wake = (int(time.time() // 60) + 1) * 60 + 0.45
