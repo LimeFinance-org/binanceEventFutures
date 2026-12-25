@@ -267,8 +267,7 @@ tr:hover td{background:rgba(52,211,153,.05)}
       <label class="field-label">仓位管理模式</label>
       <select id="m-sizing-mode" onchange="syncSizingFields()" style="width:100%;height:38px;padding:0 10px;border-radius:10px;border:1px solid rgba(52,211,153,.28);background:rgba(4,20,14,.8);color:#ecfdf5;font-size:13px">
         <option value="fixed">固定金额</option>
-        <option value="aggr_tiered_kelly">进取增强阶梯复利</option>
-        <option value="safe_tiered_kelly">稳健阶梯复利</option>
+        <option value="aggr_tiered_kelly">自动复利</option>
         <option value="custom_pct">自定义百分比</option>
       </select>
     </div>
@@ -469,7 +468,7 @@ function renderTable(){
         </td>
         <td class="mono">
           <div>初始 ${Number(a.initial_balance||0).toFixed(2)} U</div>
-          <div class="sub">每单 ${Number(rt.effective_order_amount ?? a.order_amount ?? 5).toFixed(0)} U${a.sizing_mode && a.sizing_mode !== 'fixed' ? ' · ' + ({aggr_tiered_kelly:'进取复利',safe_tiered_kelly:'稳健复利',custom_pct:(Number(a.order_pct||3).toFixed(1)+'%')}[a.sizing_mode]||'') : ''}</div>
+          <div class="sub">每单 ${Number(rt.effective_order_amount ?? a.order_amount ?? 5).toFixed(0)} U${a.sizing_mode && a.sizing_mode !== 'fixed' ? ' · ' + ({aggr_tiered_kelly:'自动复利',safe_tiered_kelly:'自动复利',custom_pct:(Number(a.order_pct||3).toFixed(1)+'%')}[a.sizing_mode]||'') : ''}</div>
         </td>
         <td class="mono">
           <div>${st.wins||0}胜/${st.losses||0}负 (${Number(st.win_rate_pct||0).toFixed(1)}%)</div>
@@ -570,8 +569,7 @@ function syncSizingFields(){
   document.getElementById('m-pct-wrap').style.display = m === 'custom_pct' ? 'block' : 'none';
   const desc = {
     fixed: '按固定金额下单，自动按品种上限削顶（BTC≤250U / ETH≤125U）。',
-    aggr_tiered_kelly: '分段 7.5%/4.5%/3.2% · A+ 信号 1.25× / 标准 0.95× · 18% 回撤软刹车。',
-    safe_tiered_kelly: '分段 6.0%/3.5%/2.5% · 18% 回撤软刹车 · 自动按品种上限削顶。',
+    aggr_tiered_kelly: '自动复利：0~250U 7.5% / 250~1000U 4.5% / 1000U+ 3.2% · A+ 1.25× / 普通 0.95× · 18% 回撤软刹车。',
     custom_pct: '按事件合约净值 E 的自定义百分比下单，自动削顶与现金兜底。',
   };
   document.getElementById('m-sizing-desc').textContent = desc[m] || '';
@@ -626,7 +624,7 @@ function openEditModal(i){
   document.getElementById('m-bncuuid').value = uid;
   document.getElementById('m-cred-hint').textContent = xtok ? '已载入当前保存凭证（可直接查看、复制或修改）' : '尚未配置凭证';
   document.getElementById('m-init').value = a.initial_balance ?? 0;
-  document.getElementById('m-sizing-mode').value = a.sizing_mode || 'fixed';
+  document.getElementById('m-sizing-mode').value = (a.sizing_mode === 'safe_tiered_kelly' ? 'aggr_tiered_kelly' : (a.sizing_mode || 'fixed'));
   document.getElementById('m-stake').value = a.order_amount ?? 5;
   document.getElementById('m-order-pct').value = a.order_pct ?? 3.0;
   syncSizingFields();

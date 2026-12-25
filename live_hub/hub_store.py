@@ -23,7 +23,14 @@ from hub_crypto import (
     slugify_name,
 )
 
-VALID_SIZING_MODES = ("fixed", "aggr_tiered_kelly", "safe_tiered_kelly", "custom_pct")
+VALID_SIZING_MODES = ("fixed", "aggr_tiered_kelly", "custom_pct")
+
+
+def normalize_sizing_mode(raw: Any) -> str:
+    m = str(raw or "fixed").strip()
+    if m == "safe_tiered_kelly":
+        return "aggr_tiered_kelly"
+    return m if m in VALID_SIZING_MODES else "fixed"
 
 
 def compute_event_drawdown_from_pnls(pnls_chrono: list[float]) -> tuple[float, float, float]:
@@ -80,14 +87,13 @@ def compute_event_sizing(
     """
     Adaptive dynamic compounding position sizing for Binance Event Contracts:
       - `fixed`: configured order_amount
-      - `aggr_tiered_kelly`: tiered Kelly (7.5%/4.5%/3.2%) * signal strength (1.25x A+ / 0.95x std) * dd_brake
-      - `safe_tiered_kelly`: tiered Kelly (6.0%/3.5%/2.5%) * dd_brake
+      - `aggr_tiered_kelly` (自动复利): tiered Kelly (7.5%/4.5%/3.2%) * signal strength (1.25x A+ / 0.95x std) * dd_brake
       - `custom_pct`: E * (order_pct / 100.0)
+    Legacy `safe_tiered_kelly` values are automatically normalized to `aggr_tiered_kelly`.
     All modes are rounded to Binance tick, clamped to live [sym_min, sym_max] (e.g. ETHUSDT<=125U, BTCUSDT<=250U),
     and cash-downgraded to floor(avail_eff) when sym_min <= avail_eff < stake.
     """
-    raw_mode = str(acc.get("sizing_mode") or "fixed").strip()
-    mode = raw_mode if raw_mode in VALID_SIZING_MODES else "fixed"
+    mode = normalize_sizing_mode(acc.get("sizing_mode"))
     E = max(0.0, float(equity_base or 0.0))
     ev_dd = max(0.0, float(event_dd or 0.0))
     dd = ev_dd / max(E + ev_dd, 50.0)
@@ -114,13 +120,6 @@ def compute_event_sizing(
         else:
             conf_mult = 1.0
         raw_stake = base_amt * conf_mult * dd_brake
-    elif mode == "safe_tiered_kelly":
-        base_amt = (
-            min(E, 200.0) * 0.060
-            + min(max(E - 200.0, 0.0), 600.0) * 0.035
-            + max(E - 800.0, 0.0) * 0.025
-        )
-        raw_stake = base_amt * dd_brake
     else:  # custom_pct
         pct_raw = acc.get("order_pct")
         pct = max(0.1, min(100.0, float(pct_raw if pct_raw is not None else 3.0)))
@@ -373,8 +372,7 @@ class HubStore:
         if not symbols:
             symbols = ["BTCUSDT", "ETHUSDT"]
         row_keys = set(row.keys())
-        raw_sm = str(row["sizing_mode"] or "fixed").strip() if "sizing_mode" in row_keys else "fixed"
-        sizing_mode = raw_sm if raw_sm in VALID_SIZING_MODES else "fixed"
+        sizing_mode = normalize_sizing_mode(row["sizing_mode"] if "sizing_mode" in row_keys else "fixed")
         order_pct = float(row["order_pct"]) if ("order_pct" in row_keys and row["order_pct"] is not None) else 3.0
         d: dict[str, Any] = {
             "id": int(row["id"]),
@@ -484,8 +482,7 @@ class HubStore:
         visible = 1 if bool(data.get("visible", existing["visible"] if existing else True)) else 0
         initial_balance = float(data.get("initial_balance", existing["initial_balance"] if existing else 0.0))
         order_amount = max(5.0, float(data.get("order_amount", existing["order_amount"] if existing else 5.0)))
-        raw_sm = str(data.get("sizing_mode", existing["sizing_mode"] if existing else "fixed") or "fixed").strip()
-        sizing_mode = raw_sm if raw_sm in VALID_SIZING_MODES else "fixed"
+        sizing_mode = normalize_sizing_mode(data.get("sizing_mode", existing["sizing_mode"] if existing else "fixed"))
         order_pct_raw = data.get("order_pct", existing["order_pct"] if existing else 3.0)
         order_pct = max(0.1, min(100.0, float(order_pct_raw if order_pct_raw is not None else 3.0)))
         v7_enabled = 1 if bool(data.get("v7_enabled", existing["v7_enabled"] if existing else True)) else 0
