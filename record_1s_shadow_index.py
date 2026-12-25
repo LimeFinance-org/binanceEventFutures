@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gc
 import json
 import signal
 import time
@@ -48,10 +49,81 @@ REC_DIR.mkdir(parents=True, exist_ok=True)
 EPS = 1e-12
 NEAR_DEPTH_BANDS = (("005", 0.0005), ("010", 0.0010))
 ALL_DEPTH_BANDS = NEAR_DEPTH_BANDS + tuple(DEPTH_BANDS)
+BYB_DEPTH_BANDS = (("005", 0.0005), ("010", 0.0010), ("020", 0.0020), ("050", 0.0050))
 OKX_SWAP_CTVAL = {"btc": 0.01, "eth": 0.1}  # Official OKX SWAP contract size in base coin
 COINM_USD_PER_CONT = {"btc": 100.0, "eth": 10.0}  # Official Binance COIN-M USD per contract
-FLOAT64_SUFFIXES = ("_idx", "_mark", "_fut_last", "_spot_last", "_mid", "_shadow_med", "_byb_oi_qv")
+FLOAT64_SUFFIXES = ("_idx", "_mark", "_fut_last", "_spot_last", "_mid", "_shadow_med", "_oi_qv")
 INT64_COLS = ("ts_sec",)
+
+
+class BybitL2Book50:
+    """Lightweight 50-level Bybit V5 orderbook (supports snapshot reset & delta update/size==0 removal)."""
+
+    def __init__(self):
+        self.bids: dict[float, float] = {}
+        self.asks: dict[float, float] = {}
+        self.ready: bool = False
+        self.last_ms: int = 0
+
+    def apply(self, msg_type: str, data: dict, ts_ms: int) -> tuple[float, float, float, float] | None:
+        is_snap = (msg_type == "snapshot") or (int(data.get("u") or 0) == 1)
+        if is_snap:
+            self.bids = {}
+            self.asks = {}
+            for p_s, q_s in data.get("b") or []:
+                q = float(q_s)
+                if q > 0.0:
+                    self.bids[float(p_s)] = q
+            for p_s, q_s in data.get("a") or []:
+                q = float(q_s)
+                if q > 0.0:
+                    self.asks[float(p_s)] = q
+            self.ready = bool(self.bids and self.asks)
+        else:
+            if not self.ready:
+                return None
+            for p_s, q_s in data.get("b") or []:
+                p, q = float(p_s), float(q_s)
+                if q <= 0.0:
+                    self.bids.pop(p, None)
+                else:
+                    self.bids[p] = q
+            for p_s, q_s in data.get("a") or []:
+                p, q = float(p_s), float(q_s)
+                if q <= 0.0:
+                    self.asks.pop(p, None)
+                else:
+                    self.asks[p] = q
+        if not self.bids or not self.asks:
+            return None
+        self.last_ms = ts_ms
+        bb = max(self.bids.keys())
+        ba = min(self.asks.keys())
+        return bb, ba, self.bids[bb], self.asks[ba]
+
+    def compute_depth_snapshot(self) -> dict[str, float] | None:
+        if not self.ready or not self.bids or not self.asks:
+            return None
+        sorted_b = sorted(self.bids.items(), key=lambda x: x[0], reverse=True)
+        sorted_a = sorted(self.asks.items(), key=lambda x: x[0])
+        bb, ba = sorted_b[0][0], sorted_a[0][0]
+        mid = 0.5 * (bb + ba)
+        if mid <= 0.0:
+            return None
+        b_notl = [(p, p * q) for p, q in sorted_b]
+        a_notl = [(p, p * q) for p, q in sorted_a]
+        top5_b = sum(notl for _, notl in b_notl[:5])
+        top5_a = sum(notl for _, notl in a_notl[:5])
+        top5_tot = top5_b + top5_a
+        out: dict[str, float] = {
+            "top5_imb": ((top5_b - top5_a) / top5_tot) if top5_tot > 0.0 else 0.0,
+        }
+        for tag, pct in BYB_DEPTH_BANDS:
+            lo = mid * (1.0 - pct)
+            hi = mid * (1.0 + pct)
+            out[f"bid{tag}"] = sum(notl for p, notl in b_notl if p >= lo)
+            out[f"ask{tag}"] = sum(notl for p, notl in a_notl if p <= hi)
+        return out
 
 
 def _apply_compact_dtypes(df: pd.DataFrame) -> pd.DataFrame:
@@ -146,6 +218,28 @@ class Shadow1sState:
         self.byb_oi_qv: dict[str, float] = {"btc": np.nan, "eth": np.nan}
         self.byb_fund: dict[str, float] = {"btc": np.nan, "eth": np.nan}
 
+        # Bybit 50-level L2 books (spot & linear), trade flows (spot/linear/inverse), liquidations (linear/inverse), inverse ticker
+        self.byb_books: dict[tuple[str, str], BybitL2Book50] = {
+            (cat, a): BybitL2Book50() for cat in ("byb", "byb_perp") for a in self.assets
+        }
+        # Trade accumulators: [qv_usd, tbqv_usd, cnt, max_qv_usd]
+        self.byb_tr_sec: dict[tuple[str, str], list[float]] = {
+            (cat, a): [0.0, 0.0, 0.0, 0.0] for cat in ("byb", "byb_perp", "byb_inv") for a in self.assets
+        }
+        # Full-firehose allLiquidation accumulators: [buy_qv_usd, sell_qv_usd, cnt]
+        self.byb_liq_sec: dict[tuple[str, str], list[float]] = {
+            (cat, a): [0.0, 0.0, 0.0] for cat in ("byb", "byb_inv") for a in self.assets
+        }
+        # Bybit Inverse (BTCUSD / ETHUSD) BBO & derivatives state ($1/contract)
+        self.byb_inv_mid: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.byb_inv_spread_bps: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.byb_inv_imb: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.byb_inv_top_qv: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.byb_inv_upd_ms: dict[str, int] = {"btc": 0, "eth": 0}
+        self.byb_inv_prem: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.byb_inv_oi_qv: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+        self.byb_inv_fund: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+
         # Binance zero-fee MM spot pairs (USDC & FDUSD) + FX conversion rates (USDCUSDT / FDUSDUSDT)
         self.fx_mid: dict[str, float] = {"usdc": np.nan, "fdusd": np.nan}
         self.fx_upd_ms: dict[str, int] = {"usdc": 0, "fdusd": 0}
@@ -190,6 +284,46 @@ class Shadow1sState:
                 tot_q = bid_qty + ask_qty
                 self.alt_imb[(quote, asset)] = ((bid_qty - ask_qty) / tot_q) if tot_q > 0.0 else 0.0
                 self.alt_top_qv[(quote, asset)] = bid * bid_qty + ask * ask_qty
+
+    def update_byb_inv_bbo(
+        self,
+        asset: str,
+        bid: float,
+        ask: float,
+        ts_ms: int | None = None,
+        bid_usd: float | None = None,
+        ask_usd: float | None = None,
+    ) -> None:
+        if bid > 0.0 and ask > 0.0 and ask >= bid * 0.99:
+            mid = 0.5 * (bid + ask)
+            self.byb_inv_mid[asset] = mid
+            self.byb_inv_spread_bps[asset] = (ask - bid) / mid * 10000.0
+            self.byb_inv_upd_ms[asset] = ts_ms if ts_ms else int(time.time() * 1000)
+            if bid_usd is not None and ask_usd is not None and bid_usd >= 0.0 and ask_usd >= 0.0:
+                tot = bid_usd + ask_usd
+                self.byb_inv_imb[asset] = ((bid_usd - ask_usd) / tot) if tot > 0.0 else 0.0
+                self.byb_inv_top_qv[asset] = tot
+
+    def record_byb_trade(self, cat: str, asset: str, notl_usd: float, side: str) -> None:
+        if notl_usd <= 0.0:
+            return
+        acc = self.byb_tr_sec[(cat, asset)]
+        acc[0] += notl_usd
+        if side == "Buy":
+            acc[1] += notl_usd
+        acc[2] += 1.0
+        if notl_usd > acc[3]:
+            acc[3] = notl_usd
+
+    def record_byb_liq(self, cat: str, asset: str, notl_usd: float, side: str) -> None:
+        if notl_usd <= 0.0:
+            return
+        acc = self.byb_liq_sec[(cat, asset)]
+        if side == "Buy":
+            acc[0] += notl_usd
+        elif side == "Sell":
+            acc[1] += notl_usd
+        acc[2] += 1.0
 
     def update_coinm_bbo(
         self,
@@ -371,6 +505,48 @@ class Shadow1sState:
             row[f"{a}_cm_liq_sell_qv1s"] = cm_ls
             row[f"{a}_cm_liq_buy_qv1s"] = cm_lb
             row[f"{a}_cm_liq_cnt1s"] = cm_lc
+
+            # Bybit V5 publicTrade flows across spot, linear perp, and inverse perp
+            for cat in ("byb", "byb_perp", "byb_inv"):
+                bqv, btbq, bcnt, bmax = self.byb_tr_sec[(cat, a)]
+                self.byb_tr_sec[(cat, a)] = [0.0, 0.0, 0.0, 0.0]
+                row[f"{a}_{cat}_qv1s"] = bqv
+                row[f"{a}_{cat}_flow1s"] = ((2.0 * btbq - bqv) / bqv) if bqv > 0.0 else 0.0
+                row[f"{a}_{cat}_cnt1s"] = bcnt
+                row[f"{a}_{cat}_max_qv1s"] = bmax
+
+            # Bybit V5 allLiquidation (linear -> byb_liq_*, inverse -> byb_inv_liq_*)
+            for cat in ("byb", "byb_inv"):
+                lb, ls, lc = self.byb_liq_sec[(cat, a)]
+                self.byb_liq_sec[(cat, a)] = [0.0, 0.0, 0.0]
+                row[f"{a}_{cat}_liq_buy_qv1s"] = lb
+                row[f"{a}_{cat}_liq_sell_qv1s"] = ls
+                row[f"{a}_{cat}_liq_cnt1s"] = lc
+
+            # Bybit V5 50-level L2 orderbook depths (±5/10/20/50bp + top5 imbalance) for spot & linear perp
+            for cat in ("byb", "byb_perp"):
+                bsnap = self.byb_books[(cat, a)].compute_depth_snapshot()
+                if bsnap:
+                    row[f"{a}_{cat}_top5_imb"] = bsnap["top5_imb"]
+                    for tag, _ in BYB_DEPTH_BANDS:
+                        row[f"{a}_{cat}_bid{tag}"] = bsnap[f"bid{tag}"]
+                        row[f"{a}_{cat}_ask{tag}"] = bsnap[f"ask{tag}"]
+                else:
+                    row[f"{a}_{cat}_top5_imb"] = np.nan
+                    for tag, _ in BYB_DEPTH_BANDS:
+                        row[f"{a}_{cat}_bid{tag}"] = np.nan
+                        row[f"{a}_{cat}_ask{tag}"] = np.nan
+
+            # Bybit Inverse (BTCUSD / ETHUSD) BBO, prem, OI (USD), funding rate
+            bi_upd = self.byb_inv_upd_ms[a]
+            row[f"{a}_byb_inv_mid"] = self.byb_inv_mid[a] if bi_upd > 0 else np.nan
+            row[f"{a}_byb_inv_spread_bps"] = self.byb_inv_spread_bps[a] if bi_upd > 0 else np.nan
+            row[f"{a}_byb_inv_imb"] = self.byb_inv_imb[a] if bi_upd > 0 else np.nan
+            row[f"{a}_byb_inv_top_qv"] = self.byb_inv_top_qv[a] if bi_upd > 0 else np.nan
+            row[f"{a}_byb_inv_age_ms"] = (now_ms - bi_upd) if bi_upd > 0 else -1
+            row[f"{a}_byb_inv_prem"] = self.byb_inv_prem[a]
+            row[f"{a}_byb_inv_oi_qv"] = self.byb_inv_oi_qv[a]
+            row[f"{a}_byb_inv_fund"] = self.byb_inv_fund[a]
         return row
 
 
@@ -639,10 +815,31 @@ async def ws_binance_coinm(session: aiohttp.ClientSession, state: Shadow1sState,
 
 
 async def ws_bybit(session: aiohttp.ClientSession, state: Shadow1sState, category: str, proxy: str | None) -> None:
-    # category: "spot" or "linear"
+    """
+    Bybit V5 public WebSocket across all 3 categories:
+      - spot    : orderbook.50 + publicTrade (BTCUSDT / ETHUSDT)
+      - linear  : tickers + orderbook.50 + publicTrade + allLiquidation (BTCUSDT / ETHUSDT)
+      - inverse : tickers + publicTrade + allLiquidation (BTCUSD / ETHUSD, $1/contract)
+    """
     url = f"wss://stream.bybit.com/v5/public/{category}"
-    venue = "byb" if category == "spot" else "byb_perp"
-    args = ["orderbook.1.BTCUSDT", "orderbook.1.ETHUSDT"] if category == "spot" else ["tickers.BTCUSDT", "tickers.ETHUSDT"]
+    if category == "spot":
+        venue = "byb"
+        args = ["orderbook.50.BTCUSDT", "orderbook.50.ETHUSDT", "publicTrade.BTCUSDT", "publicTrade.ETHUSDT"]
+    elif category == "linear":
+        venue = "byb_perp"
+        args = [
+            "tickers.BTCUSDT", "tickers.ETHUSDT",
+            "orderbook.50.BTCUSDT", "orderbook.50.ETHUSDT",
+            "publicTrade.BTCUSDT", "publicTrade.ETHUSDT",
+            "allLiquidation.BTCUSDT", "allLiquidation.ETHUSDT",
+        ]
+    else:  # inverse
+        venue = "byb_inv"
+        args = [
+            "tickers.BTCUSD", "tickers.ETHUSD",
+            "publicTrade.BTCUSD", "publicTrade.ETHUSD",
+            "allLiquidation.BTCUSD", "allLiquidation.ETHUSD",
+        ]
     cache: dict[str, dict[str, float]] = {"btc": {}, "eth": {}}
     attempt = 0
     while True:
@@ -660,42 +857,90 @@ async def ws_bybit(session: aiohttp.ClientSession, state: Shadow1sState, categor
                     d = js.get("data")
                     if not d or not topic:
                         continue
-                    a = "eth" if "ETHUSDT" in topic else ("btc" if "BTCUSDT" in topic else "")
+                    a = "eth" if ("ETHUSDT" in topic or "ETHUSD" in topic) else ("btc" if ("BTCUSDT" in topic or "BTCUSD" in topic) else "")
                     if not a:
                         continue
                     ts_ms = int(js.get("ts") or int(time.time() * 1000))
-                    if category == "spot":
-                        bs = d.get("b") or []
-                        asks = d.get("a") or []
-                        if bs:
-                            cache[a]["b"] = float(bs[0][0])
-                            cache[a]["bq"] = float(bs[0][1])
-                        if asks:
-                            cache[a]["a"] = float(asks[0][0])
-                            cache[a]["aq"] = float(asks[0][1])
-                        if "b" in cache[a] and "a" in cache[a]:
-                            state.update_bbo(venue, a, cache[a]["b"], cache[a]["a"], ts_ms, cache[a].get("bq"), cache[a].get("aq"))
-                    else:
-                        for k_src, k_dst in (
-                            ("bid1Price", "b"),
-                            ("bid1Size", "bq"),
-                            ("ask1Price", "a"),
-                            ("ask1Size", "aq"),
-                            ("markPrice", "mk"),
-                            ("indexPrice", "ix"),
-                            ("openInterestValue", "oi_qv"),
-                            ("fundingRate", "fund"),
-                        ):
-                            if k_src in d and d[k_src] not in (None, ""):
-                                cache[a][k_dst] = float(d[k_src])
-                        if "b" in cache[a] and "a" in cache[a]:
-                            state.update_bbo(venue, a, cache[a]["b"], cache[a]["a"], ts_ms, cache[a].get("bq"), cache[a].get("aq"))
-                        if "mk" in cache[a] and "ix" in cache[a] and cache[a]["ix"] > 0:
-                            state.byb_perp_prem[a] = cache[a]["mk"] / cache[a]["ix"] - 1.0
-                        if "oi_qv" in cache[a]:
-                            state.byb_oi_qv[a] = cache[a]["oi_qv"]
-                        if "fund" in cache[a]:
-                            state.byb_fund[a] = cache[a]["fund"]
+                    msg_type = str(js.get("type", ""))
+
+                    if topic.startswith("orderbook.50.") and category in ("spot", "linear"):
+                        bbo = state.byb_books[(venue, a)].apply(msg_type, d, ts_ms)
+                        if bbo is not None:
+                            bb, ba, bq, aq = bbo
+                            state.update_bbo(venue, a, bb, ba, ts_ms, bq, aq)
+                    elif topic.startswith("publicTrade."):
+                        items = d if isinstance(d, list) else [d]
+                        for tr in items:
+                            if not isinstance(tr, dict) or bool(tr.get("BT", False)):
+                                continue
+                            side = str(tr.get("S", ""))
+                            v_val = float(tr.get("v") or 0.0)
+                            if category == "inverse":
+                                notl = v_val  # Bybit inverse: 1 contract = $1 USD
+                            else:
+                                notl = float(tr.get("p") or 0.0) * v_val
+                            state.record_byb_trade(venue, a, notl, side)
+                    elif topic.startswith("allLiquidation."):
+                        items = d if isinstance(d, list) else [d]
+                        liq_cat = "byb_inv" if category == "inverse" else "byb"
+                        for liq in items:
+                            if not isinstance(liq, dict):
+                                continue
+                            side = str(liq.get("S", ""))
+                            v_val = float(liq.get("v") or 0.0)
+                            if category == "inverse":
+                                notl = v_val  # Bybit inverse: $1 USD per contract
+                            else:
+                                notl = float(liq.get("p") or 0.0) * v_val
+                            state.record_byb_liq(liq_cat, a, notl, side)
+                    elif topic.startswith("tickers."):
+                        if category == "linear":
+                            for k_src, k_dst in (
+                                ("bid1Price", "b"),
+                                ("bid1Size", "bq"),
+                                ("ask1Price", "a"),
+                                ("ask1Size", "aq"),
+                                ("markPrice", "mk"),
+                                ("indexPrice", "ix"),
+                                ("openInterestValue", "oi_qv"),
+                                ("fundingRate", "fund"),
+                            ):
+                                if k_src in d and d[k_src] not in (None, ""):
+                                    cache[a][k_dst] = float(d[k_src])
+                            # Prefer orderbook.50 BBO once ready; fallback to tickers BBO during warmup
+                            if not state.byb_books[("byb_perp", a)].ready and "b" in cache[a] and "a" in cache[a]:
+                                state.update_bbo(venue, a, cache[a]["b"], cache[a]["a"], ts_ms, cache[a].get("bq"), cache[a].get("aq"))
+                            if "mk" in cache[a] and "ix" in cache[a] and cache[a]["ix"] > 0:
+                                state.byb_perp_prem[a] = cache[a]["mk"] / cache[a]["ix"] - 1.0
+                            if "oi_qv" in cache[a]:
+                                state.byb_oi_qv[a] = cache[a]["oi_qv"]
+                            if "fund" in cache[a]:
+                                state.byb_fund[a] = cache[a]["fund"]
+                        elif category == "inverse":
+                            for k_src, k_dst in (
+                                ("bid1Price", "b"),
+                                ("bid1Size", "bq"),
+                                ("ask1Price", "a"),
+                                ("ask1Size", "aq"),
+                                ("markPrice", "mk"),
+                                ("indexPrice", "ix"),
+                                ("openInterest", "oi_usd"),
+                                ("openInterestValue", "oi_coin"),
+                                ("fundingRate", "fund"),
+                            ):
+                                if k_src in d and d[k_src] not in (None, ""):
+                                    cache[a][k_dst] = float(d[k_src])
+                            if "b" in cache[a] and "a" in cache[a]:
+                                state.update_byb_inv_bbo(a, cache[a]["b"], cache[a]["a"], ts_ms, cache[a].get("bq"), cache[a].get("aq"))
+                            if "mk" in cache[a] and "ix" in cache[a] and cache[a]["ix"] > 0:
+                                state.byb_inv_prem[a] = cache[a]["mk"] / cache[a]["ix"] - 1.0
+                            # Store inverse OI in true USD notional (openInterest = USD contracts; fallback oi_coin * mark)
+                            if "oi_usd" in cache[a]:
+                                state.byb_inv_oi_qv[a] = cache[a]["oi_usd"]
+                            elif "oi_coin" in cache[a] and "mk" in cache[a]:
+                                state.byb_inv_oi_qv[a] = cache[a]["oi_coin"] * cache[a]["mk"]
+                            if "fund" in cache[a]:
+                                state.byb_inv_fund[a] = cache[a]["fund"]
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -952,7 +1197,7 @@ def flush_rows_to_parquet(rows: list[dict], out_dir: Path) -> Path | None:
     ]
     last_path: Path | None = None
     for day_str, grp in df_new.groupby("_day", sort=True):
-        grp_clean = grp.drop(columns=["_day"]).reset_index(drop=True)
+        grp_clean = _apply_compact_dtypes(grp.drop(columns=["_day"]).reset_index(drop=True))
         out_path = out_dir / f"shadow_1s_{day_str}.parquet"
         if out_path.exists():
             try:
@@ -963,6 +1208,7 @@ def flush_rows_to_parquet(rows: list[dict], out_dir: Path) -> Path | None:
                     .sort_values("ts_sec")
                     .reset_index(drop=True)
                 )
+                del df_old
             except Exception as exc:
                 rescue = out_dir / f"shadow_1s_{day_str}_rescue_{int(time.time())}.parquet"
                 grp_clean.to_parquet(rescue, engine="pyarrow", compression="snappy", index=False)
@@ -979,7 +1225,9 @@ def flush_rows_to_parquet(rows: list[dict], out_dir: Path) -> Path | None:
         tmp_path = out_path.with_suffix(".parquet.tmp")
         df_all.to_parquet(tmp_path, engine="pyarrow", compression="snappy", index=False)
         tmp_path.replace(out_path)
+        del df_all
         last_path = out_path
+    gc.collect()
     return last_path
 
 
@@ -1011,6 +1259,7 @@ async def run_recorder(duration_sec: int, flush_interval: int, proxy: str | None
             asyncio.create_task(ws_binance_coinm(session, state, proxy)),
             asyncio.create_task(ws_bybit(session, state, "spot", proxy)),
             asyncio.create_task(ws_bybit(session, state, "linear", proxy)),
+            asyncio.create_task(ws_bybit(session, state, "inverse", proxy)),
             asyncio.create_task(ws_okx(session, state, proxy)),
             asyncio.create_task(ws_coinbase(session, state, proxy)),
             asyncio.create_task(ws_gateio(session, state, proxy)),

@@ -26,6 +26,7 @@ FAPI_REST = "https://fapi.binance.com"
 SPOT_REST = "https://api.binance.com"
 DAPI_REST = "https://dapi.binance.com"
 EAPI_REST = "https://eapi.binance.com"
+BYBIT_REST = "https://api.bybit.com"
 
 
 def utc_str(ts: float) -> str:
@@ -362,12 +363,142 @@ async def sample_symbol_minute(
     return row
 
 
+def _parse_bybit_opt_expiry_ts(code: str) -> float | None:
+    """Parse Bybit option expiry date like '26DEC26' or '5JAN27' into 08:00 UTC epoch timestamp."""
+    if not code or len(code) < 6:
+        return None
+    try:
+        dt = datetime.strptime(code.upper(), "%d%b%y").replace(hour=8, minute=0, second=0, tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def compute_bybit_options_iv_surface(
+    btc_rows: list[dict] | None,
+    eth_rows: list[dict] | None,
+    now_ts: float,
+) -> dict[str, float]:
+    """
+    Extract Bybit V5 Options IV surface per asset (BTC / ETH):
+      - opt1 (nearest expiry >= 4h) & opt2 (next expiry ~1-7d, 24h..168h preferred):
+        * {a}_byb_opt{1,2}_tte_h, _atm_iv, _rr25_skew (= iv_c25 - iv_p25), _bf10 (= 0.5*(iv_c10+iv_p10) - atm_iv)
+      - Market-wide Put/Call open-interest ratio & 24h turnover ratio:
+        * {a}_byb_opt_pc_oi_ratio, {a}_byb_opt_pc_turnover_ratio, {a}_byb_opt_tot_oi, {a}_byb_opt_tot_turnover
+    """
+    out: dict[str, float] = {}
+    for a in ("btc", "eth"):
+        for slot in ("opt1", "opt2"):
+            for k in ("tte_h", "atm_iv", "rr25_skew", "bf10"):
+                out[f"{a}_byb_{slot}_{k}"] = np.nan
+        out[f"{a}_byb_opt_pc_oi_ratio"] = np.nan
+        out[f"{a}_byb_opt_pc_turnover_ratio"] = np.nan
+        out[f"{a}_byb_opt_tot_oi"] = np.nan
+        out[f"{a}_byb_opt_tot_turnover"] = np.nan
+
+    for a, rows in (("btc", btc_rows), ("eth", eth_rows)):
+        if not isinstance(rows, list):
+            continue
+        by_exp: dict[str, dict[str, list[tuple[float, float]]]] = {}
+        exp_ts_map: dict[str, float] = {}
+        c_oi = p_oi = c_turn = p_turn = 0.0
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            sym = str(r.get("symbol", "")).upper()
+            parts = sym.split("-")
+            if len(parts) < 4:
+                continue
+            ymd, side = parts[1], parts[3]
+            if side not in ("C", "P"):
+                continue
+            try:
+                oi = max(0.0, float(r.get("openInterest") or 0.0))
+                turn = max(0.0, float(r.get("turnover24h") or 0.0))
+            except Exception:
+                oi, turn = 0.0, 0.0
+            if side == "C":
+                c_oi += oi
+                c_turn += turn
+            else:
+                p_oi += oi
+                p_turn += turn
+
+            exp_ts = exp_ts_map.get(ymd)
+            if exp_ts is None:
+                exp_ts = _parse_bybit_opt_expiry_ts(ymd)
+                if exp_ts is None:
+                    continue
+                exp_ts_map[ymd] = exp_ts
+            tte_h = (exp_ts - now_ts) / 3600.0
+            if tte_h < 4.0:
+                continue
+            try:
+                iv = float(r.get("markIv") or 0.0)
+                delta = float(r.get("delta"))
+            except Exception:
+                continue
+            if not (0.05 <= iv <= 5.0 and np.isfinite(delta)):
+                continue
+            by_exp.setdefault(ymd, {"C": [], "P": []})[side].append((delta, iv))
+
+        if c_oi > 0.0:
+            out[f"{a}_byb_opt_pc_oi_ratio"] = p_oi / c_oi
+        if c_turn > 0.0:
+            out[f"{a}_byb_opt_pc_turnover_ratio"] = p_turn / c_turn
+        out[f"{a}_byb_opt_tot_oi"] = c_oi + p_oi
+        out[f"{a}_byb_opt_tot_turnover"] = c_turn + p_turn
+
+        exps = sorted(
+            ((exp_ts_map[ymd] - now_ts) / 3600.0, ymd)
+            for ymd, b in by_exp.items()
+            if len(b["C"]) >= 3 and len(b["P"]) >= 3
+        )
+        if not exps:
+            continue
+        sel1 = exps[0]
+        cands_1_7d = [e for e in exps if e[1] != sel1[1] and 24.0 <= e[0] <= 168.0]
+        if cands_1_7d:
+            sel2 = cands_1_7d[0]
+        else:
+            cands_gt24 = [e for e in exps if e[1] != sel1[1] and e[0] >= 24.0]
+            sel2 = cands_gt24[0] if cands_gt24 else (exps[1] if len(exps) > 1 else None)
+
+        for slot, sel in (("opt1", sel1), ("opt2", sel2)):
+            if sel is None:
+                continue
+            tte_h, ymd = sel
+            calls = by_exp[ymd]["C"]
+            puts = by_exp[ymd]["P"]
+            iv_c50 = _interp_iv_at_delta(calls, 0.50)
+            iv_p50 = _interp_iv_at_delta(puts, -0.50)
+            if np.isfinite(iv_c50) and np.isfinite(iv_p50):
+                atm_iv = 0.5 * (iv_c50 + iv_p50)
+            elif np.isfinite(iv_c50):
+                atm_iv = iv_c50
+            else:
+                atm_iv = iv_p50
+            iv_c25 = _interp_iv_at_delta(calls, 0.25)
+            iv_p25 = _interp_iv_at_delta(puts, -0.25)
+            iv_c10 = _interp_iv_at_delta(calls, 0.10)
+            iv_p10 = _interp_iv_at_delta(puts, -0.10)
+            out[f"{a}_byb_{slot}_tte_h"] = float(tte_h)
+            out[f"{a}_byb_{slot}_atm_iv"] = float(atm_iv) if np.isfinite(atm_iv) else np.nan
+            if np.isfinite(iv_c25) and np.isfinite(iv_p25):
+                out[f"{a}_byb_{slot}_rr25_skew"] = float(iv_c25 - iv_p25)
+            if np.isfinite(iv_c10) and np.isfinite(iv_p10) and np.isfinite(atm_iv):
+                out[f"{a}_byb_{slot}_bf10"] = float(0.5 * (iv_c10 + iv_p10) - atm_iv)
+    return out
+
+
 async def sample_global_derivatives(session: aiohttp.ClientSession, now_ts: float) -> dict[str, float]:
-    """Fetch COIN-M term-structure basis + Binance Options IV surface & Put/Call ratios in parallel."""
-    dapi_res, eapi_mark, eapi_ticker = await asyncio.gather(
+    """Fetch COIN-M term-structure basis + Binance Options IV + Bybit V5 Options IV surface in parallel."""
+    dapi_res, eapi_mark, eapi_ticker, byb_btc, byb_eth = await asyncio.gather(
         fetch_json(session, f"{DAPI_REST}/dapi/v1/premiumIndex", timeout_s=7.0),
         fetch_json(session, f"{EAPI_REST}/eapi/v1/mark", timeout_s=8.0),
         fetch_json(session, f"{EAPI_REST}/eapi/v1/ticker", timeout_s=8.0),
+        fetch_json(session, f"{BYBIT_REST}/v5/market/tickers?category=option&baseCoin=BTC", timeout_s=8.0),
+        fetch_json(session, f"{BYBIT_REST}/v5/market/tickers?category=option&baseCoin=ETH", timeout_s=8.0),
         return_exceptions=True,
     )
     out: dict[str, float] = {}
@@ -379,6 +510,9 @@ async def sample_global_derivatives(session: aiohttp.ClientSession, now_ts: floa
             now_ts,
         )
     )
+    byb_btc_list = ((byb_btc.get("result") or {}).get("list")) if isinstance(byb_btc, dict) else None
+    byb_eth_list = ((byb_eth.get("result") or {}).get("list")) if isinstance(byb_eth, dict) else None
+    out.update(compute_bybit_options_iv_surface(byb_btc_list, byb_eth_list, now_ts))
     return out
 
 
@@ -471,8 +605,9 @@ async def run_recorder(out_dir: Path, flush_every_min: int = 5) -> None:
                                 f"BTC_idx={rec.get('btc_live_idx', 0):.2f} bid10={rec.get('btc_dep_bid10', 0)/1e6:.1f}M "
                                 f"cmQ1={rec.get('btc_cm_q1_ann_basis', np.nan)*100:+.2f}% "
                                 f"IV1={rec.get('btc_opt1_atm_iv', np.nan)*100:.1f}% "
+                                f"BybIV1={rec.get('btc_byb_opt1_atm_iv', np.nan)*100:.1f}% "
                                 f"RR25={rec.get('btc_opt1_rr25_skew', np.nan)*100:+.2f}% "
-                                f"PC={rec.get('btc_opt_pc_vol_ratio', np.nan):.2f}",
+                                f"BybRR25={rec.get('btc_byb_opt1_rr25_skew', np.nan)*100:+.2f}%",
                                 flush=True,
                             )
                 next_wake = (int(time.time() // 60) + 1) * 60 + 0.45
