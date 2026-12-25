@@ -55,8 +55,64 @@ GATE_SPOT_TOP_RANKS = (1, 5, 20, 50)
 OKX_SWAP_CTVAL = {"btc": 0.01, "eth": 0.1}  # Official OKX SWAP contract size in base coin
 COINM_USD_PER_CONT = {"btc": 100.0, "eth": 10.0}  # Official Binance COIN-M USD per contract
 GATE_QUANTO_MULT = {"btc": 0.0001, "eth": 0.01}  # Official Gate.io USDT perp base coin per contract
+BYB_EVENT_SPECS = (
+    ("BTCUSDT-1MIN-UP", "btc", "1m", "up"),
+    ("BTCUSDT-1MIN-DOWN", "btc", "1m", "dn"),
+    ("BTCUSDT-5MIN-UP", "btc", "5m", "up"),
+    ("BTCUSDT-5MIN-DOWN", "btc", "5m", "dn"),
+    ("BTCUSDT-15MIN-UP", "btc", "15m", "up"),
+    ("BTCUSDT-15MIN-DOWN", "btc", "15m", "dn"),
+    ("ETHUSDT-1MIN-UP", "eth", "1m", "up"),
+    ("ETHUSDT-1MIN-DOWN", "eth", "1m", "dn"),
+    ("ETHUSDT-5MIN-UP", "eth", "5m", "up"),
+    ("ETHUSDT-5MIN-DOWN", "eth", "5m", "dn"),
+    ("ETHUSDT-15MIN-UP", "eth", "15m", "up"),
+    ("ETHUSDT-15MIN-DOWN", "eth", "15m", "dn"),
+)
 FLOAT64_SUFFIXES = ("_idx", "_mark", "_fut_last", "_spot_last", "_mid", "_shadow_med", "_oi_qv")
 INT64_COLS = ("ts_sec",)
+
+
+class BybitEventBook:
+    """Single-sided payout odds orderbook for Bybit V5 Event Contracts (`orderbook.25.{sym}` `r`: [[odds, sz_usdt], ...])."""
+
+    def __init__(self):
+        self.levels: dict[float, float] = {}
+        self.ready: bool = False
+        self.last_ms: int = 0
+
+    def reset(self) -> None:
+        self.levels.clear()
+        self.ready = False
+        self.last_ms = 0
+
+    def apply(self, msg_type: str, data: dict, ts_ms: int) -> None:
+        is_snap = (msg_type == "snapshot") or (int(data.get("u") or 0) == 1)
+        rows = data.get("r") or []
+        if is_snap:
+            self.levels = {}
+            for o_s, sz_s in rows:
+                o, sz = float(o_s), float(sz_s)
+                if o > 0.0 and sz > 0.0:
+                    self.levels[o] = sz
+            self.ready = bool(self.levels)
+        else:
+            if not self.ready:
+                return
+            for o_s, sz_s in rows:
+                o, sz = float(o_s), float(sz_s)
+                if sz <= 0.0:
+                    self.levels.pop(o, None)
+                elif o > 0.0:
+                    self.levels[o] = sz
+        if self.levels:
+            self.last_ms = ts_ms
+
+    def best_quote(self) -> tuple[float, float]:
+        if not self.ready or not self.levels:
+            return np.nan, np.nan
+        best_o = max(self.levels.keys())
+        return best_o, self.levels[best_o]
 
 
 class BybitL2Book:
@@ -331,6 +387,10 @@ class Shadow1sState:
         self.byb_inv_prem: dict[str, float] = {"btc": np.nan, "eth": np.nan}
         self.byb_inv_oi_qv: dict[str, float] = {"btc": np.nan, "eth": np.nan}
         self.byb_inv_fund: dict[str, float] = {"btc": np.nan, "eth": np.nan}
+
+        # Bybit V5 Event Contracts (Bybit Odds Up_Down 1m/5m/15m) live payout odds & top liquidity
+        self.byb_ev_books: dict[str, BybitEventBook] = {sym: BybitEventBook() for sym, _, _, _ in BYB_EVENT_SPECS}
+        self.byb_ev_upd_ms: dict[str, int] = {"btc": 0, "eth": 0}
 
         # Binance zero-fee MM spot pairs (USDC & FDUSD) + FX conversion rates (USDCUSDT / FDUSDUSDT)
         self.fx_mid: dict[str, float] = {"usdc": np.nan, "fdusd": np.nan}
@@ -757,6 +817,16 @@ class Shadow1sState:
             row[f"{a}_byb_inv_prem"] = self.byb_inv_prem[a]
             row[f"{a}_byb_inv_oi_qv"] = self.byb_inv_oi_qv[a]
             row[f"{a}_byb_inv_fund"] = self.byb_inv_fund[a]
+
+            # Bybit V5 Event Contracts (Bybit Odds 1m/5m/15m Up/Down) live best payout odds & liquidity (USDT)
+            ev_upd = self.byb_ev_upd_ms[a]
+            row[f"{a}_byb_ev_age_ms"] = (now_ms - ev_upd) if ev_upd > 0 else -1
+            for ev_sym, ev_a, ev_tf, ev_sd in BYB_EVENT_SPECS:
+                if ev_a != a:
+                    continue
+                b_o, b_sz = self.byb_ev_books[ev_sym].best_quote()
+                row[f"{a}_byb_ev_{ev_tf}_{ev_sd}_odds"] = b_o
+                row[f"{a}_byb_ev_{ev_tf}_{ev_sd}_sz"] = b_sz
 
             # Gate.io official Futures index/mark (float64 for Gate INDEX event contracts!), OI, funding, trades, OBU, USDC
             row[f"{a}_gate_idx"] = self.gate_idx[a]
@@ -1311,6 +1381,50 @@ async def ws_bybit(session: aiohttp.ClientSession, state: Shadow1sState, categor
             delay = min(30, 1 << min(5, attempt))
             attempt += 1
             print(f"[{utc_str(time.time())}] [WS bybit_{category}] err: {e} (retry {delay}s)", flush=True)
+            await asyncio.sleep(delay)
+
+
+async def ws_bybit_event(session: aiohttp.ClientSession, state: Shadow1sState, proxy: str | None) -> None:
+    """Bybit V5 Event Contracts public WS (`orderbook.25.{sym}` for all 12 BTC/ETH 1m/5m/15m Up_Down contracts)."""
+    url = "wss://stream.bybit.com/v5/public/event"
+    sym_to_asset = {sym: a for sym, a, _, _ in BYB_EVENT_SPECS}
+    topics = [f"orderbook.25.{sym}" for sym, _, _, _ in BYB_EVENT_SPECS]
+    attempt = 0
+    while True:
+        try:
+            for bk in state.byb_ev_books.values():
+                bk.reset()
+            async with session.ws_connect(url, proxy=proxy, heartbeat=20.0, timeout=15.0) as ws:
+                attempt = 0
+                for i in range(0, len(topics), 10):
+                    await ws.send_json({"op": "subscribe", "args": topics[i : i + 10]})
+                async for msg in ws:
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+                        continue
+                    js = json.loads(msg.data)
+                    topic = str(js.get("topic", ""))
+                    if not topic.startswith("orderbook.25."):
+                        continue
+                    d = js.get("data")
+                    if not isinstance(d, dict):
+                        continue
+                    sym = str(d.get("s") or topic[len("orderbook.25."):]).upper()
+                    bk = state.byb_ev_books.get(sym)
+                    if bk is None:
+                        continue
+                    ts_ms = int(js.get("ts") or int(time.time() * 1000))
+                    bk.apply(str(js.get("type", "")), d, ts_ms)
+                    a = sym_to_asset.get(sym)
+                    if a:
+                        state.byb_ev_upd_ms[a] = int(time.time() * 1000)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            delay = min(30, 1 << min(5, attempt))
+            attempt += 1
+            print(f"[{utc_str(time.time())}] [WS bybit_event] err: {e} (retry {delay}s)", flush=True)
             await asyncio.sleep(delay)
 
 
@@ -2023,6 +2137,7 @@ async def run_recorder(duration_sec: int, flush_interval: int, proxy: str | None
             asyncio.create_task(ws_bybit(session, state, "spot", proxy)),
             asyncio.create_task(ws_bybit(session, state, "linear", proxy)),
             asyncio.create_task(ws_bybit(session, state, "inverse", proxy)),
+            asyncio.create_task(ws_bybit_event(session, state, proxy)),
             asyncio.create_task(ws_kraken(session, state, proxy)),
             asyncio.create_task(ws_okx(session, state, proxy)),
             asyncio.create_task(ws_coinbase(session, state, proxy)),
