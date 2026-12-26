@@ -202,9 +202,9 @@ def compute_stats(rows: list[dict[str, Any]], initial_balance: float = 0.0) -> t
 def strategy_label(acc: dict[str, Any]) -> str:
     parts = []
     if acc.get("v7_enabled"):
-        parts.append("V8")
+        parts.append("V8.1")
     if acc.get("shadow_1s_enabled"):
-        parts.append("1s V2")
+        parts.append("1s V2.1")
     return " + ".join(parts) if parts else "暂停"
 
 

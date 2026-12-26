@@ -326,7 +326,7 @@ button.danger-soft:hover{background:rgba(239,68,68,.22);box-shadow:none}
     <button type="button" class="ghost" style="margin-left:auto" onclick="doLogout()">退出登录</button>
   </div>
 
-  <p class="hint">底层 V8 八家族 + 1s V2 影子指数引擎持续运行。点击卡片胶囊可实时热切换策略与下单状态，编辑后立即生效。</p>
+  <p class="hint">底层 V8.1 八家族 + 1s V2.1 亚秒狙击引擎持续运行。点击卡片胶囊可实时热切换策略与下单状态，编辑后立即生效。</p>
 
   <div class="acc-list" id="accList">
     <div class="empty-card">正在加载实盘账户…</div>
@@ -390,11 +390,11 @@ button.danger-soft:hover{background:rgba(239,68,68,.22);box-shadow:none}
     </label>
     <label class="toggle-pill is-on">
       <input id="m-v7-on" type="checkbox" checked onchange="syncSwitchPills()">
-      <span>V8 分钟引擎</span><span class="toggle-state" data-on="● 开启" data-off="○ 关闭">● 开启</span>
+      <span>V8.1 分钟引擎</span><span class="toggle-state" data-on="● 开启" data-off="○ 关闭">● 开启</span>
     </label>
     <label class="toggle-pill is-on">
       <input id="m-1s-on" type="checkbox" checked onchange="syncSwitchPills()">
-      <span>1s V2 秒级引擎</span><span class="toggle-state" data-on="● 开启" data-off="○ 关闭">● 开启</span>
+      <span>1s V2.1 秒级引擎</span><span class="toggle-state" data-on="● 开启" data-off="○ 关闭">● 开启</span>
     </label>
   </div>
 
@@ -523,12 +523,12 @@ function renderEngineBar(mkt, v7){
     </div>
     <div class="engine-pill">
       <span class="dot ${v7On && v7Ready ? '' : (v7On ? 'warn' : 'off')}"></span>
-      <span>V8 八家族 <span class="sub">${v7.threshold_pct ? `阈值 ${esc(v7.threshold_pct)}%` : '初始化中'}${v7.eval_ms ? ` · ${Math.round(v7.eval_ms)}ms` : ''}</span></span>
+      <span>V8.1 八家族 <span class="sub">${v7.threshold_pct ? `阈值 ${esc(v7.threshold_pct)}%` : '初始化中'}${v7.eval_ms ? ` · ${Math.round(v7.eval_ms)}ms` : ''}</span></span>
       <label class="switch"><input type="checkbox" ${v7On?'checked':''} onchange="toggleEngine('v7_engine_enabled', this.checked)"><span class="slider"></span></label>
     </div>
     <div class="engine-pill">
       <span class="dot ${s1On && (mkt.btc_n_live||0)>=5 ? '' : 'off'}"></span>
-      <span>1s V2 影子指数 <span class="sub">${mkt.btc_n_live||0}/8 所</span></span>
+      <span>1s V2.1 亚秒狙击 <span class="sub">${mkt.btc_n_live||0}/8 所</span></span>
       <label class="switch"><input type="checkbox" ${s1On?'checked':''} onchange="toggleEngine('shadow_1s_engine_enabled', this.checked)"><span class="slider"></span></label>
     </div>
     <div style="margin-left:auto;color:rgba(209,250,229,.84);font-weight:600;white-space:nowrap" class="mono">
@@ -575,8 +575,8 @@ function renderList(){
     const szLabel = szMode === 'aggr_tiered_kelly' ? '自动复利' : (szMode === 'custom_pct' ? `${Number(a.order_pct||3).toFixed(1)}%` : '固定金额');
     const szTagHtml = szMode !== 'fixed' ? `<span class="metric-tag">${esc(szLabel)}</span>` : '';
     const stratParts = [];
-    if(a.v7_enabled) stratParts.push('V8');
-    if(a.shadow_1s_enabled) stratParts.push('1s V2');
+    if(a.v7_enabled) stratParts.push('V8.1');
+    if(a.shadow_1s_enabled) stratParts.push('1s V2.1');
     const stratTxt = stratParts.length ? stratParts.join(' + ') : '策略未开';
     const noteChip = a.notes ? `<span class="card-note" title="${esc(a.notes)}">· ${esc(a.notes)}</span>` : '';
     const icoV8 = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 11.4L5.9 7.5L8.9 10.1L13.8 4.6"/><path d="M10.4 4.6H13.8V8"/></svg>';
@@ -627,8 +627,8 @@ function renderList(){
           </div>
         </div>
         <div class="card-chips">
-          <button type="button" class="chip ${a.v7_enabled?'is-on':'is-off'}" onclick="toggleField(${a.id},'v7_enabled',${!a.v7_enabled})">${icoV8}<span>V8</span></button>
-          <button type="button" class="chip ${a.shadow_1s_enabled?'is-on':'is-off'}" onclick="toggleField(${a.id},'shadow_1s_enabled',${!a.shadow_1s_enabled})">${ico1s}<span>1s V2</span></button>
+          <button type="button" class="chip ${a.v7_enabled?'is-on':'is-off'}" onclick="toggleField(${a.id},'v7_enabled',${!a.v7_enabled})">${icoV8}<span>V8.1</span></button>
+          <button type="button" class="chip ${a.shadow_1s_enabled?'is-on':'is-off'}" onclick="toggleField(${a.id},'shadow_1s_enabled',${!a.shadow_1s_enabled})">${ico1s}<span>1s V2.1</span></button>
           <button type="button" class="chip ${a.visible?'is-on':'is-off'}" onclick="toggleField(${a.id},'visible',${!a.visible})">${a.visible?icoEyeOn:icoEyeOff}<span>${a.visible?'前台':'隐藏'}</span></button>
         </div>
         <div class="card-actions">

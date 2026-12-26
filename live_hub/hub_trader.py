@@ -1119,8 +1119,8 @@ class MultiAccountHub:
             is_long = str(direction).upper() == "LONG"
             dir_icon = "🟢" if is_long else "🔴"
             dir_cn = "看涨 LONG" if is_long else "看跌 SHORT"
-            short_eng = "V8八家族" if engine == "bot_v7" else "1s V2影子"
-            eng_name = "V8 八家族" if engine == "bot_v7" else "1s V2 动态权重"
+            short_eng = "V8.1八家族" if engine == "bot_v7" else "1s V2.1狙击"
+            eng_name = "V8.1 八家族" if engine == "bot_v7" else "1s V2.1 亚秒狙击"
             payout_pct = int(round(float(placed_items[0][1].get("payout_ratio") or (0.80 if horizon_m == 10 else 0.85)) * 100))
 
             # Try to read exact locked open_price / open_ts / expire_ts from the freshest ongoing order
@@ -1167,7 +1167,7 @@ class MultiAccountHub:
             else:
                 last_s = sig_events[0]
                 l_tag = "✅" if last_s["won"] else "❌"
-                l_eng = "V8" if last_s["source"] == "bot_v7" else "1s V2"
+                l_eng = "V8.1" if last_s["source"] == "bot_v7" else "1s V2.1"
                 l_sym = str(last_s["symbol"]).replace("USDT", "")
                 l_dir = "多" if last_s["direction"] == "LONG" else "空"
                 l_hor = int(last_s["horizon_m"])
@@ -1193,10 +1193,10 @@ class MultiAccountHub:
                 parts = []
                 if v7_ev:
                     v7_w = sum(1 for x in v7_ev if x["won"])
-                    parts.append(f"V8 <b>{v7_w / len(v7_ev) * 100.0:.1f}%</b>（{v7_w}/{len(v7_ev)}）")
+                    parts.append(f"V8.1 <b>{v7_w / len(v7_ev) * 100.0:.1f}%</b>（{v7_w}/{len(v7_ev)}）")
                 if s1_ev:
                     s1_w = sum(1 for x in s1_ev if x["won"])
-                    parts.append(f"1s V2 <b>{s1_w / len(s1_ev) * 100.0:.1f}%</b>（{s1_w}/{len(s1_ev)}）")
+                    parts.append(f"1s V2.1 <b>{s1_w / len(s1_ev) * 100.0:.1f}%</b>（{s1_w}/{len(s1_ev)}）")
                 if parts:
                     lines.append("• 分引擎：" + " ｜ ".join(parts))
 
@@ -1436,7 +1436,7 @@ class MultiAccountHub:
             self.session = session
             n_acc = self.reload_accounts_from_db()
             print(
-                f"=== LimeEvent Multi-Account Zero-Delay Hub & 1s V2 Dynamic-Weight Engine ===\n"
+                f"=== LimeEvent Multi-Account Zero-Delay Hub & 1s V2.1 Sub-Second Sniper Engine ===\n"
                 f"  Base Dir    : {BASE_DIR}\n"
                 f"  Accounts    : {n_acc} loaded\n"
                 f"  Warm-Start  : {warmed} 1s rows loaded (DynamicV2AssetTracker + cb_usd fallback)\n",
@@ -1776,7 +1776,7 @@ class MultiAccountHub:
                         sched_tag = f" | [NO_ORDER:{blk_code}]" if blk_code else ""
                         print(
                             f"[{utc_str(now)}] [HUB HB] BTC={b_px:.2f}({row['btc_n_const_live']}/8,{b_lag}ms) ETH={e_px:.2f}({row['eth_n_const_live']}/8,{e_lag}ms) "
-                            f"| 1sV2>={thr:.2f}&{min_lead_bps:.0f}bp | V8={self.v7_status.get('threshold_pct', '-')}%({self.v7_status.get('eval_ms', '-')}ms){sched_tag} | {acc_summary}",
+                            f"| 1sV2.1>={thr:.2f}&{min_lead_bps:.0f}bp | V8.1={self.v7_status.get('threshold_pct', '-')}%({self.v7_status.get('eval_ms', '-')}ms){sched_tag} | {acc_summary}",
                             flush=True,
                         )
             finally:
