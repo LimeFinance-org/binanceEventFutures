@@ -807,15 +807,17 @@ def make_app(store: HubStore) -> web.Application:
         try:
             body = await request.json()
             cfg = load_engine_cfg()
-            for k in ("global_trading_enabled", "v7_engine_enabled", "shadow_1s_engine_enabled"):
+            for k in ("global_trading_enabled", "v7_engine_enabled", "shadow_1s_engine_enabled", "shadow_1s_sniper_enabled", "weekend_halt_enabled", "funding_blackout_enabled"):
                 if k in body:
                     cfg[k] = bool(body[k])
-            for k in ("v7_adaptive_daily", "shadow_1s_horizon_m", "min_const_live", "shadow_1s_max_ws_jitter_ms", "v7_max_slots_60m", "v7_max_slots_30m"):
+            for k in ("v7_adaptive_daily", "v7_adaptive_window_hours", "v7_cross_horizon_cooldown_sec", "shadow_1s_horizon_m", "shadow_1s_sniper_fire_ms", "min_const_live", "shadow_1s_max_ws_jitter_ms", "v7_max_slots_60m", "v7_max_slots_30m", "funding_blackout_pre_sec", "funding_blackout_post_sec"):
                 if k in body:
                     cfg[k] = int(body[k])
-            for k in ("v7_threshold", "v7_min_threshold", "shadow_1s_threshold", "shadow_1s_min_lead_bps", "v7_shadow_veto_thr"):
+            for k in ("v7_threshold", "v7_min_threshold", "shadow_1s_threshold", "shadow_1s_min_lead_bps", "shadow_1s_max_mom10_bps", "shadow_1s_max_mom60_bps", "shadow_1s_min_bin_ratio", "v7_shadow_veto_thr"):
                 if k in body:
                     cfg[k] = float(body[k])
+            if "shadow_1s_sniper_accounts" in body and isinstance(body["shadow_1s_sniper_accounts"], list):
+                cfg["shadow_1s_sniper_accounts"] = [str(x).strip() for x in body["shadow_1s_sniper_accounts"] if str(x).strip()]
             ENGINE_CFG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
             await notify_trader_reload()
             return web.json_response({"ok": True, "engine_config": cfg})

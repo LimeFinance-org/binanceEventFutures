@@ -1,5 +1,5 @@
 """
-24/7 Test Server Dual-Track 1m + 1s Champion vs Challenger Paper-Trading Arena.
+24/7 Test Server Dual-Track 1m + 1s Champion vs Challenger Paper-Trading Arena (isolated test node).
 
 HARD SAFETY LOCK:
   - Pure simulation ONLY (`Paper5SlotAccount`): imports ZERO Binance order-placement clients,
@@ -44,6 +44,7 @@ from config import PAYOUT_BY_HORIZON, STAKE_PER_TRADE, SYMBOLS
 from feeds_1s import (
     ALL_GAP_VENUES,
     CONST_VENUES,
+    DynamicV2AssetTracker,
     OnlineAssetTracker,
     Shadow1sFeedState,
     load_warmup_jsonl,
@@ -182,129 +183,7 @@ def append_champ_v7_audit(eval_ts: float, sg: dict[str, Any], threshold: float, 
         pass
 
 
-class DynamicV2AssetTracker:
-    """
-    Attack #3 Upgraded 1s Shadow-Index Physics Tracker:
-      - EWMA 600s bias for ALL venues including `cb_usd` (100% live fallback when `cb` USDT is stale!)
-      - Dynamic active-venue leader weight renormalization (zero 20% shrinkage!)
-      - True NaN-median across live constituent venues + 8-venue unanimity + dual external perp + cross-asset!
-    Strictly causal (shift(1) bias parity), 0-parameter exact mirror-antisymmetric.
-    """
-
-    def __init__(self, asset: str):
-        self.asset = asset
-        self.alpha_bias = 2.0 / (600.0 + 1.0)
-        self.venues = ALL_GAP_VENUES + ("cb_usd",)
-        self.bias: dict[str, float] = {v: 0.0 for v in self.venues}
-        self.bias_cnt: dict[str, int] = {v: 0 for v in self.venues}
-        self.prev_idx: float = np.nan
-        self.r2_win: deque[float] = deque(maxlen=300)
-        self.prem_win: deque[float] = deque(maxlen=120)
-        self.last_lead_raw: float = 0.0
-        self.last_score: float = 0.0
-
-    def step(self, row: dict, other_lead_raw: float = 0.0) -> dict | None:
-        a = self.asset
-        idx = float(row.get(f"{a}_idx", np.nan) or np.nan)
-        if not np.isfinite(idx) or idx <= 0.0:
-            return None
-        if np.isfinite(self.prev_idx) and self.prev_idx > 0.0:
-            r1 = float(np.log(idx / self.prev_idx))
-            self.r2_win.append(r1 * r1)
-        self.prev_idx = idx
-
-        sig10 = (
-            max(float(np.sqrt(np.mean(self.r2_win)) * np.sqrt(600.0)), 1.5e-4)
-            if len(self.r2_win) >= 30
-            else np.nan
-        )
-
-        raw_gaps: dict[str, float] = {}
-        valid_v: dict[str, bool] = {}
-        new_lrs: dict[str, float] = {}
-        for v in self.venues:
-            px_raw = row.get(f"{a}_{v}_mid")
-            px = float(px_raw) if px_raw is not None else np.nan
-            if np.isfinite(px) and px > 0.0:
-                lr = float(np.log(px / idx))
-                new_lrs[v] = lr
-                b_prev = self.bias[v] if self.bias_cnt[v] >= 20 else 0.0
-                raw_gaps[v] = lr - b_prev
-                valid_v[v] = True
-            else:
-                raw_gaps[v] = np.nan
-                valid_v[v] = False
-
-        prem_raw = row.get(f"{a}_prem")
-        prem = float(prem_raw) if prem_raw is not None else np.nan
-        prem_mean = float(np.mean(self.prem_win)) if len(self.prem_win) >= 10 else np.nan
-
-        for v, lr in new_lrs.items():
-            if self.bias_cnt[v] == 0:
-                self.bias[v] = lr
-            else:
-                self.bias[v] = (1.0 - self.alpha_bias) * self.bias[v] + self.alpha_bias * lr
-            self.bias_cnt[v] += 1
-        if np.isfinite(prem):
-            self.prem_win.append(prem)
-
-        if not np.isfinite(sig10) or not np.isfinite(prem_mean) or not np.isfinite(prem):
-            return None
-
-        cb_ok = valid_v["cb"] or valid_v["cb_usd"]
-        cb_gap = raw_gaps["cb"] if valid_v["cb"] else (raw_gaps["cb_usd"] if valid_v["cb_usd"] else 0.0)
-        w_sum = 0.30 * valid_v["bin"] + 0.25 * valid_v["byb"] + 0.25 * valid_v["okx"] + 0.20 * cb_ok
-        if w_sum <= 0.20:
-            return None
-        leaders = (
-            (0.30 * (raw_gaps["bin"] if valid_v["bin"] else 0.0)
-             + 0.25 * (raw_gaps["byb"] if valid_v["byb"] else 0.0)
-             + 0.25 * (raw_gaps["okx"] if valid_v["okx"] else 0.0)
-             + 0.20 * cb_gap)
-            / w_sum
-        )
-        self.last_lead_raw = leaders
-
-        live_const = []
-        for v in CONST_VENUES:
-            g = cb_gap if (v == "cb" and cb_ok) else (raw_gaps[v] if valid_v[v] else np.nan)
-            if np.isfinite(g):
-                live_const.append(g)
-        n_live = len(live_const)
-        if n_live == 0:
-            return None
-        shadow_med = float(np.median(live_const))
-        unanimous = (sum(1 for g in live_const if g > 0) - sum(1 for g in live_const if g < 0)) / float(n_live)
-
-        w_perp = 0.5 * valid_v["byb_perp"] + 0.5 * valid_v["okx_perp"]
-        ext_perp = (
-            (0.5 * (raw_gaps["byb_perp"] if valid_v["byb_perp"] else 0.0)
-             + 0.5 * (raw_gaps["okx_perp"] if valid_v["okx_perp"] else 0.0))
-            / w_perp
-        ) if w_perp > 0 else 0.0
-        prem_gap = prem - prem_mean
-
-        def _snr(x: float) -> float:
-            return float(np.clip(x / sig10, -8.0, 8.0))
-
-        score = (
-            0.34 * _snr(leaders)
-            + 0.24 * _snr(shadow_med)
-            + 0.24 * _snr(ext_perp)
-            + 0.14 * _snr(prem_gap)
-            + 0.04 * _snr(other_lead_raw)
-        )
-        self.last_score = score
-        return {
-            "idx": idx,
-            "score": score,
-            "lead_bps": leaders * 10000.0,
-            "med_bps": shadow_med * 10000.0,
-            "perp_bps": ext_perp * 10000.0,
-            "sig10_bps": sig10 * 10000.0,
-            "unanimous": unanimous,
-            "n_live": n_live,
-        }
+# DynamicV2AssetTracker is imported directly from feeds_1s so Test Arena & Prod stay 100% identical!
 
 
 async def refresh_v8_cross_venue(
@@ -425,6 +304,7 @@ class Paper5SlotAccount:
         max_slots_by_horizon: dict[int, int] | None = None,
         reserve_slots_for_10m: int = 0,
         v7_cooldown_sec: int = 120,
+        v7_cross_horizon_cooldown_sec: int = 0,
         s1_cooldown_sec: int = 180,
         same_dir_only_per_sym: bool = False,
     ):
@@ -434,12 +314,15 @@ class Paper5SlotAccount:
         self.max_slots_by_horizon = max_slots_by_horizon or {}
         self.reserve_slots_for_10m = reserve_slots_for_10m
         self.v7_cooldown_sec = v7_cooldown_sec
+        self.v7_cross_horizon_cooldown_sec = v7_cross_horizon_cooldown_sec
         self.s1_cooldown_sec = s1_cooldown_sec
         self.same_dir_only_per_sym = same_dir_only_per_sym
 
         self.open_orders: list[PendingPaperOrder] = []
         self.last_fire_v7: dict[tuple[str, int], float] = {}
+        self.last_fire_v7_asset_dir: dict[tuple[str, str], float] = {}
         self.last_fire_1s: dict[str, float] = {}
+        self.sniper_opened = 0
         self.seq = 0
         self.started_ts = time.time()
         self.rej_slot = 0
@@ -483,6 +366,7 @@ class Paper5SlotAccount:
         lead_bps: float,
         trigger_idx: float,
         eval_ms: float = 0.0,
+        trigger_tag: str = "",
     ) -> tuple[bool, str]:
         now = time.time()
         now_sec = int(now)
@@ -492,6 +376,11 @@ class Paper5SlotAccount:
             if (now - self.last_fire_v7.get((symbol, horizon_m), 0.0)) < self.v7_cooldown_sec:
                 self.rej_cd += 1
                 return False, "cooldown"
+            if self.v7_cross_horizon_cooldown_sec > 0 and (
+                now - self.last_fire_v7_asset_dir.get((symbol, direction), 0.0)
+            ) < self.v7_cross_horizon_cooldown_sec:
+                self.rej_cd += 1
+                return False, f"cross_horizon_cd({self.v7_cross_horizon_cooldown_sec}s)"
         else:
             if (now - self.last_fire_1s.get(symbol, 0.0)) < self.s1_cooldown_sec:
                 self.rej_cd += 1
@@ -532,12 +421,16 @@ class Paper5SlotAccount:
         self.stats["opened"] += 1
         if engine == "bot_v7":
             self.last_fire_v7[(symbol, horizon_m)] = now
+            self.last_fire_v7_asset_dir[(symbol, direction)] = now
         else:
             self.last_fire_1s[symbol] = now
+            if trigger_tag.startswith("sniper"):
+                self.sniper_opened += 1
+        t_lbl = f" trig={trigger_tag}" if trigger_tag else ""
         print(
             f"[{utc_str(now)}] [{self.name.upper():10s}][{engine:6s}] {symbol} {horizon_m:2d}m {direction:5s} "
             f"sc={score:+.4f} lead={lead_bps:+.1f}bp idx={trigger_idx:.2f} open={len(active)+1}/5 "
-            f"eval={eval_ms:.0f}ms phase={(now%60)*1000:.0f}ms",
+            f"eval={eval_ms:.0f}ms phase={(now%60)*1000:.0f}ms{t_lbl}",
             flush=True,
         )
         return True, oid
@@ -616,6 +509,7 @@ class Paper5SlotAccount:
             "track": self.name,
             "elapsed_hours": round(elapsed_d * 24.0, 3),
             "opened": self.stats["opened"],
+            "sniper_opened": self.sniper_opened,
             "open_now": len(self._active_slot_orders(int(time.time()))),
             "settled": s,
             "projected_per_day": round(self.stats["opened"] / elapsed_d, 1),
@@ -634,15 +528,19 @@ class Paper5SlotAccount:
 def load_challenger_cfg() -> dict[str, Any]:
     default = {
         "s1_score_thr": 0.70,
-        "s1_min_lead_bps": 8.0,
+        "s1_min_lead_bps": 10.0,
         "s1_min_unanimous": 0.0,
         "s1_cooldown_sec": 180,
-        "v8_adaptive_daily": 100,
-        "v8_min_threshold": 0.580,
+        "s1_sniper_enabled": True,
+        "s1_sniper_fire_ms": 870,
+        "v8_adaptive_daily": 70,
+        "v8_adaptive_window_hours": 48,
+        "v8_min_threshold": 0.595,
         "v8_fallback_threshold": 0.595,
-        "v8_max_slots_by_horizon": {"60": 1, "30": 2},
+        "v8_max_slots_by_horizon": {"60": 1, "30": 1},
+        "v8_cross_horizon_cooldown_sec": 600,
         "v8_reserve_slots_for_10m": 2,
-        "dual_veto_shadow_thr": -0.10,
+        "dual_veto_shadow_thr": -0.15,
         "same_dir_only_per_sym": False,
     }
     if CHALL_CFG_PATH.exists():
@@ -920,6 +818,7 @@ async def run_arena() -> None:
         max_slots_by_horizon=hcap_chall,
         reserve_slots_for_10m=int(cfg.get("v8_reserve_slots_for_10m", 2)),
         v7_cooldown_sec=120,
+        v7_cross_horizon_cooldown_sec=int(cfg.get("v8_cross_horizon_cooldown_sec", 600)),
         s1_cooldown_sec=int(cfg.get("s1_cooldown_sec", 180)),
         same_dir_only_per_sym=bool(cfg.get("same_dir_only_per_sym", False)),
     )
@@ -940,10 +839,11 @@ async def run_arena() -> None:
         persist_path=ARENA_DIR / "champ_adapt.npy", min_threshold=0.590,
     )
     chall_adapt = CausalAdaptiveThreshold(
-        target_daily=int(cfg.get("v8_adaptive_daily", 100)), n_streams=6,
+        target_daily=int(cfg.get("v8_adaptive_daily", 70)), n_streams=6,
         fallback_threshold=float(cfg.get("v8_fallback_threshold", 0.595)),
         persist_path=ARENA_DIR / "chall_adapt.npy",
-        min_threshold=float(cfg.get("v8_min_threshold", 0.580)),
+        min_threshold=float(cfg.get("v8_min_threshold", 0.595)),
+        window_hours=int(cfg.get("v8_adaptive_window_hours", 48)),
     )
 
     # 1s trackers: Champion (static weights) vs Challenger (V2 DynWt + cb_usd fallback)
@@ -1115,9 +1015,65 @@ async def run_arena() -> None:
             "eth": int(state_1s.fut_idx_event_sec.get("eth") or 0),
         }
         delta_ring = {"btc": deque(maxlen=60), "eth": deque(maxlen=60)}
+        last_chall_1s_emit: dict[str, int] = {"btc": -10**9, "eth": -10**9}
         last_ring_sec = int(time.time())
         last_warmup_save = time.time()
         last_summary = 0.0
+
+        async def _challenger_sniper_loop():
+            last_sn_sec = int(time.time())
+            fire_ms = max(650, min(940, int(cfg.get("s1_sniper_fire_ms", 870))))
+            while True:
+                try:
+                    now_s = time.time()
+                    cur_s = int(now_s)
+                    target_t = (cur_s if (cur_s > last_sn_sec and (now_s - cur_s) * 1000.0 < fire_ms) else (cur_s + 1)) + fire_ms / 1000.0
+                    sleep_d = target_t - time.time()
+                    if sleep_d > 0.002:
+                        await asyncio.sleep(sleep_d)
+                    fire_now = time.time()
+                    fire_sec = int(fire_now)
+                    if fire_sec <= last_sn_sec:
+                        await asyncio.sleep(0.05)
+                        continue
+                    last_sn_sec = fire_sec
+                    if not bool(cfg.get("s1_sniper_enabled", True)):
+                        continue
+                    now_ms_s = int(fire_now * 1000)
+                    row_s = state_1s.snapshot_row(fire_sec)
+                    for a, sym in (("btc", "BTCUSDT"), ("eth", "ETHUSDT")):
+                        if len(delta_ring[a]) < 3:
+                            continue
+                        idx_age = now_ms_s - int(state_1s.fut_idx_recv_ms.get(a) or 0)
+                        bbo_age = now_ms_s - state_1s.latest_const_upd_ms(a)
+                        if idx_age > 1350 or bbo_age > 450:
+                            continue
+                        oa = "eth" if a == "btc" else "btc"
+                        sig_p = tr_chall[a].peek_subsecond(row_s, other_lead_raw=tr_chall[oa].last_lead_raw)
+                        if sig_p is None or sig_p["n_live"] < 5 or abs(sig_p["score"]) < float(cfg["s1_score_thr"]):
+                            continue
+                        d_v = "LONG" if sig_p["score"] >= 0 else "SHORT"
+                        s_lead = sig_p["lead_bps"] if d_v == "LONG" else -sig_p["lead_bps"]
+                        s_unan = sig_p["unanimous"] if d_v == "LONG" else -sig_p["unanimous"]
+                        if s_lead < float(cfg["s1_min_lead_bps"]) or s_unan < float(cfg.get("s1_min_unanimous", 0.0)):
+                            continue
+                        target_lock_sec = fire_sec + 1
+                        if (target_lock_sec - last_chall_1s_emit[a]) < 3:
+                            continue
+                        last_chall_1s_emit[a] = target_lock_sec
+                        chall_acc.try_place(
+                            engine="bot_1s", symbol=sym, direction=d_v, horizon_m=10,
+                            score=sig_p["score"], lead_bps=sig_p["lead_bps"],
+                            trigger_idx=sig_p["idx"], eval_ms=float(bbo_age),
+                            trigger_tag=f"sniper@{fire_ms}ms",
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    print(f"[{utc_str(time.time())}] [Arena Sniper Warn] {exc}", flush=True)
+                    await asyncio.sleep(0.2)
+
+        sniper_task = asyncio.create_task(_challenger_sniper_loop())
 
         try:
             while True:
@@ -1178,7 +1134,7 @@ async def run_arena() -> None:
                                     trigger_idx=sig_c["idx"], eval_ms=float(ws_jitter),
                                 )
 
-                    # Track B: Challenger 1s V2 DynWt
+                    # Track B: Challenger 1s V2 DynWt (@markPrice@1s fallback if T.870s sniper didn't already fire)
                     if sig_v2 is not None and sig_v2["n_live"] >= 5 and abs(sig_v2["score"]) >= float(cfg["s1_score_thr"]):
                         d_v = "LONG" if sig_v2["score"] >= 0 else "SHORT"
                         s_lead = sig_v2["lead_bps"] if d_v == "LONG" else -sig_v2["lead_bps"]
@@ -1190,11 +1146,13 @@ async def run_arena() -> None:
                                     f"ld={sig_v2['lead_bps']:+.1f}bp recv_age={recv_age}ms jitter={ws_jitter}ms",
                                     flush=True,
                                 )
-                            else:
+                            elif (ev_sec - last_chall_1s_emit[a]) >= 3:
+                                last_chall_1s_emit[a] = ev_sec
                                 chall_acc.try_place(
                                     engine="bot_1s", symbol=sym, direction=d_v, horizon_m=10,
                                     score=sig_v2["score"], lead_bps=sig_v2["lead_bps"],
                                     trigger_idx=sig_v2["idx"], eval_ms=float(ws_jitter),
+                                    trigger_tag="mark@60ms",
                                 )
 
                 # Attack #1 Challenger V8 Phase B Trigger at EXACT `:00.05s` (once both BTC & ETH `:00` ticks arrive!)
@@ -1281,10 +1239,11 @@ async def run_arena() -> None:
                     os.replace(tmp, ARENA_DIR / "arena_summary.json")
         finally:
             save_warmup_jsonl(WARMUP_1S_PATH, list(warmup_ring))
+            sniper_task.cancel()
             m1_task.cancel()
             for t in ws_tasks:
                 t.cancel()
-            await asyncio.gather(m1_task, *ws_tasks, return_exceptions=True)
+            await asyncio.gather(sniper_task, m1_task, *ws_tasks, return_exceptions=True)
 
 
 if __name__ == "__main__":

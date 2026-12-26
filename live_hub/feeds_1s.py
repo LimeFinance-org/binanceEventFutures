@@ -40,6 +40,14 @@ class Shadow1sFeedState:
             self.mid[(venue, asset)] = 0.5 * (bid + ask)
             self.upd_ms[(venue, asset)] = ts_ms if ts_ms else int(time.time() * 1000)
 
+    def latest_const_upd_ms(self, asset: str) -> int:
+        best = 0
+        for v in CONST_VENUES + ("cb_usd",):
+            u = int(self.upd_ms.get((v, asset), 0) or 0)
+            if u > best:
+                best = u
+        return best
+
     def snapshot_row(self, sec_ts: int) -> dict:
         now_ms = int(time.time() * 1000)
         row: dict[str, float | int] = {"ts_sec": sec_ts}
@@ -150,6 +158,7 @@ class DynamicV2AssetTracker:
       - EWMA 600s bias for ALL venues including `cb_usd` (100% live fallback when Coinbase USDT is stale!)
       - Dynamic active-venue leader weight renormalization (eliminates 20% shrinkage on venue dropouts)
       - True NaN-median across live constituent venues + 8-venue unanimity + dual external perp + cross-asset lead!
+      - Read-only `peek_subsecond()` for zero-side-effect T.870s sub-second sniper evaluation (strictly causal).
     """
 
     def __init__(self, asset: str):
@@ -161,52 +170,47 @@ class DynamicV2AssetTracker:
         self.prev_idx: float = np.nan
         self.r2_win: deque[float] = deque(maxlen=300)
         self.prem_win: deque[float] = deque(maxlen=120)
+        self.idx_hist: deque[tuple[int, float]] = deque(maxlen=90)
         self.last_lead_raw: float = 0.0
         self.last_score: float = 0.0
 
-    def step(self, row: dict, other_lead_raw: float = 0.0) -> dict | None:
-        a = self.asset
-        idx = _f(row.get(f"{a}_idx"))
-        if not np.isfinite(idx) or idx <= 0.0:
-            return None
-        if np.isfinite(self.prev_idx) and self.prev_idx > 0.0:
-            r1 = float(np.log(idx / self.prev_idx))
-            self.r2_win.append(r1 * r1)
-        self.prev_idx = idx
-
-        sig10 = (
-            max(float(np.sqrt(np.mean(self.r2_win)) * np.sqrt(600.0)), 1.5e-4)
-            if len(self.r2_win) >= 30
-            else np.nan
+    def _compute_telemetry(self, sec_ts: int, idx: float, bin_px: float) -> tuple[float, float, float]:
+        """Strictly causal exact log-return telemetry (mirror-antisymmetric to ~1e-12): (bin_gap_bps, mom10_bps, mom60_bps)."""
+        bin_gap_bps = (
+            float(np.log(bin_px / idx) * 10000.0)
+            if (np.isfinite(bin_px) and bin_px > 0.0 and np.isfinite(idx) and idx > 0.0)
+            else 0.0
         )
+        mom10_bps = 0.0
+        mom60_bps = 0.0
+        if self.idx_hist and sec_ts > 0 and np.isfinite(idx) and idx > 0.0:
+            ref10 = np.nan
+            ref60 = np.nan
+            for t_h, p_h in self.idx_hist:
+                dt = sec_ts - t_h
+                if 10 <= dt <= 25:
+                    ref10 = p_h
+                if 60 <= dt <= 90:
+                    ref60 = p_h
+            if np.isfinite(ref10) and ref10 > 0.0:
+                mom10_bps = float(np.log(idx / ref10) * 10000.0)
+            if np.isfinite(ref60) and ref60 > 0.0:
+                mom60_bps = float(np.log(idx / ref60) * 10000.0)
+        return bin_gap_bps, mom10_bps, mom60_bps
 
-        raw_gaps: dict[str, float] = {}
-        valid_v: dict[str, bool] = {}
-        new_lrs: dict[str, float] = {}
-        for v in self.venues:
-            px = _f(row.get(f"{a}_{v}_mid"))
-            if np.isfinite(px) and px > 0.0:
-                lr = float(np.log(px / idx))
-                new_lrs[v] = lr
-                b_prev = self.bias[v] if self.bias_cnt[v] >= 20 else 0.0
-                raw_gaps[v] = lr - b_prev
-                valid_v[v] = True
-            else:
-                raw_gaps[v] = np.nan
-                valid_v[v] = False
-
-        prem = _f(row.get(f"{a}_prem"))
-        prem_mean = float(np.mean(self.prem_win)) if len(self.prem_win) >= 10 else np.nan
-
-        for v, lr in new_lrs.items():
-            if self.bias_cnt[v] == 0:
-                self.bias[v] = lr
-            else:
-                self.bias[v] = (1.0 - self.alpha_bias) * self.bias[v] + self.alpha_bias * lr
-            self.bias_cnt[v] += 1
-        if np.isfinite(prem):
-            self.prem_win.append(prem)
-
+    def _score_from_gaps(
+        self,
+        *,
+        idx: float,
+        sec_ts: int,
+        bin_px: float,
+        raw_gaps: dict[str, float],
+        valid_v: dict[str, bool],
+        prem: float,
+        prem_mean: float,
+        sig10: float,
+        other_lead_raw: float,
+    ) -> dict | None:
         if not np.isfinite(sig10) or not np.isfinite(prem_mean) or not np.isfinite(prem):
             return None
 
@@ -224,7 +228,6 @@ class DynamicV2AssetTracker:
             )
             / w_sum
         )
-        self.last_lead_raw = leaders
 
         live_const = []
         for v in CONST_VENUES:
@@ -257,17 +260,134 @@ class DynamicV2AssetTracker:
             + 0.14 * _snr(prem_gap)
             + 0.04 * _snr(other_lead_raw)
         )
-        self.last_score = score
+        bin_gap_bps, mom10_bps, mom60_bps = self._compute_telemetry(sec_ts, idx, bin_px)
         return {
             "idx": idx,
             "score": score,
+            "lead_raw": leaders,
             "lead_bps": leaders * 10000.0,
             "med_bps": shadow_med * 10000.0,
             "perp_bps": ext_perp * 10000.0,
             "sig10_bps": sig10 * 10000.0,
             "unanimous": unanimous,
             "n_live": n_live,
+            "bin_gap_bps": bin_gap_bps,
+            "mom10_bps": mom10_bps,
+            "mom60_bps": mom60_bps,
         }
+
+    def peek_subsecond(self, row: dict, other_lead_raw: float = 0.0) -> dict | None:
+        """
+        Pure read-only sub-second evaluation (ZERO state mutation).
+        Reads ONLY already-arrived constituent BBO + latest official idx & already-warmed EWMA/RV/prem windows.
+        Strictly causal and 100% mirror-antisymmetric.
+        """
+        a = self.asset
+        idx = _f(row.get(f"{a}_idx"))
+        if not np.isfinite(idx) or idx <= 0.0:
+            return None
+        if len(self.r2_win) < 30 or len(self.prem_win) < 10:
+            return None
+        sig10 = max(float(np.sqrt(np.mean(self.r2_win)) * np.sqrt(600.0)), 1.5e-4)
+        prem_mean = float(np.mean(self.prem_win))
+        prem = _f(row.get(f"{a}_prem"))
+        if not np.isfinite(prem):
+            return None
+
+        raw_gaps: dict[str, float] = {}
+        valid_v: dict[str, bool] = {}
+        for v in self.venues:
+            px = _f(row.get(f"{a}_{v}_mid"))
+            if np.isfinite(px) and px > 0.0:
+                lr = float(np.log(px / idx))
+                b_prev = self.bias[v] if self.bias_cnt[v] >= 20 else 0.0
+                raw_gaps[v] = lr - b_prev
+                valid_v[v] = True
+            else:
+                raw_gaps[v] = np.nan
+                valid_v[v] = False
+
+        sec_ts = int(row.get("ts_sec") or 0)
+        bin_px = _f(row.get(f"{a}_bin_mid"))
+        return self._score_from_gaps(
+            idx=idx,
+            sec_ts=sec_ts,
+            bin_px=bin_px,
+            raw_gaps=raw_gaps,
+            valid_v=valid_v,
+            prem=prem,
+            prem_mean=prem_mean,
+            sig10=sig10,
+            other_lead_raw=other_lead_raw,
+        )
+
+    def step(self, row: dict, other_lead_raw: float = 0.0) -> dict | None:
+        a = self.asset
+        idx = _f(row.get(f"{a}_idx"))
+        if not np.isfinite(idx) or idx <= 0.0:
+            return None
+        if np.isfinite(self.prev_idx) and self.prev_idx > 0.0:
+            r1 = float(np.log(idx / self.prev_idx))
+            self.r2_win.append(r1 * r1)
+        self.prev_idx = idx
+
+        sec_ts = int(row.get("ts_sec") or 0)
+        sig10 = (
+            max(float(np.sqrt(np.mean(self.r2_win)) * np.sqrt(600.0)), 1.5e-4)
+            if len(self.r2_win) >= 30
+            else np.nan
+        )
+
+        raw_gaps: dict[str, float] = {}
+        valid_v: dict[str, bool] = {}
+        new_lrs: dict[str, float] = {}
+        for v in self.venues:
+            px = _f(row.get(f"{a}_{v}_mid"))
+            if np.isfinite(px) and px > 0.0:
+                lr = float(np.log(px / idx))
+                new_lrs[v] = lr
+                b_prev = self.bias[v] if self.bias_cnt[v] >= 20 else 0.0
+                raw_gaps[v] = lr - b_prev
+                valid_v[v] = True
+            else:
+                raw_gaps[v] = np.nan
+                valid_v[v] = False
+
+        prem = _f(row.get(f"{a}_prem"))
+        prem_mean = float(np.mean(self.prem_win)) if len(self.prem_win) >= 10 else np.nan
+        bin_px = _f(row.get(f"{a}_bin_mid"))
+
+        out = self._score_from_gaps(
+            idx=idx,
+            sec_ts=sec_ts,
+            bin_px=bin_px,
+            raw_gaps=raw_gaps,
+            valid_v=valid_v,
+            prem=prem,
+            prem_mean=prem_mean,
+            sig10=sig10,
+            other_lead_raw=other_lead_raw,
+        )
+
+        for v, lr in new_lrs.items():
+            if self.bias_cnt[v] == 0:
+                self.bias[v] = lr
+            else:
+                self.bias[v] = (1.0 - self.alpha_bias) * self.bias[v] + self.alpha_bias * lr
+            self.bias_cnt[v] += 1
+        if np.isfinite(prem):
+            self.prem_win.append(prem)
+        if sec_ts > 0:
+            if not self.idx_hist or sec_ts > self.idx_hist[-1][0]:
+                self.idx_hist.append((sec_ts, idx))
+            elif sec_ts == self.idx_hist[-1][0]:
+                self.idx_hist[-1] = (sec_ts, idx)
+
+        if out is None:
+            return None
+        self.last_lead_raw = float(out["lead_raw"])
+        self.last_score = float(out["score"])
+        return out
 
 
 def load_warmup_jsonl(warmup_path: Path, trackers: dict[str, OnlineAssetTracker | DynamicV2AssetTracker]) -> int:

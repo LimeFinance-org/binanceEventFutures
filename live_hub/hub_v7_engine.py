@@ -180,12 +180,14 @@ class CausalAdaptiveThreshold:
         fallback_threshold: float,
         persist_path: Path,
         min_threshold: float = 0.590,
+        window_hours: int = 168,
     ):
         self.target_daily = int(target_daily)
         self.n_streams = max(1, int(n_streams))
         self.fallback_threshold = float(fallback_threshold)
         self.min_threshold = float(min_threshold)
-        self.max_len = 7 * 1440 * self.n_streams
+        self.window_hours = max(6, int(window_hours))
+        self.max_len = int(round((self.window_hours / 24.0) * 1440 * self.n_streams))
         self.persist_path = persist_path
         self.buf: deque[float] = deque(maxlen=self.max_len)
         self._last_save_ts = 0.0
@@ -197,6 +199,14 @@ class CausalAdaptiveThreshold:
                         self.buf.append(float(v))
             except Exception:
                 pass
+
+    def set_window_hours(self, window_hours: int) -> None:
+        wh = max(6, int(window_hours))
+        if wh == self.window_hours:
+            return
+        self.window_hours = wh
+        self.max_len = int(round((wh / 24.0) * 1440 * self.n_streams))
+        self.buf = deque(list(self.buf)[-self.max_len:], maxlen=self.max_len)
 
     def current_threshold(self) -> float:
         if self.target_daily <= 0 or len(self.buf) < max(200, 120 * self.n_streams):
@@ -1651,13 +1661,14 @@ async def run_v7_engine() -> None:
             n_streams=2 * len(allowed_h),
             fallback_threshold=float(cfg.get("v7_threshold", 0.595)),
             persist_path=ADAPT_PATH_V8,
-            min_threshold=float(cfg.get("v7_min_threshold", 0.580)),
+            min_threshold=float(cfg.get("v7_min_threshold", 0.595)),
+            window_hours=int(cfg.get("v7_adaptive_window_hours", 48)),
         )
         print(
-            f"=== LimeEvent Hub Shared V8.0 8-Family Two-Phase (<0.2s) Zero-Delay Engine ===\n"
+            f"=== LimeEvent Hub Shared V8.1 8-Family Two-Phase (<0.2s) Zero-Delay Engine ===\n"
             f"  Loaded Models : V8 {v8_hs}m (allowed={allowed_h}, meta=pure_epi)\n"
-            f"  Adaptive Buf  : {len(adapt.buf)} rows | target={adapt.target_daily}/d | cur_thr={adapt.current_threshold()*100:.2f}% (floor={adapt.min_threshold*100:.2f}%)\n"
-            f"  Veto / Caps   : shadow_veto={float(cfg.get('v7_shadow_veto_thr', -0.15)):+.2f} | 60m<={int(cfg.get('v7_max_slots_60m', 1))}, 30m<={int(cfg.get('v7_max_slots_30m', 2))}\n"
+            f"  Adaptive Buf  : {len(adapt.buf)} rows ({adapt.window_hours}h) | target={adapt.target_daily}/d | cur_thr={adapt.current_threshold()*100:.2f}% (floor={adapt.min_threshold*100:.2f}%)\n"
+            f"  Veto / Caps   : shadow_veto={float(cfg.get('v7_shadow_veto_thr', -0.15)):+.2f} | 60m<={int(cfg.get('v7_max_slots_60m', 1))}, 30m<={int(cfg.get('v7_max_slots_30m', 1))}, xh_cd={int(cfg.get('v7_cross_horizon_cooldown_sec', 600))}s\n"
             f"  Gateway URL   : {GATEWAY_URL}\n",
             flush=True,
         )
@@ -1979,7 +1990,8 @@ async def _run_v8_two_phase_loop(
             v7_global_on = bool(cfg.get("v7_engine_enabled", True))
             adapt.target_daily = int(cfg.get("v7_adaptive_daily", 70))
             adapt.fallback_threshold = float(cfg.get("v7_threshold", 0.595))
-            adapt.min_threshold = float(cfg.get("v7_min_threshold", 0.580))
+            adapt.min_threshold = float(cfg.get("v7_min_threshold", 0.595))
+            adapt.set_window_hours(int(cfg.get("v7_adaptive_window_hours", 48)))
             veto_thr = float(cfg.get("v7_shadow_veto_thr", -0.15))
 
             th_now = adapt.current_threshold()
@@ -2057,7 +2069,7 @@ async def _run_v8_two_phase_loop(
             await post_status({
                 "ready": True,
                 "stage": "running",
-                "engine_version": "V8.0",
+                "engine_version": "V8.1",
                 "horizons": allowed_h,
                 "threshold_pct": round(th_now * 100.0, 2),
                 "top_conf_pct": round(top_conf * 100.0, 2),

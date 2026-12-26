@@ -186,16 +186,27 @@ DEFAULT_ENGINE_CONFIG: dict[str, Any] = {
     "global_trading_enabled": True,
     "v7_engine_enabled": True,
     "v7_adaptive_daily": 70,
+    "v7_adaptive_window_hours": 48,
     "v7_threshold": 0.595,
-    "v7_min_threshold": 0.580,
+    "v7_min_threshold": 0.595,
     "v7_max_slots_60m": 1,
-    "v7_max_slots_30m": 2,
+    "v7_max_slots_30m": 1,
+    "v7_cross_horizon_cooldown_sec": 600,
     "v7_shadow_veto_thr": -0.15,
     "shadow_1s_engine_enabled": True,
     "shadow_1s_threshold": 0.70,
     "shadow_1s_min_lead_bps": 10.0,
     "shadow_1s_max_ws_jitter_ms": 450,
     "shadow_1s_horizon_m": 10,
+    # Zero-parameter sub-second pre-boundary sniper (fires at T + fire_ms using ONLY <=now arrived BBO):
+    "shadow_1s_sniper_enabled": True,
+    "shadow_1s_sniper_fire_ms": 870,
+    # Empty list = all enabled accounts; set e.g. ["k1"] for single-account canary
+    "shadow_1s_sniper_accounts": [],
+    # Optional passive-telemetry filters (0.0 = DISABLED by default to avoid overfitting!)
+    "shadow_1s_max_mom10_bps": 0.0,
+    "shadow_1s_max_mom60_bps": 0.0,
+    "shadow_1s_min_bin_ratio": 0.0,
     "min_const_live": 5,
     # Binance official schedule guards (keep signal detection 24/7, skip live order placement only):
     # 1) Weekly weekend market close effective 2026-12-26 08:00 UTC+8 (= Sat 00:00 UTC -> Mon 00:00 UTC)
@@ -339,6 +350,7 @@ class AccountRuntime:
         self.prev_ongoing_ids: set[int] = set()
         self.pending_reservations: list[dict[str, Any]] = []
         self.last_fire_v7: dict[tuple[str, int], float] = {}
+        self.last_fire_v7_asset_dir: dict[tuple[str, str], float] = {}
         self.last_fire_1s: dict[str, float] = {}
         self.full_synced: bool = False
         self.last_closed_sync: float = 0.0
@@ -662,6 +674,9 @@ class AccountRuntime:
         score: float,
         lead_bps: float,
         before_ids: set[int],
+        send_ts: float = 0.0,
+        trigger_tag: str = "",
+        idx_price: float = 0.0,
     ) -> None:
         try:
             await asyncio.sleep(0.25)
@@ -676,6 +691,20 @@ class AccountRuntime:
                     row["score"] = score
                     row["lead_bps"] = lead_bps
                     matched = True
+                    # Live slippage & lock-in boundary audit for 1s sniper verification
+                    if engine == "bot_1s" and send_ts > 0.0 and row.get("open_ts") and row.get("open_price"):
+                        open_ts_v = float(row["open_ts"])
+                        open_px_v = float(row["open_price"])
+                        wait_s = open_ts_v - send_ts
+                        sgn = 1.0 if direction == "LONG" else -1.0
+                        slip_bp = (sgn * (open_px_v - idx_price) / idx_price * 10000.0) if idx_price > 0.0 else 0.0
+                        slip_warn = " [SNIPER_SLIP_OVER]" if (trigger_tag.startswith("sniper") and wait_s > 0.999) else ""
+                        print(
+                            f"[{utc_str(time.time())}] [{self.slug}][1s LOCK AUDIT] {symbol} {direction:5s} "
+                            f"trig={trigger_tag or 'mark'} send_frac=.{int((send_ts % 1.0) * 1000):03d} "
+                            f"wait={wait_s:.3f}s slip={slip_bp:+.2f}bp open={open_px_v:.2f} idx={idx_price:.2f}{slip_warn}",
+                            flush=True,
+                        )
                     break
             if matched:
                 self.store.set_kv(f"acc_ongoing:{self.account_id}", {
@@ -701,6 +730,7 @@ class AccountRuntime:
         idx_price: float = 0.0,
         engine_cfg: dict[str, Any] | None = None,
         v7_cur_thr: float | None = None,
+        trigger_tag: str = "",
     ) -> dict[str, Any]:
         """Zero-delay per-account eligibility check and concurrent Binance place-order."""
         t0 = time.perf_counter()
@@ -776,17 +806,26 @@ class AccountRuntime:
                 open_total = len(self.ongoing_rows) + in_flt_tot
                 daily_loss = float(self.account_state.get("actual_daily_loss") or 0.0)
                 binance_max_dl = float(self.account_state.get("max_daily_loss") or 0.0)
-                # V8 5-slot slow-horizon throttling (prevents 60m/30m from starving high-turnover 10m slots!)
+                # V8 5-slot slow-horizon throttling + cross-horizon same-(symbol, direction) anti-stacking lock
                 h_int = int(horizon_m)
                 ecfg = engine_cfg or {}
                 max_60m = int(ecfg.get("v7_max_slots_60m", 1))
-                max_30m = int(ecfg.get("v7_max_slots_30m", 2))
+                max_30m = int(ecfg.get("v7_max_slots_30m", 1))
+                xh_cd = int(ecfg.get("v7_cross_horizon_cooldown_sec", 600))
                 open_h = (
                     sum(1 for x in self.ongoing_rows if int(x.get("horizon_m") or 0) == h_int)
                     + sum(1 for r in self.pending_reservations if int(r.get("horizon_m") or 0) == h_int)
                 )
+                in_flt_same_v7 = any(
+                    r.get("engine") == "bot_v7" and r.get("symbol") == symbol and r.get("direction") == direction
+                    for r in self.pending_reservations
+                )
                 if open_total >= max_open_eff:
                     reason = f"max_open_reached({open_total}>={max_open_eff})"
+                elif engine == "bot_v7" and xh_cd > 0 and (
+                    in_flt_same_v7 or (now_f - self.last_fire_v7_asset_dir.get((symbol, direction), 0.0)) < xh_cd
+                ):
+                    reason = f"cross_horizon_cd({xh_cd}s)"
                 elif engine == "bot_v7" and h_int == 60 and max_60m > 0 and open_h >= max_60m:
                     reason = f"horizon_slot_cap(60m:{open_h}>={max_60m})"
                 elif engine == "bot_v7" and h_int == 30 and max_30m > 0 and open_h >= max_30m:
@@ -807,10 +846,19 @@ class AccountRuntime:
                 return {"account": self.slug, "accepted": False, "reason": reason}
 
             before_ids = {int(x["id"]) for x in self.ongoing_rows}
-            res_token = {"ts": time.time(), "amt": order_amt, "symbol": symbol, "horizon_m": int(horizon_m), "pid": None}
+            res_token = {
+                "ts": time.time(),
+                "amt": order_amt,
+                "engine": engine,
+                "symbol": symbol,
+                "direction": direction,
+                "horizon_m": int(horizon_m),
+                "pid": None,
+            }
             self.pending_reservations.append(res_token)
 
         # Fire place-order IMMEDIATELY with ZERO delay!
+        send_ts_actual = time.time()
         try:
             res = await self.client.place_order(
                 symbol_name=symbol,
@@ -823,17 +871,20 @@ class AccountRuntime:
             lat_ms = (time.perf_counter() - t0) * 1000.0
             # Update cooldown ONLY on confirmed acceptance!
             if engine == "bot_v7":
-                self.last_fire_v7[(symbol, int(horizon_m))] = time.time()
+                now_done = time.time()
+                self.last_fire_v7[(symbol, int(horizon_m))] = now_done
+                self.last_fire_v7_asset_dir[(symbol, direction)] = now_done
             elif engine == "bot_1s":
                 self.last_fire_1s[symbol] = time.time()
 
+            trig_suffix = f" trig={trigger_tag} frac=.{int((send_ts_actual % 1.0) * 1000):03d}" if trigger_tag else ""
             pid = self.store.log_placement(
                 account_id=self.account_id, ts=float(time.time()), engine=engine,
                 symbol=symbol, direction=direction, horizon_m=horizon_m,
                 order_amount=order_amt, payout_ratio=payout,
                 score=score, lead_bps=lead_bps, med_bps=med_bps, perp_bps=perp_bps,
                 n_live=n_live, idx_price=idx_price, rtt_ms=round(lat_ms, 1),
-                success=True, code=str(res.get("code") or "000000"), message=f"ok ({lat_ms:.0f}ms)",
+                success=True, code=str(res.get("code") or "000000"), message=f"ok ({lat_ms:.0f}ms){trig_suffix}",
             )
             res_token["pid"] = pid
             res_token["ts"] = time.time()
@@ -846,15 +897,18 @@ class AccountRuntime:
                 account_id=self.account_id, ts=float(cur_sec), engine=engine, symbol=symbol,
                 direction=direction, horizon_m=horizon_m, score=score, lead_bps=lead_bps,
                 med_bps=med_bps, perp_bps=perp_bps, n_live=n_live, idx_price=idx_price,
-                action="PLACED", detail=f"{order_amt:.0f}U payout={payout} rtt={lat_ms:.0f}ms {sz_tag}",
+                action="PLACED", detail=f"{order_amt:.0f}U payout={payout} rtt={lat_ms:.0f}ms {sz_tag}{trig_suffix}",
             )
             print(
                 f"[{utc_str(time.time())}] [{self.slug}][PLACED:{engine}] {symbol} {horizon_m}m {direction:5s} "
-                f"{order_amt:.0f}U ({payout*100:.0f}%) | score={score:.4f} | {sz_tag} | rtt={lat_ms:.0f}ms",
+                f"{order_amt:.0f}U ({payout*100:.0f}%) | score={score:.4f} | {sz_tag}{trig_suffix} | rtt={lat_ms:.0f}ms",
                 flush=True,
             )
             asyncio.create_task(
-                self._post_place_reconcile(pid, engine, symbol, direction, horizon_m, score, lead_bps, before_ids)
+                self._post_place_reconcile(
+                    pid, engine, symbol, direction, horizon_m, score, lead_bps, before_ids,
+                    send_ts=send_ts_actual, trigger_tag=trigger_tag, idx_price=idx_price,
+                )
             )
             return {
                 "account": self.slug,
@@ -936,6 +990,8 @@ class MultiAccountHub:
         idx_price: float = 0.0,
         engine_cfg: dict[str, Any] | None = None,
         v7_cur_thr: float | None = None,
+        trigger_tag: str = "",
+        only_account_slugs: list[str] | None = None,
     ) -> dict[str, Any]:
         """Fan-out a detected signal to ALL eligible accounts simultaneously via asyncio.gather."""
         t0 = time.perf_counter()
@@ -949,6 +1005,7 @@ class MultiAccountHub:
         blk_code, blk_detail = check_trading_schedule_blackout(now_f, int(horizon_m), self.engine_cfg)
         if blk_code:
             cur_sec = int(now_f)
+            trig_s = f" [{trigger_tag}]" if trigger_tag else ""
             self.store.log_signal(
                 account_id=None,
                 ts=float(cur_sec),
@@ -963,10 +1020,10 @@ class MultiAccountHub:
                 n_live=n_live,
                 idx_price=idx_price,
                 action=f"SKIP_{blk_code}",
-                detail=blk_detail,
+                detail=f"{blk_detail}{trig_s}",
             )
             print(
-                f"[{utc_str(cur_sec)}] [SCHEDULE SKIP:{engine}] {symbol.upper()} {int(horizon_m)}m {direction.upper()} "
+                f"[{utc_str(cur_sec)}] [SCHEDULE SKIP:{engine}]{trig_s} {symbol.upper()} {int(horizon_m)}m {direction.upper()} "
                 f"| score={score:.4f} | {blk_code}: {blk_detail}",
                 flush=True,
             )
@@ -980,6 +1037,10 @@ class MultiAccountHub:
             }
 
         rts = list(self.runtimes.values())
+        if only_account_slugs:
+            allow_set = {str(s).strip().lower() for s in only_account_slugs if str(s).strip()}
+            if allow_set:
+                rts = [rt for rt in rts if rt.slug.lower() in allow_set]
         if not rts:
             return {"ok": True, "dispatched": 0, "placed": 0, "results": []}
 
@@ -1000,6 +1061,7 @@ class MultiAccountHub:
                 idx_price=idx_price,
                 engine_cfg=self.engine_cfg,
                 v7_cur_thr=v7_cur_thr,
+                trigger_tag=trigger_tag,
             )
             for rt in rts
         ]
@@ -1405,10 +1467,142 @@ class MultiAccountHub:
                 "eth": int(state.fut_idx_event_sec.get("eth") or 0),
             }
             delta_ring: dict[str, deque[int]] = {"btc": deque(maxlen=60), "eth": deque(maxlen=60)}
+            last_sniper_emit: dict[str, int] = {"btc": -10**9, "eth": -10**9}
             last_ring_sec = int(time.time())
             last_mkt_write = 0.0
             last_warmup_save = time.time()
             last_hb = time.time()
+
+            def _passes_optional_filters(sig_d: dict[str, Any], direction: str, signed_lead: float, cfg_d: dict[str, Any]) -> tuple[bool, str]:
+                """Optional hot-configurable filters (all 0.0 = OFF by default to prevent overfitting!)."""
+                sgn = 1.0 if direction == "LONG" else -1.0
+                max_m10 = float(cfg_d.get("shadow_1s_max_mom10_bps") or 0.0)
+                max_m60 = float(cfg_d.get("shadow_1s_max_mom60_bps") or 0.0)
+                min_br = float(cfg_d.get("shadow_1s_min_bin_ratio") or 0.0)
+                sm10 = sgn * float(sig_d.get("mom10_bps") or 0.0)
+                sm60 = sgn * float(sig_d.get("mom60_bps") or 0.0)
+                sbg = sgn * float(sig_d.get("bin_gap_bps") or 0.0)
+                if max_m10 > 0.0 and sm10 > max_m10:
+                    return False, f"mom10={sm10:+.1f}bp>{max_m10:.1f}"
+                if max_m60 > 0.0 and sm60 > max_m60:
+                    return False, f"mom60={sm60:+.1f}bp>{max_m60:.1f}"
+                if min_br > 0.0 and sbg < (min_br * signed_lead):
+                    return False, f"bin_gap={sbg:+.1f}bp<{min_br:.2f}*{signed_lead:.1f}"
+                return True, f"m10={sm10:+.1f} m60={sm60:+.1f} bg={sbg:+.1f}"
+
+            async def _subsecond_sniper_loop() -> None:
+                """
+                Zero-parameter pre-boundary sniper: wakes once per second at T + fire_ms (default T.870s),
+                evaluates read-only `peek_subsecond()` using ONLY <=now arrived 8-venue BBO + latest official idx,
+                and fires ~130ms before the T+1.000s Binance whole-second lock-in boundary (cutting ~0.94s wait -> ~0.09s).
+                """
+                last_sniper_sec = int(time.time())
+                while True:
+                    try:
+                        cfg_s = self.engine_cfg
+                        fire_ms = int(cfg_s.get("shadow_1s_sniper_fire_ms") or 870)
+                        fire_ms = max(650, min(940, fire_ms))
+                        now_s = time.time()
+                        cur_s = int(now_s)
+                        target_t = (cur_s if (cur_s > last_sniper_sec and (now_s - cur_s) * 1000.0 < fire_ms) else (cur_s + 1)) + fire_ms / 1000.0
+                        sleep_d = target_t - time.time()
+                        if sleep_d > 0.002:
+                            await asyncio.sleep(sleep_d)
+
+                        fire_now = time.time()
+                        fire_sec = int(fire_now)
+                        if fire_sec <= last_sniper_sec:
+                            await asyncio.sleep(0.05)
+                            continue
+                        last_sniper_sec = fire_sec
+
+                        cfg_s = self.engine_cfg
+                        if not (bool(cfg_s.get("shadow_1s_engine_enabled", True)) and bool(cfg_s.get("shadow_1s_sniper_enabled", True))):
+                            continue
+                        thr_s = float(cfg_s.get("shadow_1s_threshold") or 0.70)
+                        min_lead_s = float(cfg_s.get("shadow_1s_min_lead_bps") if cfg_s.get("shadow_1s_min_lead_bps") is not None else 10.0)
+                        min_live_s = int(cfg_s.get("min_const_live") or 5)
+                        h_s = int(cfg_s.get("shadow_1s_horizon_m") or 10)
+                        sniper_accs = cfg_s.get("shadow_1s_sniper_accounts") or []
+                        if not isinstance(sniper_accs, list):
+                            sniper_accs = []
+
+                        now_ms_s = int(fire_now * 1000)
+                        row_s = state.snapshot_row(fire_sec)
+                        for a, sym in (("btc", "BTCUSDT"), ("eth", "ETHUSDT")):
+                            if len(delta_ring[a]) < 3:
+                                continue
+                            idx_age = now_ms_s - int(state.fut_idx_recv_ms.get(a) or 0)
+                            bbo_age = now_ms_s - state.latest_const_upd_ms(a)
+                            if idx_age > 1350 or bbo_age > 450:
+                                continue
+                            oa = "eth" if a == "btc" else "btc"
+                            sig_p = trackers[a].peek_subsecond(row_s, other_lead_raw=trackers[oa].last_lead_raw)
+                            if sig_p is None or sig_p["n_live"] < min_live_s or abs(sig_p["score"]) < thr_s:
+                                continue
+                            direction = "LONG" if sig_p["score"] >= 0.0 else "SHORT"
+                            signed_lead = sig_p["lead_bps"] if direction == "LONG" else -sig_p["lead_bps"]
+                            if signed_lead < min_lead_s:
+                                continue
+                            ok_f, f_det = _passes_optional_filters(sig_p, direction, signed_lead, cfg_s)
+                            if not ok_f:
+                                continue
+                            target_lock_sec = fire_sec + 1
+                            if (target_lock_sec - self.last_global_1s_emit[a]) < 3 or (target_lock_sec - last_sniper_emit[a]) < 3:
+                                continue
+
+                            last_sniper_emit[a] = target_lock_sec
+                            if not sniper_accs:
+                                # Full-account sniper mode: prevent T+1.06s @markPrice@1s path from double-firing
+                                self.last_global_1s_emit[a] = target_lock_sec
+
+                            trig_tag = f"sniper@{fire_ms}ms"
+
+                            async def _fanout_sniper(
+                                sym_v=sym,
+                                dir_v=direction,
+                                sig_v=dict(sig_p),
+                                h_v=h_s,
+                                thr_v=thr_s,
+                                ts_v=fire_now,
+                                tag_v=trig_tag,
+                                accs_v=list(sniper_accs),
+                                idx_a=idx_age,
+                                bbo_a=bbo_age,
+                                fd=f_det,
+                            ):
+                                res = await self.dispatch_signal_parallel(
+                                    engine="bot_1s",
+                                    symbol=sym_v,
+                                    direction=dir_v,
+                                    horizon_m=h_v,
+                                    score=sig_v["score"],
+                                    lead_bps=sig_v["lead_bps"],
+                                    med_bps=sig_v["med_bps"],
+                                    perp_bps=sig_v["perp_bps"],
+                                    n_live=sig_v["n_live"],
+                                    idx_price=sig_v["idx"],
+                                    trigger_tag=tag_v,
+                                    only_account_slugs=accs_v or None,
+                                )
+                                reason_s = str(res.get("reason") or "")
+                                if reason_s.startswith(("WEEKEND_", "FUNDING_")):
+                                    act = f"SKIP_{reason_s.split(':', 1)[0]}"
+                                    det = f"{tag_v} {reason_s} idx_age={idx_a}ms bbo_age={bbo_a}ms {fd}"
+                                else:
+                                    act = f"PLACED({res.get('placed', 0)}/{res.get('dispatched', 0)})"
+                                    det = f"{tag_v} fanout={res.get('fanout_ms', 0)}ms idx_age={idx_a}ms bbo_age={bbo_a}ms {fd}"
+                                append_1s_audit(ts_v, sym_v, dir_v, sig_v, thr_v, act, det)
+
+                            asyncio.create_task(_fanout_sniper())
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        print(f"[{utc_str(time.time())}] [SNIPER LOOP WARN] {exc}", flush=True)
+                        await asyncio.sleep(0.2)
+
+            sniper_task = asyncio.create_task(_subsecond_sniper_loop())
+            tasks.append(sniper_task)
 
             try:
                 while True:
@@ -1481,6 +1675,12 @@ class MultiAccountHub:
                                         flush=True,
                                     )
                             elif (ev_sec - self.last_global_1s_emit[a]) >= 3:
+                                ok_f, f_det = _passes_optional_filters(sig, direction, signed_lead_bps, cfg)
+                                if not ok_f:
+                                    if (ev_sec - self.last_low_lead_log_1s[a]) >= 10:
+                                        self.last_low_lead_log_1s[a] = ev_sec
+                                        append_1s_audit(now, sym, direction, sig, thr, "SKIP_FILTER", f"mark@60ms {f_det}")
+                                    continue
                                 # Debounce global dispatch per 3s (per-account cooldown is strictly independent!)
                                 self.last_global_1s_emit[a] = ev_sec
 
@@ -1493,6 +1693,7 @@ class MultiAccountHub:
                                     ts_v=now,
                                     j_ms=ws_jitter_ms,
                                     ed_ms=e_delta_ms,
+                                    fd=f_det,
                                 ):
                                     res = await self.dispatch_signal_parallel(
                                         engine="bot_1s",
@@ -1505,14 +1706,15 @@ class MultiAccountHub:
                                         perp_bps=sig_v["perp_bps"],
                                         n_live=sig_v["n_live"],
                                         idx_price=sig_v["idx"],
+                                        trigger_tag="mark@60ms",
                                     )
                                     reason_s = str(res.get("reason") or "")
                                     if reason_s.startswith(("WEEKEND_", "FUNDING_")):
                                         act = f"SKIP_{reason_s.split(':', 1)[0]}"
-                                        det = f"{reason_s} ws_delta={ed_ms}ms jitter={j_ms}ms"
+                                        det = f"mark@60ms {reason_s} ws_delta={ed_ms}ms jitter={j_ms}ms {fd}"
                                     else:
                                         act = f"PLACED({res.get('placed', 0)}/{res.get('dispatched', 0)})"
-                                        det = f"fanout={res.get('fanout_ms', 0)}ms ws_delta={ed_ms}ms jitter={j_ms}ms"
+                                        det = f"mark@60ms fanout={res.get('fanout_ms', 0)}ms ws_delta={ed_ms}ms jitter={j_ms}ms {fd}"
                                     append_1s_audit(ts_v, sym_v, dir_v, sig_v, thr_v, act, det)
 
                                 asyncio.create_task(_fanout_1s())
