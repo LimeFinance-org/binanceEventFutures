@@ -70,7 +70,12 @@ BYB_EVENT_SPECS = (
     ("ETHUSDT-15MIN-DOWN", "eth", "15m", "dn"),
 )
 FLOAT64_SUFFIXES = ("_idx", "_mark", "_fut_last", "_spot_last", "_mid", "_shadow_med", "_oi_qv")
-INT64_COLS = ("ts_sec",)
+INT64_COLS = ("ts_sec", "sn840_snap_ms")
+SN840_VENUES = (
+    "bin", "byb", "okx", "cb", "cb_usd", "gate", "kc", "bg", "mexc",
+    "byb_perp", "okx_perp",
+)
+SN840_OFFSET_SEC = 0.840
 
 
 class BybitEventBook:
@@ -219,8 +224,11 @@ BybitL2Book50 = BybitL2Book
 def _apply_compact_dtypes(df: pd.DataFrame) -> pd.DataFrame:
     """Keep int64 timestamps & float64 prices/OI at full precision; store flow/depth/ratio/spread cols as float32."""
     for col in df.columns:
-        if col in INT64_COLS:
+        if col == "ts_sec":
             df[col] = df[col].astype("int64")
+        elif col in INT64_COLS:
+            # Backward-compatible int64 (legacy rows before sn840 have NaN -> fill sentinel -1)
+            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(-1).astype("int64")
         elif col.endswith(FLOAT64_SUFFIXES):
             df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
         elif pd.api.types.is_numeric_dtype(df[col]):
@@ -549,12 +557,19 @@ class Shadow1sState:
             acc[3] = notl_usd
 
     def record_byb_liq(self, cat: str, asset: str, notl_usd: float, side: str) -> None:
+        """
+        Bybit V5 `allLiquidation` field `S` is the liquidated position side:
+          - S == 'Buy'  -> long position liquidated  -> forced SELL -> acc[1] (`*_liq_sell_qv1s`)
+          - S == 'Sell' -> short position liquidated -> forced BUY  -> acc[0] (`*_liq_buy_qv1s`)
+        Inverted case-insensitively to match Binance `@forceOrder` & OKX `liquidation-orders`.
+        """
         if notl_usd <= 0.0:
             return
         acc = self.byb_liq_sec[(cat, asset)]
-        if side == "Buy":
+        s_up = str(side).strip().upper()
+        if s_up == "SELL":
             acc[0] += notl_usd
-        elif side == "Sell":
+        elif s_up == "BUY":
             acc[1] += notl_usd
         acc[2] += 1.0
 
@@ -612,7 +627,52 @@ class Shadow1sState:
             acc[1] += notl
         acc[2] += 1.0
 
-    def snapshot_row(self, sec_ts: int) -> dict:
+    def snapshot_sn840(self) -> dict[str, float | int]:
+        """
+        Lightweight non-destructive in-memory snapshot taken at `(T-1).840s` (160ms before integer second `T`),
+        to be attached onto the immediately following `T.001s` row (`ts_sec = T`) without altering main flush timing.
+        Eliminates the 160ms sub-second lookahead bias in offline `T.840s` 1s sniper backtests.
+        """
+        now_ms = int(time.time() * 1000)
+        snap: dict[str, float | int] = {"sn840_snap_ms": now_ms}
+        for a in self.assets:
+            idx_p = self.fut_idx[a]
+            mk_p = self.fut_mark[a]
+            snap[f"{a}_sn840_prem"] = (
+                (mk_p / idx_p - 1.0) if (np.isfinite(idx_p) and idx_p > 0.0 and np.isfinite(mk_p)) else np.nan
+            )
+            latest_const_upd = 0
+            for v in SN840_VENUES:
+                upd = self.upd_ms[(v, a)]
+                max_stale = 180000 if v == "cb" else 30000
+                if upd > 0 and (now_ms - upd) <= max_stale:
+                    snap[f"{a}_{v}_sn840_mid"] = self.mid[(v, a)]
+                    if v != "byb_perp" and v != "okx_perp" and upd > latest_const_upd:
+                        latest_const_upd = upd
+                else:
+                    snap[f"{a}_{v}_sn840_mid"] = np.nan
+            snap[f"{a}_sn840_bbo_age_ms"] = (now_ms - latest_const_upd) if latest_const_upd > 0 else -1
+            # Non-destructive partial-second cross-exchange forced-liquidation totals up to .840s
+            # (Binance: [sell, buy, cnt]; Bybit: [buy, sell, cnt]; OKX: [sell, buy, cnt])
+            bin_ls, bin_lb, _ = self.liq_sec[a]
+            byb_lb, byb_ls, _ = self.byb_liq_sec[("byb", a)]
+            okx_ls, okx_lb, _ = self.okx_liq_sec[a]
+            snap[f"{a}_sn840_liq_buy_qv1s"] = float(bin_lb + byb_lb + okx_lb)
+            snap[f"{a}_sn840_liq_sell_qv1s"] = float(bin_ls + byb_ls + okx_ls)
+        return snap
+
+    def _empty_sn840(self) -> dict[str, float | int]:
+        snap: dict[str, float | int] = {"sn840_snap_ms": -1}
+        for a in self.assets:
+            snap[f"{a}_sn840_prem"] = np.nan
+            for v in SN840_VENUES:
+                snap[f"{a}_{v}_sn840_mid"] = np.nan
+            snap[f"{a}_sn840_bbo_age_ms"] = -1
+            snap[f"{a}_sn840_liq_buy_qv1s"] = np.nan
+            snap[f"{a}_sn840_liq_sell_qv1s"] = np.nan
+        return snap
+
+    def snapshot_row(self, sec_ts: int, sn840: dict[str, float | int] | None = None) -> dict:
         now_ms = int(time.time() * 1000)
         usdc_fx = self.fx_mid["usdc"]
         fdusd_fx = self.fx_mid["fdusd"]
@@ -625,6 +685,7 @@ class Shadow1sState:
             "byb_usdcusdt_mid": byb_usdc_fx,
             "gate_usdcusdt_mid": gate_usdc_fx,
         }
+        row.update(sn840 if sn840 is not None else self._empty_sn840())
         for sym, a in (("BTCUSDT", "btc"), ("ETHUSDT", "eth")):
             idx_p = self.fut_idx[a]
             mk_p = self.fut_mark[a]
@@ -2155,6 +2216,8 @@ async def run_recorder(duration_sec: int, flush_interval: int, proxy: str | None
         last_sec = int(time.time())
         last_flush = time.time()
         last_log = time.time()
+        sn840_pending: dict[str, float | int] | None = None
+        sn840_target_sec: int = -1
 
         try:
             while not stop_event.is_set():
@@ -2164,7 +2227,9 @@ async def run_recorder(duration_sec: int, flush_interval: int, proxy: str | None
                 cur_sec = int(now)
                 if cur_sec > last_sec:
                     last_sec = cur_sec
-                    row = state.snapshot_row(cur_sec)
+                    snap840 = sn840_pending if sn840_target_sec == cur_sec else None
+                    sn840_pending = None
+                    row = state.snapshot_row(cur_sec, sn840=snap840)
                     buf.append(row)
 
                     if now - last_log >= 15.0:
@@ -2172,10 +2237,12 @@ async def run_recorder(duration_sec: int, flush_interval: int, proxy: str | None
                         b_gap = ((row["btc_shadow_med"] / row["btc_idx"] - 1.0) * 10000.0) if (np.isfinite(row["btc_shadow_med"]) and np.isfinite(row["btc_idx"])) else np.nan
                         e_gap = ((row["eth_shadow_med"] / row["eth_idx"] - 1.0) * 10000.0) if (np.isfinite(row["eth_shadow_med"]) and np.isfinite(row["eth_idx"])) else np.nan
                         live_v = [v for v in ("bin", "byb", "okx", "cb", "gate", "kc", "bg", "mexc") if np.isfinite(row[f"btc_{v}_mid"])]
+                        sn_ms = int(row.get("sn840_snap_ms", -1))
+                        sn_dt = (cur_sec * 1000 - sn_ms) if sn_ms > 0 else -1
                         print(
                             f"[{utc_str(cur_sec)}] BTC idx={row['btc_idx']:.2f} ({row['btc_n_const_live']}/8: {','.join(live_v)}) gap={b_gap:+.2f}bp "
-                            f"imb={row['btc_bbo_imb']:+.2f} sp={row['btc_fut_spread_bps']:.2f}bp spot={row['btc_spot_qv1s']:.0f}({row['btc_spot_flow1s']:+.2f}) liq={int(row['btc_liq_cnt1s'])} | "
-                            f"ETH idx={row['eth_idx']:.2f} ({row['eth_n_const_live']}/8) gap={e_gap:+.2f}bp spot={row['eth_spot_qv1s']:.0f} | buf={len(buf)}",
+                            f"imb={row['btc_bbo_imb']:+.2f} sp={row['btc_fut_spread_bps']:.2f}bp spot={row['btc_spot_qv1s']:.0f}({row['btc_spot_flow1s']:+.2f}) liq={int(row['btc_liq_cnt1s'])} "
+                            f"sn840={sn_dt}ms | ETH idx={row['eth_idx']:.2f} ({row['eth_n_const_live']}/8) gap={e_gap:+.2f}bp spot={row['eth_spot_qv1s']:.0f} | buf={len(buf)}",
                             flush=True,
                         )
 
@@ -2186,7 +2253,19 @@ async def run_recorder(duration_sec: int, flush_interval: int, proxy: str | None
                         if p:
                             print(f"[{utc_str(cur_sec)}] Flushed -> {p.name} ({p.stat().st_size / 1e6:.2f} MB)", flush=True)
 
-                await asyncio.sleep(max(0.02, (last_sec + 1.0) - time.time()))
+                # Capture lightweight T.840s snapshot for the immediately following row (ts_sec = last_sec + 1)
+                # WITHOUT changing the main T.001s flush schedule.
+                now2 = time.time()
+                next_sec = last_sec + 1
+                sn_time = last_sec + SN840_OFFSET_SEC
+                if sn840_target_sec < next_sec and sn_time <= now2 < next_sec:
+                    sn840_pending = state.snapshot_sn840()
+                    sn840_target_sec = next_sec
+
+                now3 = time.time()
+                next_wake = sn_time if sn840_target_sec < next_sec else (next_sec + 0.001)
+                sleep_s = next_wake - now3
+                await asyncio.sleep(sleep_s if sleep_s > 0.002 else 0.001)
         finally:
             if buf:
                 p = flush_rows_to_parquet(buf, REC_DIR)

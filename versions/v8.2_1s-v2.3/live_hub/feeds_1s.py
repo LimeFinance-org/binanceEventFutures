@@ -1108,7 +1108,14 @@ async def ws_bybit(session: aiohttp.ClientSession, state: Shadow1sFeedState, cat
                             if not isinstance(liq, dict):
                                 continue
                             notl = float(liq.get("p") or 0.0) * float(liq.get("v") or 0.0)
-                            state.record_liq(a, str(liq.get("S", "")), notl, int(liq.get("T") or ts_ms))
+                            # Bybit V5 `allLiquidation.S` is the liquidated position side:
+                            #   'Buy'  = long position liquidated  -> forced SELL order
+                            #   'Sell' = short position liquidated -> forced BUY order
+                            # Invert case-insensitively to match Binance `@forceOrder` & OKX `liquidation-orders`.
+                            s_raw = str(liq.get("S", "")).strip().upper()
+                            order_side = "SELL" if s_raw == "BUY" else ("BUY" if s_raw == "SELL" else "")
+                            if order_side:
+                                state.record_liq(a, order_side, notl, int(liq.get("T") or ts_ms))
                         continue
                     if category == "spot":
                         bs = d.get("b") or []

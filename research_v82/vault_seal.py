@@ -10,11 +10,20 @@ PHYSICAL ANTI-SNOOPING ENFORCEMENT:
   2. 1m Double Blind Vaults:
      - Vault-1: 2026-09-09 .. 2026-12-08 (91 days)
      - Vault-2: 2026-12-09 .. 2026-12-25 (17 days virgin)
-  3. Real Lock-In Latency Yardstick (Gate 1):
-     - Primary 1s WR = `0.87 * WR(+1s) + 0.13 * WR(+2s)` (strictly unbiased Tokyo sniper distribution).
-     - Also reports pure `+1s`, pure `+2s`, average slippage (bp), ROI, EV/day, and Long%.
+  3. Real Lock-In Latency Yardstick (Gate 1) & 160ms Sub-Second Bias Guardrail:
+     - Genuine `*_sn840_mid` data ONLY: Primary 1s WR = `0.87 * WR(+1s) + 0.13 * WR(+2s)`.
+     - Legacy `T.001s` data (lacking `*_sn840_mid`): contains +160ms sub-second future spot peek
+       relative to the `T.840s` live sniper! `simulate_1s_5slot()` MUST explicitly label results
+       as `"含 160ms 子秒偏差的参考上界"` and ALWAYS output pure `+2s` conservative WR; it is
+       STRICTLY FORBIDDEN to present legacy `0.87*w1 + 0.13*w2` as unbiased `T.840s` live performance!
   4. Purged Time-Block CV (Gate 4):
      - >= 8 chronological blocks with >= 65 min (`3900s`) Purge Embargo between adjacent blocks.
+  5. Strict Anti-Snooping Blind Vault Policy (Gate 5):
+     - NEVER reopen or reuse a previously unsealed blind vault (`vault_1s_opened == True`) as a
+       blind test! Once opened, it becomes historical audit data only.
+     - Any future 1s blind-test victory declaration MUST satisfy ALL THREE assertions:
+       (a) fresh never-opened vault, (b) signals derived strictly from genuine `*_sn840_mid`
+       snapshots (`has_sn840=True`), and (c) >= 100 executed WEEKDAY trades (Mon 00:00..Sat 00:00 UTC).
 """
 
 from __future__ import annotations
@@ -41,6 +50,9 @@ PAYOUT_30M = 0.85
 STAKE = 5.0
 W_PLUS1 = 0.87
 W_PLUS2 = 0.13
+MIN_WEEKDAY_TRADES_1S_BLIND = 100
+LEGACY_T001_LABEL = "含 160ms 子秒偏差的参考上界（旧 T.001s 数据，禁止将 0.87*w1+0.13*w2 当作 T.840s 真实无偏成绩；保守下界看纯 +2s）"
+UNBIASED_SN840_LABEL = "真实 T.840s 快照无偏评估（*_sn840_mid）"
 
 
 def init_or_load_manifest() -> dict[str, Any]:
@@ -127,18 +139,71 @@ def load_1s_dev_dataset(mode: str = "rich", keep_cols: list[str] | None = None) 
     return df, mf
 
 
-def load_1s_blind_vault_oneshot(keep_cols: list[str] | None = None, warmup_sec: int = 3600) -> tuple[pd.DataFrame, int, dict[str, Any]]:
+def load_1s_blind_vault_oneshot(
+    keep_cols: list[str] | None = None,
+    warmup_sec: int = 3600,
+    *,
+    allow_reopen_legacy_audit: bool = False,
+) -> tuple[pd.DataFrame, int, dict[str, Any]]:
     """
     ONE-SHOT Blind Vault loader: returns `(df_with_causal_warmup, vault_start_ts, manifest)`.
     Includes `warmup_sec` (1h) before `vault_1s_start_ts` ONLY to warm EWMA/RV state;
     scoring MUST evaluate ONLY trades with `fire_sec >= vault_1s_start_ts`!
+
+    ANTI-SNOOPING GUARDRAIL:
+      - Re-opening an already-used blind vault (`vault_1s_opened == True`) is STRICTLY FORBIDDEN
+        for model selection or victory claims! Pass `allow_reopen_legacy_audit=True` ONLY for
+        read-only historical post-mortem audits.
+      - Any future 1s blind test MUST accumulate >= 100 weekday trades on genuine `*_sn840_mid`
+        data in a brand-new sealed window before declaring a winner.
     """
     mf = init_or_load_manifest()
+    if bool(mf.get("vault_1s_opened", False)) and not allow_reopen_legacy_audit:
+        raise RuntimeError(
+            "ANTI-SNOOPING VIOLATION: This 1s blind vault (`vault_1s_opened=True`) has ALREADY been unsealed! "
+            "Re-opening a used blind vault is strictly forbidden. Accumulate a brand-new weekday window "
+            f"(>= {MIN_WEEKDAY_TRADES_1S_BLIND} weekday trades with genuine `*_sn840_mid` snapshots) for the next blind test."
+        )
     cut = int(mf["vault_1s_start_ts"])
     files = sorted(SYNC_1S_DIR.glob("shadow_1s_2026-12-*_*.parquet"))
     df = _load_concat_1s(files, keep_cols=keep_cols)
     df = df.loc[df["ts_sec"] >= cut - warmup_sec].reset_index(drop=True)
     return df, cut, mf
+
+
+def is_binance_active_weekday_utc(ts_sec: int) -> bool:
+    """True if UTC timestamp falls in Binance Event Contract weekday session (Mon 00:00 .. Sat 00:00 UTC = Mon 08:00 .. Sat 08:00 UTC+8)."""
+    wd = pd.Timestamp(int(ts_sec), unit="s", tz="UTC").weekday()
+    return 0 <= wd <= 4
+
+
+def assert_1s_blind_victory_eligible(
+    sim_result: dict[str, Any],
+    manifest: dict[str, Any] | None = None,
+    *,
+    min_weekday_trades: int = MIN_WEEKDAY_TRADES_1S_BLIND,
+) -> dict[str, Any]:
+    """
+    Hard programmatic gate for declaring any future 1s Challenger victory on a blind test:
+      1. Vault must NOT be a previously opened/reused blind vault.
+      2. Signals MUST come from genuine `*_sn840_mid` snapshots (`has_sn840=True`, zero 160ms lookahead).
+      3. Executed trades MUST contain >= `min_weekday_trades` (default 100) active weekday trades.
+    """
+    if manifest is not None:
+        assert not bool(manifest.get("vault_1s_opened", False)), (
+            "ANTI-SNOOPING ASSERT FAILED: Cannot declare blind victory on an already-opened vault!"
+        )
+    assert bool(sim_result.get("has_sn840", False)), (
+        "160MS-LOOKAHEAD ASSERT FAILED: Input lacks genuine `*_sn840_mid` snapshots! "
+        "Legacy T.001s `0.87*w1 + 0.13*w2` is an upper bound ONLY and CANNOT declare T.840s victory."
+    )
+    trades = sim_result.get("trades") or []
+    n_weekday = sum(1 for tr in trades if is_binance_active_weekday_utc(int(tr["ts_sec"])))
+    assert n_weekday >= int(min_weekday_trades), (
+        f"SAMPLE-SIZE ASSERT FAILED: Only {n_weekday} weekday trades (< {min_weekday_trades} required) "
+        f"on genuine sn840 blind data — keep recording weekday live ticks before judging!"
+    )
+    return {"eligible": True, "has_sn840": True, "n_weekday_trades": n_weekday, "wru": sim_result.get("wru", 0.0)}
 
 
 def load_1m_435_dev_dataset() -> tuple[pd.DataFrame, dict[str, Any]]:
@@ -185,6 +250,9 @@ def simulate_1s_5slot(
     w_plus2: float = W_PLUS2,
     n_blocks: int = 8,
     purge_sec: int = 3900,
+    has_sn840: bool | None = None,
+    source_df_columns: list[str] | set[str] | None = None,
+    warn_legacy_t001: bool = True,
 ) -> dict[str, Any]:
     """
     1:1 Binance 5-slot FIFO + cooldown simulator for 1s signals (10m 80% / 30m 85%, tie=LOSS).
@@ -192,8 +260,24 @@ def simulate_1s_5slot(
       `ts_sec` (int), `asset` ("btc"|"eth"), `direction` ("LONG"|"SHORT"),
       `horizon_m` (10|30), `score` (float), `lead_bps` (float), `trigger_idx` (float).
     Strictly drops signals whose `+2s` settlement timestamp exceeds `eval_end_ts` (ZERO vault leak!).
+
+    160ms SUB-SECOND BIAS ENFORCEMENT:
+      - Pass `has_sn840=True` (or `source_df_columns=df.columns` containing `*_sn840_mid`, or set
+        `s["from_sn840"] = True` on every signal) ONLY when signals were genuinely generated from
+        `.840s` `*_sn840_mid` snapshots.
+      - Otherwise (`used_sn840 == False`, legacy `T.001s` data), the output is explicitly tagged as
+        `"UPPER_BOUND_LEGACY_T001_160MS_BIAS"`, ALWAYS exposes pure `+2s` conservative metrics,
+        and forbids treating `0.87*w1 + 0.13*w2` as unbiased `T.840s` live performance!
     """
     sigs = sorted(signals, key=lambda x: (int(x["ts_sec"]), -abs(float(x["score"]))))
+    if has_sn840 is not None:
+        used_sn840 = bool(has_sn840)
+    elif source_df_columns is not None:
+        used_sn840 = any(str(c).endswith("_sn840_mid") for c in source_df_columns)
+    else:
+        used_sn840 = bool(sigs) and all(bool(s.get("from_sn840", False)) for s in sigs)
+    eval_regime = "UNBIASED_SN840" if used_sn840 else "UPPER_BOUND_LEGACY_T001_160MS_BIAS"
+    eval_label = UNBIASED_SN840_LABEL if used_sn840 else LEGACY_T001_LABEL
     open_pos: list[tuple[int, str, int, str]] = []  # (expire_sec, asset, horizon_m, direction)
     last_fire: dict[str, int] = {}
 
@@ -263,10 +347,14 @@ def simulate_1s_5slot(
     span_days = max((eval_end_ts - eval_start_ts) / 86400.0, 1e-6)
     if n == 0:
         return {
-            "n": 0, "per_day": 0.0, "long_pct": 50.0,
+            "n": 0, "n_weekday": 0, "per_day": 0.0, "long_pct": 50.0,
+            "has_sn840": used_sn840, "eval_regime": eval_regime, "eval_label": eval_label,
+            "is_unbiased_t840": used_sn840, "wru_is_biased_upper_bound": (not used_sn840),
             "wr0": 0.0, "wr1": 0.0, "wr2": 0.0, "wru": 0.0,
+            "conservative_wr_plus2": 0.0, "conservative_roi_plus2": 0.0, "conservative_ev_day_plus2": 0.0,
+            "primary_safe_wr": 0.0,
             "pnl1": 0.0, "pnl2": 0.0, "pnlu": 0.0,
-            "roi1": 0.0, "roi2": 0.0, "roiu": 0.0, "ev_day_u": 0.0,
+            "roi1": 0.0, "roi2": 0.0, "roiu": 0.0, "ev_day_u": 0.0, "ev_day_2": 0.0,
             "slip1_bp": 0.0, "slip2_bp": 0.0, "slipu_bp": 0.0,
             "blk_wru": [], "blk_evu": [], "trades": [],
         }
@@ -278,10 +366,24 @@ def simulate_1s_5slot(
     p1_s = sum(x["p1"] for x in executed)
     p2_s = sum(x["p2"] for x in executed)
     pu_s = sum(x["pu"] for x in executed)
+    roi1 = p1_s / (n * stake) * 100.0
+    roi2 = p2_s / (n * stake) * 100.0
+    roiu = pu_s / (n * stake) * 100.0
+    ev_day_2 = p2_s / span_days
+    ev_day_u = pu_s / span_days
     sl1_m = np.mean([x["slip1_bp"] for x in executed])
     sl2_m = np.mean([x["slip2_bp"] for x in executed])
     slu_m = np.mean([x["slipu_bp"] for x in executed])
     l_pct = np.mean([x["direction"] == "LONG" for x in executed]) * 100.0
+    n_weekday = sum(1 for x in executed if is_binance_active_weekday_utc(int(x["ts_sec"])))
+
+    if (not used_sn840) and warn_legacy_t001:
+        print(
+            f"[WARN][vault_seal] {LEGACY_T001_LABEL} | "
+            f"n={n} (weekday={n_weekday}) | biased_upper_87/13={wu_m:.2f}% (w1={w1_m:.2f}%) | "
+            f"CONSERVATIVE pure +2s WR={w2_m:.2f}% (ROI={roi2:+.2f}%, EV/d={ev_day_2:+.2f}U)",
+            file=sys.stderr,
+        )
 
     # Purged chronological time-block breakdown (>= 65 min embargo!)
     blk_wru, blk_evu, blk_n = [], [], []
@@ -302,15 +404,26 @@ def simulate_1s_5slot(
 
     return {
         "n": n,
+        "n_weekday": n_weekday,
         "per_day": n / span_days,
         "span_hours": span_days * 24.0,
         "long_pct": l_pct,
+        "has_sn840": used_sn840,
+        "eval_regime": eval_regime,
+        "eval_label": eval_label,
+        "is_unbiased_t840": used_sn840,
+        "wru_is_biased_upper_bound": (not used_sn840),
+        "primary_safe_wr": wu_m if used_sn840 else w2_m,
+        "conservative_wr_plus2": w2_m,
+        "conservative_roi_plus2": roi2,
+        "conservative_ev_day_plus2": ev_day_2,
         "wr0": w0_m, "wr1": w1_m, "wr2": w2_m, "wru": wu_m,
         "pnl1": p1_s, "pnl2": p2_s, "pnlu": pu_s,
-        "roi1": p1_s / (n * stake) * 100.0,
-        "roi2": p2_s / (n * stake) * 100.0,
-        "roiu": pu_s / (n * stake) * 100.0,
-        "ev_day_u": pu_s / span_days,
+        "roi1": roi1,
+        "roi2": roi2,
+        "roiu": roiu,
+        "ev_day_u": ev_day_u,
+        "ev_day_2": ev_day_2,
         "slip1_bp": sl1_m, "slip2_bp": sl2_m, "slipu_bp": slu_m,
         "blk_wru": blk_wru, "blk_evu": blk_evu, "blk_n": blk_n,
         "trades": executed,

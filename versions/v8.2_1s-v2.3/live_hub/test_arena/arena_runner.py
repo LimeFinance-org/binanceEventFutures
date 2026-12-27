@@ -284,6 +284,7 @@ class PendingPaperOrder:
     stake: float
     fire_ts: float
     fire_sec: int
+    signal_sec: int
     trigger_idx: float
     score: float
     lead_bps: float
@@ -377,9 +378,12 @@ class Paper5SlotAccount:
         trigger_idx: float,
         eval_ms: float = 0.0,
         trigger_tag: str = "",
+        signal_sec: int | None = None,
+        idx_ring: dict[str, dict[int, float]] | None = None,
     ) -> tuple[bool, str]:
         now = time.time()
         now_sec = int(now)
+        sig_sec = int(signal_sec) if signal_sec is not None else now_sec
         active = self._active_slot_orders(now_sec)
 
         if engine == "bot_v7":
@@ -428,10 +432,19 @@ class Paper5SlotAccount:
         order = PendingPaperOrder(
             order_id=oid, track=self.name, engine=engine, symbol=symbol, direction=direction,
             horizon_m=horizon_m, payout=pay, stake=STAKE_PER_TRADE,
-            fire_ts=now, fire_sec=now_sec, trigger_idx=trigger_idx,
+            fire_ts=now, fire_sec=now_sec, signal_sec=sig_sec, trigger_idx=trigger_idx,
             score=score, lead_bps=lead_bps, eval_ms=eval_ms,
         )
-        order.entry_px[0] = trigger_idx
+        # Align ep0 strictly to `ring[fire_sec]` so every delay d in (0,1,2,3) enforces exact
+        # `settle_sec - entry_sec == horizon_m * 60` (eliminating 601s/602s drift if V8.2 slips past :01.000s!).
+        # If `fire_sec` has not arrived in `idx_ring` yet (e.g., at :01.005 before @markPrice@1s arrives),
+        # leave `entry_px[0]` unset so `on_second_tick` fills it from `ring[fire_sec]` moments later.
+        a_key = "eth" if symbol.startswith("ETH") else "btc"
+        ring_a = idx_ring.get(a_key) if idx_ring is not None else None
+        if ring_a is not None and now_sec in ring_a:
+            order.entry_px[0] = float(ring_a[now_sec])
+        elif sig_sec == now_sec:
+            order.entry_px[0] = trigger_idx
         self.open_orders.append(order)
         self.stats["opened"] += 1
         if engine == "bot_v7":
@@ -442,10 +455,11 @@ class Paper5SlotAccount:
             if trigger_tag.startswith("sniper"):
                 self.sniper_opened += 1
         t_lbl = f" trig={trigger_tag}" if trigger_tag else ""
+        lag_lbl = f" sig_lag={now_sec - sig_sec}s" if now_sec != sig_sec else ""
         print(
             f"[{utc_str(now)}] [{self.name.upper():10s}][{engine:6s}] {symbol} {horizon_m:2d}m {direction:5s} "
             f"sc={score:+.4f} lead={lead_bps:+.1f}bp idx={trigger_idx:.2f} open={len(active)+1}/5 "
-            f"eval={eval_ms:.0f}ms phase={(now%60)*1000:.0f}ms{t_lbl}",
+            f"eval={eval_ms:.0f}ms phase={(now%60)*1000:.0f}ms{t_lbl}{lag_lbl}",
             flush=True,
         )
         return True, oid
@@ -1206,6 +1220,7 @@ async def run_arena() -> None:
                             score=sig_p["score"], lead_bps=sig_p["lead_bps"],
                             trigger_idx=sig_p["idx"], eval_ms=float(bbo_age),
                             trigger_tag="sniper@870ms",
+                            signal_sec=fire_sec, idx_ring=idx_ring,
                         )
                 except asyncio.CancelledError:
                     raise
@@ -1269,6 +1284,7 @@ async def run_arena() -> None:
                             score=sig_p["score"], lead_bps=sig_p["lead_bps"],
                             trigger_idx=sig_p["idx"], eval_ms=float(bbo_age),
                             trigger_tag=f"sniper@{fire_ms}ms",
+                            signal_sec=fire_sec, idx_ring=idx_ring,
                         )
                 except asyncio.CancelledError:
                     raise
@@ -1337,6 +1353,7 @@ async def run_arena() -> None:
                                     score=sig_c["score"], lead_bps=sig_c["lead_bps"],
                                     trigger_idx=sig_c["idx"], eval_ms=float(ws_jitter),
                                     trigger_tag="mark@60ms",
+                                    signal_sec=ev_sec, idx_ring=idx_ring,
                                 )
 
                     # Track B Challenger 1s V2.2 (@markPrice@1s fallback if T.840s sniper didn't fire)
@@ -1360,6 +1377,7 @@ async def run_arena() -> None:
                                     score=sig_v22["score"], lead_bps=sig_v22["lead_bps"],
                                     trigger_idx=sig_v22["idx"], eval_ms=float(ws_jitter),
                                     trigger_tag="mark@60ms",
+                                    signal_sec=ev_sec, idx_ring=idx_ring,
                                 )
 
                 # Dual-Track Phase B Trigger at EXACT `:00.05s` (once both BTC & ETH `:00` ticks arrive!)
@@ -1435,6 +1453,7 @@ async def run_arena() -> None:
                             engine="bot_v7", symbol=sg["symbol"], direction=sg["direction"],
                             horizon_m=sg["horizon"], score=sg["confidence"], lead_bps=tr_champ[a_k].last_lead_raw * 10000.0,
                             trigger_idx=sg["entry_price"], eval_ms=ms_v81,
+                            signal_sec=new_min_ready * 60, idx_ring=idx_ring,
                         )
                         append_champ_v7_audit(eval_epoch, sg, th_v81, "PLACED" if ok_p else f"SKIP:{det_p}", ms_v81)
                     if sigs_v81:
@@ -1456,6 +1475,7 @@ async def run_arena() -> None:
                             engine="bot_v7", symbol=sg["symbol"], direction=sg["direction"],
                             horizon_m=sg["horizon"], score=sg["confidence"], lead_bps=tr_chall[a_k].last_lead_raw * 10000.0,
                             trigger_idx=sg["entry_price"], eval_ms=ms_v82,
+                            signal_sec=new_min_ready * 60, idx_ring=idx_ring,
                         )
                     if sigs_v82:
                         chall_adapt.observe([sg["confidence"] for sg in sigs_v82])
