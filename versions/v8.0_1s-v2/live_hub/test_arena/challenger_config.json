@@ -1,0 +1,13 @@
+{
+  "s1_score_thr": 0.70,
+  "s1_min_lead_bps": 8.0,
+  "s1_min_unanimous": 0.0,
+  "s1_cooldown_sec": 180,
+  "v8_adaptive_daily": 70,
+  "v8_min_threshold": 0.580,
+  "v8_fallback_threshold": 0.595,
+  "v8_max_slots_by_horizon": {"60": 1, "30": 2},
+  "v8_reserve_slots_for_10m": 0,
+  "dual_veto_shadow_thr": -0.15,
+  "same_dir_only_per_sym": false
+}
