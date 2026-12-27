@@ -4,8 +4,10 @@
 HARD SAFETY LOCK:
   - Pure simulation ONLY (`Paper5SlotAccount`): imports ZERO Binance order-placement clients,
     ZERO credentials, ZERO keys, ZERO production endpoints!
-  - Runs Track A (Champion V7.1 legacy `:01.50s` + Champion 1s static) and Track B (Challenger V8
-    Two-Phase `<0.2s` at `:00.05s` + 5-Slot Horizon Cap + Live 1s Conflict Veto + 1s V2 DynWt)
+  - Runs Track A (Champion: active production V8.1 `:00.06s` 10/30/60m + 1s V2.1 DynWt @ T.870s)
+    and Track B (Challenger: V8.2 `meta_blend_epi_s15` 10/30m + live L2 `prem_open` parity fix +
+    `reserve_slots_for_1s=2` + 1s V2.3 Vol-Ignition / Spot-Perp-Sync / Multi-Scale Anti-Chase &
+    Cross-Exch Liquidation Climax Veto @ T.840s)
     simultaneously on the EXACT SAME live 8-exchange WebSocket + REST streams!
   - Enforces exact Binance `max_open_orders = 5` FIFO slot cap, per-stream cooldown,
     10m 80% / 30m&60m 85% payout, and tie == LOSS on BOTH tracks.
@@ -45,6 +47,8 @@ from feeds_1s import (
     ALL_GAP_VENUES,
     CONST_VENUES,
     DynamicV2AssetTracker,
+    DynamicV22AssetTracker,
+    DynamicV23AssetTracker,
     OnlineAssetTracker,
     Shadow1sFeedState,
     load_warmup_jsonl,
@@ -303,16 +307,20 @@ class Paper5SlotAccount:
         max_open_orders: int = 5,
         max_slots_by_horizon: dict[int, int] | None = None,
         reserve_slots_for_10m: int = 0,
+        reserve_slots_for_1s: int = 0,
         v7_cooldown_sec: int = 120,
         v7_cross_horizon_cooldown_sec: int = 0,
         s1_cooldown_sec: int = 180,
         same_dir_only_per_sym: bool = False,
+        label: str = "",
     ):
         self.name = name
+        self.label = label or name
         self.csv_path = csv_path
         self.max_open_orders = max_open_orders
         self.max_slots_by_horizon = max_slots_by_horizon or {}
         self.reserve_slots_for_10m = reserve_slots_for_10m
+        self.reserve_slots_for_1s = reserve_slots_for_1s
         self.v7_cooldown_sec = v7_cooldown_sec
         self.v7_cross_horizon_cooldown_sec = v7_cross_horizon_cooldown_sec
         self.s1_cooldown_sec = s1_cooldown_sec
@@ -326,9 +334,11 @@ class Paper5SlotAccount:
         self.seq = 0
         self.started_ts = time.time()
         self.rej_slot = 0
+        self.rej_resv_1s = 0
         self.rej_cd = 0
         self.rej_hcap = 0
         self.rej_veto = 0
+        self.rej_liq_veto = 0
         self.eval_ms_hist: deque[float] = deque(maxlen=200)
         self.trigger_phase_ms_hist: deque[float] = deque(maxlen=200)
 
@@ -389,6 +399,11 @@ class Paper5SlotAccount:
         if len(active) >= self.max_open_orders:
             self.rej_slot += 1
             return False, "max_open_5"
+
+        if engine == "bot_v7" and self.reserve_slots_for_1s > 0:
+            if len(active) >= (self.max_open_orders - self.reserve_slots_for_1s):
+                self.rej_resv_1s += 1
+                return False, f"reserve_for_1s({self.reserve_slots_for_1s})"
 
         if self.reserve_slots_for_10m > 0 and horizon_m > 10:
             slow_n = sum(1 for o in active if o.horizon_m > 10)
@@ -507,6 +522,7 @@ class Paper5SlotAccount:
             }
         return {
             "track": self.name,
+            "label": self.label,
             "elapsed_hours": round(elapsed_d * 24.0, 3),
             "opened": self.stats["opened"],
             "sniper_opened": self.sniper_opened,
@@ -515,9 +531,11 @@ class Paper5SlotAccount:
             "projected_per_day": round(self.stats["opened"] / elapsed_d, 1),
             "long_pct": round(self.stats["longs"] / s * 100.0, 1) if s > 0 else 50.0,
             "rej_slot": self.rej_slot,
+            "rej_resv_1s": self.rej_resv_1s,
             "rej_cd": self.rej_cd,
             "rej_hcap": self.rej_hcap,
             "rej_veto": self.rej_veto,
+            "rej_liq_veto": self.rej_liq_veto,
             "avg_v7_eval_ms": round(float(np.mean(self.eval_ms_hist)), 1) if self.eval_ms_hist else 0.0,
             "avg_v7_phase_ms": round(float(np.mean(self.trigger_phase_ms_hist)), 1) if self.trigger_phase_ms_hist else 0.0,
             "by_engine": self.stats["by_engine"],
@@ -525,21 +543,73 @@ class Paper5SlotAccount:
         }
 
 
+def l2_impact_mid(book, imn_usd: float = 25000.0) -> float:
+    """Strictly mirror-antisymmetric Futures impact mid (`0.5*(impact_bid + impact_ask)`) from LocalL2OrderBook (<0.1ms)."""
+    if book is None or not getattr(book, "ready", False) or not book.bids or not book.asks:
+        return float("nan")
+    try:
+        bids = sorted(book.bids.items(), key=lambda kv: -kv[0])
+        asks = sorted(book.asks.items(), key=lambda kv: kv[0])
+        if not bids or not asks:
+            return float("nan")
+
+        def _vwap(levels):
+            rem = imn_usd
+            notl_sum = 0.0
+            qty_sum = 0.0
+            for p, q in levels:
+                if p <= 0.0 or q <= 0.0:
+                    continue
+                lv_usd = p * q
+                take = min(rem, lv_usd)
+                notl_sum += take
+                qty_sum += take / p
+                rem -= take
+                if rem <= 1e-6:
+                    break
+            if qty_sum > 0.0:
+                return notl_sum / qty_sum
+            return float(levels[0][0])
+
+        ib = _vwap(bids)
+        ia = _vwap(asks)
+        if np.isfinite(ib) and np.isfinite(ia) and ib > 0.0 and ia > 0.0:
+            return 0.5 * (ib + ia)
+        return 0.5 * (float(bids[0][0]) + float(asks[0][0]))
+    except Exception:
+        return float("nan")
+
+
 def load_challenger_cfg() -> dict[str, Any]:
     default = {
-        "s1_score_thr": 0.70,
-        "s1_min_lead_bps": 10.0,
+        "champion_label": "V8.1 + 1s V2.1 @ T.870s",
+        "challenger_label": "V8.2 + 1s V2.3 @ T.840s",
+        # Track B (Challenger: V8.2 + 1s V2.3)
+        "s1_tracker_version": "v23",
+        "s1_w_perp": 0.44,
+        "s1_c_chase": 0.22,
+        "s1_c_perp_ex": 0.20,
+        "s1_vol_exp_pow": 0.35,
+        "s1_score_thr": 0.85,
+        "s1_min_lead_bps": 8.0,
         "s1_min_unanimous": 0.0,
-        "s1_cooldown_sec": 180,
+        "s1_cooldown_sec": 120,
+        "s1_liq_veto_usd": 50000.0,
         "s1_sniper_enabled": True,
-        "s1_sniper_fire_ms": 870,
+        "s1_sniper_fire_ms": 840,
+        "s1_sniper_max_bbo_age_ms": 250,
+        "v8_horizons": [10, 30],
+        "v8_meta_mode": "meta_blend_epi_s15",
+        "v8_meta_blend_alpha": 0.50,
+        "v8_live_prem_parity_fix": True,
         "v8_adaptive_daily": 70,
         "v8_adaptive_window_hours": 48,
-        "v8_min_threshold": 0.595,
-        "v8_fallback_threshold": 0.595,
-        "v8_max_slots_by_horizon": {"60": 1, "30": 1},
+        "v8_min_threshold": 0.585,
+        "v8_fallback_threshold": 0.585,
+        "v8_max_slots_by_horizon": {"30": 1},
         "v8_cross_horizon_cooldown_sec": 600,
-        "v8_reserve_slots_for_10m": 2,
+        "v8_reserve_slots_for_10m": 0,
+        "v8_reserve_slots_for_1s": 2,
         "dual_veto_shadow_thr": -0.15,
         "same_dir_only_per_sym": False,
     }
@@ -707,6 +777,11 @@ def execute_v8_phase_b_sync(
     idx_b: float, prem_b: float, mark_b: float,
     idx_e: float, prem_e: float, mark_e: float,
     live_mids: dict[str, float],
+    *,
+    emit_horizons: tuple[int, ...] = (10, 30, 60),
+    meta_mode_override: str | None = None,
+    meta_alpha_override: float | None = None,
+    patch_live_fut_s1: bool = False,
 ) -> tuple[list[dict[str, Any]], float]:
     """Attack #1 Phase B critical path (<0.15s!): exact opening-tick patch + batched 8-family inference!"""
     t0 = time.perf_counter()
@@ -719,6 +794,12 @@ def execute_v8_phase_b_sync(
         if np.isfinite(live_mids.get(f"{a}_bin", np.nan)):
             ctx_own["spot_prev"] = live_mids[f"{a}_bin"]
             ctx_oth["o_spot_prev"] = live_mids[f"{a}_bin"]
+            if patch_live_fut_s1:
+                ctx_own["s1_c59"] = live_mids[f"{a}_bin"]
+        if patch_live_fut_s1:
+            fut_live = live_mids.get(f"{a}_bin_fut", np.nan)
+            if np.isfinite(fut_live) and fut_live > 0.0:
+                ctx_own["fut_prev"] = fut_live
         for k in ("cb", "okx", "kc", "bg", "byb_spot", "byb_perp", "okx_swap"):
             v_live = live_mids.get(f"{a}_{k}", np.nan)
             if np.isfinite(v_live) and v_live > 0:
@@ -753,103 +834,178 @@ def execute_v8_phase_b_sync(
         for h in v8_models
     }
 
+    emit_set = set(int(h) for h in emit_horizons)
     signals = []
     for h in sorted(v8_models.keys()):
+        if h not in emit_set:
+            continue
         mdl = v8_models[h]
-        v_alpha = float(getattr(mdl, "vol_mod_alpha", 0.0))
-        mag_m = getattr(mdl, "mag_model", None)
-        for sym in ("BTCUSDT", "ETHUSDT"):
-            osym = "ETHUSDT" if sym == "BTCUSDT" else "BTCUSDT"
-            zf = z_dual_d[h][sym]
-            if h == 10 and 30 in z_dual_d:
-                zf += 0.14 * z_dual_d[30][sym] + (0.05 * z_dual_d[60][sym] if 60 in z_dual_d else 0.0)
-            elif h == 30 and 10 in z_dual_d:
-                zf += 0.15 * z_dual_d[10][sym] + (0.08 * z_dual_d[60][sym] if 60 in z_dual_d else 0.0)
-            elif h == 60 and 30 in z_dual_d:
-                zf += 0.15 * z_dual_d[30][sym]
+        old_mode, old_alpha = mdl.meta_mode, mdl.meta_blend_alpha
+        try:
+            if meta_mode_override is not None:
+                mdl.meta_mode = str(meta_mode_override)
+            if meta_alpha_override is not None:
+                mdl.meta_blend_alpha = float(meta_alpha_override)
+            v_alpha = float(getattr(mdl, "vol_mod_alpha", 0.0))
+            mag_m = getattr(mdl, "mag_model", None)
+            for sym in ("BTCUSDT", "ETHUSDT"):
+                osym = "ETHUSDT" if sym == "BTCUSDT" else "BTCUSDT"
+                zf = z_dual_d[h][sym]
+                if h == 10 and 30 in z_dual_d:
+                    zf += 0.14 * z_dual_d[30][sym] + (0.05 * z_dual_d[60][sym] if 60 in z_dual_d else 0.0)
+                elif h == 30 and 10 in z_dual_d:
+                    zf += 0.15 * z_dual_d[10][sym] + (0.08 * z_dual_d[60][sym] if 60 in z_dual_d else 0.0)
+                elif h == 60 and 30 in z_dual_d:
+                    zf += 0.15 * z_dual_d[30][sym]
 
-            epi_m_arr, epi_gap_arr = mdl.epistemic_multiplier(
-                np.array([z_lin_d[h][sym]], dtype=np.float64),
-                np.array([z_nl_d[h][sym]], dtype=np.float64),
-            )
-            epi_m, epi_gap = float(epi_m_arr[0]), float(epi_gap_arr[0])
-            vm = 1.0
-            if mag_m is not None and v_alpha != 0.0:
-                mr = pa["mag_b"] if sym == "BTCUSDT" else pa["mag_e"]
-                sr = pa["sig_b"] if sym == "BTCUSDT" else pa["sig_e"]
-                vm = float(mag_m.vol_multiplier(mr, sr, sym, alpha=v_alpha)[0])
+                epi_m_arr, epi_gap_arr = mdl.epistemic_multiplier(
+                    np.array([z_lin_d[h][sym]], dtype=np.float64),
+                    np.array([z_nl_d[h][sym]], dtype=np.float64),
+                )
+                epi_m, epi_gap = float(epi_m_arr[0]), float(epi_gap_arr[0])
+                vm = 1.0
+                if mag_m is not None and v_alpha != 0.0:
+                    mr = pa["mag_b"] if sym == "BTCUSDT" else pa["mag_e"]
+                    sr = pa["sig_b"] if sym == "BTCUSDT" else pa["sig_e"]
+                    vm = float(mag_m.vol_multiplier(mr, sr, sym, alpha=v_alpha)[0])
 
-            zf_mod = zf * epi_m * vm
-            prob_up = mdl.predict_calibrated_prob(
-                zf_mod, epi_gap, std_heads_d[h][sym],
-                xh_10_n=z_dual_n.get(10, {}).get(sym, 0.0),
-                xh_30_n=z_dual_n.get(30, {}).get(sym, 0.0),
-                xasset_n=z_dual_n[h][osym],
-                spoof=pa["spoof_b"] if sym == "BTCUSDT" else pa["spoof_e"],
-                iv_rv=pa["iv_rv_b"] if sym == "BTCUSDT" else pa["iv_rv_e"],
-                log_sig=pa["log_sig_b"] if sym == "BTCUSDT" else pa["log_sig_e"],
-            )
-            conf = max(prob_up, 1.0 - prob_up)
-            signals.append({
-                "symbol": sym,
-                "horizon": h,
-                "prob_up": prob_up,
-                "confidence": conf,
-                "direction": "LONG" if prob_up >= 0.5 else "SHORT",
-                "entry_price": idx_b if sym == "BTCUSDT" else idx_e,
-            })
+                zf_mod = zf * epi_m * vm
+                prob_up = mdl.predict_calibrated_prob(
+                    zf_mod, epi_gap, std_heads_d[h][sym],
+                    xh_10_n=z_dual_n.get(10, {}).get(sym, 0.0),
+                    xh_30_n=z_dual_n.get(30, {}).get(sym, 0.0),
+                    xasset_n=z_dual_n[h][osym],
+                    spoof=pa["spoof_b"] if sym == "BTCUSDT" else pa["spoof_e"],
+                    iv_rv=pa["iv_rv_b"] if sym == "BTCUSDT" else pa["iv_rv_e"],
+                    log_sig=pa["log_sig_b"] if sym == "BTCUSDT" else pa["log_sig_e"],
+                )
+                conf = max(prob_up, 1.0 - prob_up)
+                signals.append({
+                    "symbol": sym,
+                    "horizon": h,
+                    "prob_up": prob_up,
+                    "confidence": conf,
+                    "direction": "LONG" if prob_up >= 0.5 else "SHORT",
+                    "entry_price": idx_b if sym == "BTCUSDT" else idx_e,
+                })
+        finally:
+            mdl.meta_mode = old_mode
+            mdl.meta_blend_alpha = old_alpha
 
     eval_ms = (time.perf_counter() - t0) * 1000.0
     return signals, eval_ms
+
+
+def evaluate_both_tracks_phase_b_sync(
+    v8_models: dict[int, V8SuperEnsemble],
+    pa: dict[str, Any],
+    idx_b: float, mark_b: float, prem_b_v81: float, prem_b_v82: float,
+    idx_e: float, mark_e: float, prem_e_v81: float, prem_e_v82: float,
+    live_mids: dict[str, float],
+    cfg: dict[str, Any],
+) -> tuple[list[dict[str, Any]], float, list[dict[str, Any]], float]:
+    """Run Track A (Champion V8.1) and Track B (Challenger V8.2) sequentially on shared V8 weights (thread-safe!)."""
+    sigs_v81, ms_v81 = execute_v8_phase_b_sync(
+        v8_models, pa,
+        idx_b, prem_b_v81, mark_b, idx_e, prem_e_v81, mark_e, live_mids,
+        emit_horizons=(10, 30, 60),
+        meta_mode_override="meta_pure_epi",
+        meta_alpha_override=0.0,
+        patch_live_fut_s1=False,
+    )
+    v82_hs = tuple(int(h) for h in (cfg.get("v8_horizons") or [10, 30]))
+    sigs_v82, ms_v82 = execute_v8_phase_b_sync(
+        v8_models, pa,
+        idx_b, prem_b_v82, mark_b, idx_e, prem_e_v82, mark_e, live_mids,
+        emit_horizons=v82_hs,
+        meta_mode_override=str(cfg.get("v8_meta_mode", "meta_blend_epi_s15")),
+        meta_alpha_override=float(cfg.get("v8_meta_blend_alpha", 0.50)),
+        patch_live_fut_s1=bool(cfg.get("v8_live_prem_parity_fix", True)),
+    )
+    return sigs_v81, ms_v81, sigs_v82, ms_v82
 
 
 async def run_arena() -> None:
     # Tighter 2ms GIL switch interval so asyncio 1s WebSocket wakeups never stall during background 1m Pandas work
     sys.setswitchinterval(0.002)
     cfg = load_challenger_cfg()
-    hcap_chall = {int(k): int(v) for k, v in (cfg.get("v8_max_slots_by_horizon") or {}).items()}
+    hcap_chall = {int(k): int(v) for k, v in (cfg.get("v8_max_slots_by_horizon") or {"30": 1}).items()}
+    v82_hs = [int(h) for h in (cfg.get("v8_horizons") or [10, 30])]
+
+    # Track A (Champion): Active Production V8.1 + 1s V2.1 @ T.870s
     champ_acc = Paper5SlotAccount(
         "champion", ARENA_DIR / "champion_trades.csv",
-        max_open_orders=5, v7_cooldown_sec=120, s1_cooldown_sec=180,
+        label=str(cfg.get("champion_label", "V8.1 + 1s V2.1 @ T.870s")),
+        max_open_orders=5,
+        max_slots_by_horizon={60: 1, 30: 1},
+        reserve_slots_for_10m=0,
+        reserve_slots_for_1s=0,
+        v7_cooldown_sec=120,
+        v7_cross_horizon_cooldown_sec=600,
+        s1_cooldown_sec=180,
     )
+    # Track B (Challenger): V8.2 + 1s V2.3 @ T.840s
     chall_acc = Paper5SlotAccount(
         "challenger", ARENA_DIR / "challenger_trades.csv",
+        label=str(cfg.get("challenger_label", "V8.2 + 1s V2.3 @ T.840s")),
         max_open_orders=5,
         max_slots_by_horizon=hcap_chall,
-        reserve_slots_for_10m=int(cfg.get("v8_reserve_slots_for_10m", 2)),
+        reserve_slots_for_10m=int(cfg.get("v8_reserve_slots_for_10m", 0)),
+        reserve_slots_for_1s=int(cfg.get("v8_reserve_slots_for_1s", 2)),
         v7_cooldown_sec=120,
         v7_cross_horizon_cooldown_sec=int(cfg.get("v8_cross_horizon_cooldown_sec", 600)),
-        s1_cooldown_sec=int(cfg.get("s1_cooldown_sec", 180)),
+        s1_cooldown_sec=int(cfg.get("s1_cooldown_sec", 120)),
         same_dir_only_per_sym=bool(cfg.get("same_dir_only_per_sym", False)),
     )
 
-    # Load 1m Models: Champion V7.1 & Challenger V8
-    champ_models = {
-        h: DualRepSuperEnsemble.load(CHAMP_MODEL_DIR / f"live_super_{h}m")
-        for h in (10, 30, 60) if (CHAMP_MODEL_DIR / f"live_super_{h}m.pkl").exists()
-    }
-    chall_models = {}
+    # Load shared V8 8-family weights ONCE (~180MB RAM, shared thread-safely by Track A V8.1 & Track B V8.2!)
+    v8_models: dict[int, V8SuperEnsemble] = {}
     if HAS_V8:
         for h in (10, 30, 60):
             if (CHALL_MODEL_DIR / f"live_v8_{h}m.pkl").exists():
-                chall_models[h] = V8SuperEnsemble.load(CHALL_MODEL_DIR / f"live_v8_{h}m")
+                v8_models[h] = V8SuperEnsemble.load(CHALL_MODEL_DIR / f"live_v8_{h}m")
 
     champ_adapt = CausalAdaptiveThreshold(
-        target_daily=100, n_streams=6, fallback_threshold=0.598,
-        persist_path=ARENA_DIR / "champ_adapt.npy", min_threshold=0.590,
+        target_daily=70, n_streams=6, fallback_threshold=0.595,
+        persist_path=ARENA_DIR / "champ_v81_adapt.npy", min_threshold=0.595,
+        window_hours=48,
     )
     chall_adapt = CausalAdaptiveThreshold(
-        target_daily=int(cfg.get("v8_adaptive_daily", 70)), n_streams=6,
-        fallback_threshold=float(cfg.get("v8_fallback_threshold", 0.595)),
-        persist_path=ARENA_DIR / "chall_adapt.npy",
-        min_threshold=float(cfg.get("v8_min_threshold", 0.595)),
+        target_daily=int(cfg.get("v8_adaptive_daily", 70)), n_streams=2 * len(v82_hs),
+        fallback_threshold=float(cfg.get("v8_fallback_threshold", 0.585)),
+        persist_path=ARENA_DIR / "chall_v82_adapt.npy",
+        min_threshold=float(cfg.get("v8_min_threshold", 0.585)),
         window_hours=int(cfg.get("v8_adaptive_window_hours", 48)),
     )
 
-    # 1s trackers: Champion (static weights) vs Challenger (V2 DynWt + cb_usd fallback)
-    tr_champ = {"btc": OnlineAssetTracker("btc"), "eth": OnlineAssetTracker("eth")}
-    tr_chall = {"btc": DynamicV2AssetTracker("btc"), "eth": DynamicV2AssetTracker("eth")}
-    warmed = load_warmup_jsonl(WARMUP_1S_PATH, tr_champ)
+    # 1s trackers: Champion (V2.1 DynWt) vs Challenger (V2.3 Vol-Ignition + Spot-Perp-Sync + Multi-Scale Anti-Chase + Liq Climax Veto)
+    tr_champ = {"btc": DynamicV2AssetTracker("btc"), "eth": DynamicV2AssetTracker("eth")}
+    liq_veto_usd = float(cfg.get("s1_liq_veto_usd", 50000.0))
+    s1_ver = str(cfg.get("s1_tracker_version", "v23")).lower()
+    if s1_ver == "v22":
+        tr_chall = {
+            "btc": DynamicV22AssetTracker("btc", liq_veto_usd=liq_veto_usd),
+            "eth": DynamicV22AssetTracker("eth", liq_veto_usd=liq_veto_usd),
+        }
+        s1_chall_desc = f"1s V2.2 Perp50({cfg['s1_score_thr']}, {cfg['s1_min_lead_bps']}bp, cd={cfg['s1_cooldown_sec']}s, liqVeto=${liq_veto_usd:,.0f})"
+    else:
+        v23_kw = dict(
+            w_perp=float(cfg.get("s1_w_perp", 0.44)),
+            c_chase=float(cfg.get("s1_c_chase", 0.22)),
+            c_perp_ex=float(cfg.get("s1_c_perp_ex", 0.20)),
+            vol_exp_pow=float(cfg.get("s1_vol_exp_pow", 0.35)),
+            liq_veto_usd=liq_veto_usd,
+        )
+        tr_chall = {
+            "btc": DynamicV23AssetTracker("btc", **v23_kw),
+            "eth": DynamicV23AssetTracker("eth", **v23_kw),
+        }
+        s1_chall_desc = (
+            f"1s V2.3 VolIgn(wp={v23_kw['w_perp']}, ch={v23_kw['c_chase']}, pEx={v23_kw['c_perp_ex']}, "
+            f"vp={v23_kw['vol_exp_pow']}, thr={cfg['s1_score_thr']}, {cfg['s1_min_lead_bps']}bp, "
+            f"cd={cfg['s1_cooldown_sec']}s, liqVeto=${liq_veto_usd:,.0f})"
+        )
+    warmed = 0
     warmup_ring: deque[dict] = deque(maxlen=1800)
     if WARMUP_1S_PATH.exists():
         try:
@@ -859,9 +1015,13 @@ async def run_arena() -> None:
                         continue
                     r = json.loads(line)
                     warmup_ring.append(r)
-                    lb, le = tr_chall["btc"].last_lead_raw, tr_chall["eth"].last_lead_raw
-                    tr_chall["btc"].step(r, le)
-                    tr_chall["eth"].step(r, lb)
+                    lb_a, le_a = tr_champ["btc"].last_lead_raw, tr_champ["eth"].last_lead_raw
+                    tr_champ["btc"].step(r, le_a)
+                    tr_champ["eth"].step(r, lb_a)
+                    lb_b, le_b = tr_chall["btc"].last_lead_raw, tr_chall["eth"].last_lead_raw
+                    tr_chall["btc"].step(r, le_b)
+                    tr_chall["eth"].step(r, lb_b)
+                    warmed += 1
         except Exception:
             pass
 
@@ -869,14 +1029,16 @@ async def run_arena() -> None:
     state_1m = LiveMultiSourceState()
     v8_rows: dict[int, dict[str, float]] = defaultdict(dict)
     idx_ring: dict[str, dict[int, float]] = {"btc": {}, "eth": {}}
+    last_pmk_bp: dict[str, float] = {"btc": 0.0, "eth": 0.0}
 
     print(
-        f"=== LimeEvent Test Server FULL 1m+1s Champion vs Challenger 5-Slot Arena ===\n"
-        f"  Warm-Start : {warmed} 1s rows | Champ 1m={list(champ_models)}m (buf={len(champ_adapt.buf)}, thr={champ_adapt.current_threshold()*100:.2f}%) "
-        f"| Chall V8={list(chall_models)}m (buf={len(chall_adapt.buf)}, thr={chall_adapt.current_threshold()*100:.2f}%)\n"
-        f"  Champion   : V7.1 legacy :01.5s + 1s static(0.70, 12bp, cd=180s) | 5 slots, no cap\n"
-        f"  Challenger : V8 Two-Phase :00.05s (<0.2s) + 1s V2 DynWt({cfg['s1_score_thr']}, {cfg['s1_min_lead_bps']}bp) "
-        f"| hcap={hcap_chall} res10={cfg['v8_reserve_slots_for_10m']} veto={cfg['dual_veto_shadow_thr']}\n",
+        f"=== LimeEvent Test Server Dual-Track 1m+1s Arena (Champion V8.1 vs Challenger V8.2) ===\n"
+        f"  Warm-Start : {warmed} 1s rows | V8 Weights={list(v8_models)}m\n"
+        f"  Track A Champion   : V8.1 (pure_epi, 10/30/60m, buf={len(champ_adapt.buf)}, thr={champ_adapt.current_threshold()*100:.2f}%, hcap={{60:1,30:1}}) "
+        f"+ 1s V2.1 DynWt(0.70, 10.0bp, cd=180s) @ T.870s\n"
+        f"  Track B Challenger : V8.2 ({cfg.get('v8_meta_mode')} a={cfg.get('v8_meta_blend_alpha')}, {v82_hs}m, livePremFix={cfg.get('v8_live_prem_parity_fix')}, "
+        f"buf={len(chall_adapt.buf)}, thr={chall_adapt.current_threshold()*100:.2f}%, hcap={hcap_chall}, resv1s={cfg.get('v8_reserve_slots_for_1s')}) "
+        f"+ {s1_chall_desc} @ T.{cfg.get('s1_sniper_fire_ms', 840)}ms\n",
         flush=True,
     )
 
@@ -920,32 +1082,31 @@ async def run_arena() -> None:
             flush=True,
         )
 
-        # Shared state between 1s event loop and 1m Two-Phase / Legacy loops
+        # Shared state between 1s event loop and 1m Two-Phase scheduler
         phase_a_cache: dict[str, Any] = {"ready_min": -1, "data": None}
-        chall_fired_min = boot_min
-        champ_fired_min = boot_min
+        fired_min = boot_min
+        refreshed_min = boot_min
         last_meta_ts = time.time()
         last_dvol_ts = time.time()
 
         async def _background_1m_scheduler():
-            nonlocal clock_offset, champ_fired_min, last_meta_ts, last_dvol_ts
+            nonlocal clock_offset, refreshed_min, last_meta_ts, last_dvol_ts
             while True:
                 try:
                     srv_now = time.time() - clock_offset
                     cur_min = int(srv_now // 60)
                     sec_in = srv_now % 60.0
 
-                    # A. Challenger Phase A at :48.0s for UPCOMING cur_min + 1 (off the :00 critical path & away from :55..:00 1s spikes!)
-                    if chall_models and sec_in >= 48.0 and sec_in < 56.0 and phase_a_cache["ready_min"] < cur_min + 1:
+                    # A. Shared Phase A at :48.0s for UPCOMING cur_min + 1 (serves BOTH Track A V8.1 & Track B V8.2!)
+                    if v8_models and sec_in >= 48.0 and sec_in < 56.0 and phase_a_cache["ready_min"] < cur_min + 1:
                         target_m = cur_min + 1
                         phase_a_cache["ready_min"] = target_m
                         pa_data = await asyncio.to_thread(prepare_v8_phase_a_sync, state_1m, v8_rows, target_m, state_1s)
                         phase_a_cache["data"] = pa_data
 
-                    # B. Champion Legacy Evaluation at :01.50s (authentic legacy REST refresh + full Pandas rebuild!)
-                    if champ_models and cur_min > champ_fired_min and sec_in >= 1.50:
-                        champ_fired_min = cur_min
-                        t_c0 = time.perf_counter()
+                    # B. Background 1m REST refresh at :02.0s (updates state_1m & v8_rows for next minute's Phase A)
+                    if cur_min > refreshed_min and sec_in >= 2.0:
+                        refreshed_min = cur_min
                         if (time.time() - last_meta_ts) >= 1200.0:
                             last_meta_ts = time.time()
                             clock_offset = await refresh_clock_and_funding(session, state_1m, clock_offset)
@@ -960,7 +1121,6 @@ async def run_arena() -> None:
                             refresh_1s_spot_micro(session, state_1m, cur_min - 1, timeout_s=4.0),
                             refresh_metrics_and_depth(session, state_1m, use_ws_book=True, timeout_s=4.0),
                         )
-                        # Patch any missing constituent close from live 8-venue WS BBO (exact parity with Prod /internal/bbo)
                         now_ms_bbo = int(time.time() * 1000)
                         ext_r = state_1m.ext_rows[cur_min - 1]
                         for ws_v, ext_k in (("cb_usd", "cb"), ("okx", "okx"), ("kc", "kc"), ("bg", "bg")):
@@ -977,25 +1137,6 @@ async def run_arena() -> None:
                                             ext_r[f"{k_ext}_open"] = px_f
                                             ext_r[f"{k_ext}_high"] = px_f
                                             ext_r[f"{k_ext}_low"] = px_f
-
-                        sigs_c = await asyncio.to_thread(evaluate_v7_sync, champ_models, state_1m, cur_min, [10, 30, 60])
-                        c_ms = (time.perf_counter() - t_c0) * 1000.0
-                        c_phase = (time.time() % 60.0) * 1000.0
-                        champ_acc.record_eval_latency(c_ms, c_phase)
-                        th_c = champ_adapt.current_threshold()
-                        eval_epoch = float(cur_min * 60)
-                        for sg in sorted(sigs_c, key=lambda x: (-x["confidence"], x["horizon"])):
-                            if sg["confidence"] >= th_c:
-                                ok_p, det_p = champ_acc.try_place(
-                                    engine="bot_v7", symbol=sg["symbol"], direction=sg["direction"],
-                                    horizon_m=sg["horizon"], score=sg["confidence"], lead_bps=0.0,
-                                    trigger_idx=sg["entry_price"], eval_ms=c_ms,
-                                )
-                                append_champ_v7_audit(eval_epoch, sg, th_c, "PLACED" if ok_p else f"SKIP:{det_p}", c_ms)
-                            else:
-                                append_champ_v7_audit(eval_epoch, sg, th_c, "BELOW_THRESHOLD", c_ms)
-                        if sigs_c:
-                            champ_adapt.observe([sg["confidence"] for sg in sigs_c])
                         save_arena_dep_cache(state_1m, cur_min)
                         state_1m.trim(cur_min)
                         cut_v8 = cur_min - 1700
@@ -1015,14 +1156,68 @@ async def run_arena() -> None:
             "eth": int(state_1s.fut_idx_event_sec.get("eth") or 0),
         }
         delta_ring = {"btc": deque(maxlen=60), "eth": deque(maxlen=60)}
+        last_champ_1s_emit: dict[str, int] = {"btc": -10**9, "eth": -10**9}
         last_chall_1s_emit: dict[str, int] = {"btc": -10**9, "eth": -10**9}
         last_ring_sec = int(time.time())
         last_warmup_save = time.time()
         last_summary = 0.0
 
-        async def _challenger_sniper_loop():
+        async def _champ_v21_sniper_loop():
+            """Track A Champion: Active Production 1s V2.1 @ T.870s."""
             last_sn_sec = int(time.time())
-            fire_ms = max(650, min(940, int(cfg.get("s1_sniper_fire_ms", 870))))
+            fire_ms = 870
+            while True:
+                try:
+                    now_s = time.time()
+                    cur_s = int(now_s)
+                    target_t = (cur_s if (cur_s > last_sn_sec and (now_s - cur_s) * 1000.0 < fire_ms) else (cur_s + 1)) + fire_ms / 1000.0
+                    sleep_d = target_t - time.time()
+                    if sleep_d > 0.002:
+                        await asyncio.sleep(sleep_d)
+                    fire_now = time.time()
+                    fire_sec = int(fire_now)
+                    if fire_sec <= last_sn_sec:
+                        await asyncio.sleep(0.05)
+                        continue
+                    last_sn_sec = fire_sec
+                    now_ms_s = int(fire_now * 1000)
+                    row_s = state_1s.snapshot_row(fire_sec)
+                    for a, sym in (("btc", "BTCUSDT"), ("eth", "ETHUSDT")):
+                        if len(delta_ring[a]) < 3:
+                            continue
+                        idx_age = now_ms_s - int(state_1s.fut_idx_recv_ms.get(a) or 0)
+                        bbo_age = now_ms_s - state_1s.latest_const_upd_ms(a)
+                        if idx_age > 1350 or bbo_age > 450:
+                            continue
+                        oa = "eth" if a == "btc" else "btc"
+                        sig_p = tr_champ[a].peek_subsecond(row_s, other_lead_raw=tr_champ[oa].last_lead_raw)
+                        if sig_p is None or sig_p["n_live"] < 5 or abs(sig_p["score"]) < 0.70:
+                            continue
+                        d_v = "LONG" if sig_p["score"] >= 0 else "SHORT"
+                        s_lead = sig_p["lead_bps"] if d_v == "LONG" else -sig_p["lead_bps"]
+                        if s_lead < 10.0:
+                            continue
+                        target_lock_sec = fire_sec + 1
+                        if (target_lock_sec - last_champ_1s_emit[a]) < 3:
+                            continue
+                        last_champ_1s_emit[a] = target_lock_sec
+                        champ_acc.try_place(
+                            engine="bot_1s", symbol=sym, direction=d_v, horizon_m=10,
+                            score=sig_p["score"], lead_bps=sig_p["lead_bps"],
+                            trigger_idx=sig_p["idx"], eval_ms=float(bbo_age),
+                            trigger_tag="sniper@870ms",
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    print(f"[{utc_str(time.time())}] [Arena Champ Sniper Warn] {exc}", flush=True)
+                    await asyncio.sleep(0.2)
+
+        async def _chall_v22_sniper_loop():
+            """Track B Challenger: 1s V2.2 Perp50 NetEdge + Liq Climax Veto @ T.840s with tight jitter guard."""
+            last_sn_sec = int(time.time())
+            fire_ms = max(650, min(920, int(cfg.get("s1_sniper_fire_ms", 840))))
+            max_bbo_age = int(cfg.get("s1_sniper_max_bbo_age_ms", 250))
             while True:
                 try:
                     now_s = time.time()
@@ -1046,7 +1241,7 @@ async def run_arena() -> None:
                             continue
                         idx_age = now_ms_s - int(state_1s.fut_idx_recv_ms.get(a) or 0)
                         bbo_age = now_ms_s - state_1s.latest_const_upd_ms(a)
-                        if idx_age > 1350 or bbo_age > 450:
+                        if idx_age > 1300 or bbo_age > max_bbo_age:
                             continue
                         oa = "eth" if a == "btc" else "btc"
                         sig_p = tr_chall[a].peek_subsecond(row_s, other_lead_raw=tr_chall[oa].last_lead_raw)
@@ -1056,6 +1251,14 @@ async def run_arena() -> None:
                         s_lead = sig_p["lead_bps"] if d_v == "LONG" else -sig_p["lead_bps"]
                         s_unan = sig_p["unanimous"] if d_v == "LONG" else -sig_p["unanimous"]
                         if s_lead < float(cfg["s1_min_lead_bps"]) or s_unan < float(cfg.get("s1_min_unanimous", 0.0)):
+                            continue
+                        if sig_p.get("liq_vetoed", False):
+                            chall_acc.rej_liq_veto += 1
+                            print(
+                                f"[{utc_str(fire_now)}] [CHALLENGER][1s_LIQ_VETO] {sym} {d_v:5s} sc={sig_p['score']:+.3f} "
+                                f"ld={sig_p['lead_bps']:+.1f}bp liq10=${sig_p.get('liq_same10_usd',0):,.0f}",
+                                flush=True,
+                            )
                             continue
                         target_lock_sec = fire_sec + 1
                         if (target_lock_sec - last_chall_1s_emit[a]) < 3:
@@ -1070,10 +1273,11 @@ async def run_arena() -> None:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    print(f"[{utc_str(time.time())}] [Arena Sniper Warn] {exc}", flush=True)
+                    print(f"[{utc_str(time.time())}] [Arena Chall Sniper Warn] {exc}", flush=True)
                     await asyncio.sleep(0.2)
 
-        sniper_task = asyncio.create_task(_challenger_sniper_loop())
+        champ_sniper_task = asyncio.create_task(_champ_v21_sniper_loop())
+        chall_sniper_task = asyncio.create_task(_chall_v22_sniper_loop())
 
         try:
             while True:
@@ -1100,7 +1304,6 @@ async def run_arena() -> None:
                             for old_k in [k for k in idx_ring[a] if k < cut]:
                                 del idx_ring[a][old_k]
 
-                    # Detect exact `:00` minute boundary arrival on `@markPrice@1s` for Attack #1 Phase B!
                     if (ev_sec % 60) == 0:
                         new_min_ready = ev_sec // 60
 
@@ -1112,68 +1315,87 @@ async def run_arena() -> None:
 
                     row_a = state_1s.snapshot_row(ev_sec)
                     oa = "eth" if a == "btc" else "btc"
-                    sig_c = tr_champ[a].step(row_a)
-                    sig_v2 = tr_chall[a].step(row_a, other_lead_raw=tr_chall[oa].last_lead_raw)
+                    sig_c = tr_champ[a].step(row_a, other_lead_raw=tr_champ[oa].last_lead_raw)
+                    sig_v22 = tr_chall[a].step(row_a, other_lead_raw=tr_chall[oa].last_lead_raw)
                     fresh_ok = len(delta_ring[a]) >= 3 and recv_age <= 350 and ws_jitter <= 450
 
-                    # Track A: Champion 1s
+                    # Track A Champion 1s V2.1 (@markPrice@1s fallback if T.870s sniper didn't fire)
                     if sig_c is not None and sig_c["n_live"] >= 5 and abs(sig_c["score"]) >= 0.70:
                         d_c = "LONG" if sig_c["score"] >= 0 else "SHORT"
                         s_lead = sig_c["lead_bps"] if d_c == "LONG" else -sig_c["lead_bps"]
-                        if s_lead >= 12.0:
+                        if s_lead >= 10.0:
                             if not fresh_ok:
                                 print(
                                     f"[{utc_str(now)}] [CHAMPION  ][1s_SKIP] {sym} {d_c:5s} sc={sig_c['score']:+.3f} "
                                     f"ld={sig_c['lead_bps']:+.1f}bp recv_age={recv_age}ms jitter={ws_jitter}ms",
                                     flush=True,
                                 )
-                            else:
+                            elif (ev_sec - last_champ_1s_emit[a]) >= 3:
+                                last_champ_1s_emit[a] = ev_sec
                                 champ_acc.try_place(
                                     engine="bot_1s", symbol=sym, direction=d_c, horizon_m=10,
                                     score=sig_c["score"], lead_bps=sig_c["lead_bps"],
                                     trigger_idx=sig_c["idx"], eval_ms=float(ws_jitter),
+                                    trigger_tag="mark@60ms",
                                 )
 
-                    # Track B: Challenger 1s V2 DynWt (@markPrice@1s fallback if T.870s sniper didn't already fire)
-                    if sig_v2 is not None and sig_v2["n_live"] >= 5 and abs(sig_v2["score"]) >= float(cfg["s1_score_thr"]):
-                        d_v = "LONG" if sig_v2["score"] >= 0 else "SHORT"
-                        s_lead = sig_v2["lead_bps"] if d_v == "LONG" else -sig_v2["lead_bps"]
-                        s_unan = sig_v2["unanimous"] if d_v == "LONG" else -sig_v2["unanimous"]
+                    # Track B Challenger 1s V2.2 (@markPrice@1s fallback if T.840s sniper didn't fire)
+                    if sig_v22 is not None and sig_v22["n_live"] >= 5 and abs(sig_v22["score"]) >= float(cfg["s1_score_thr"]):
+                        d_v = "LONG" if sig_v22["score"] >= 0 else "SHORT"
+                        s_lead = sig_v22["lead_bps"] if d_v == "LONG" else -sig_v22["lead_bps"]
+                        s_unan = sig_v22["unanimous"] if d_v == "LONG" else -sig_v22["unanimous"]
                         if s_lead >= float(cfg["s1_min_lead_bps"]) and s_unan >= float(cfg.get("s1_min_unanimous", 0.0)):
-                            if not fresh_ok:
+                            if sig_v22.get("liq_vetoed", False):
+                                chall_acc.rej_liq_veto += 1
+                            elif not fresh_ok:
                                 print(
-                                    f"[{utc_str(now)}] [CHALLENGER][1s_SKIP] {sym} {d_v:5s} sc={sig_v2['score']:+.3f} "
-                                    f"ld={sig_v2['lead_bps']:+.1f}bp recv_age={recv_age}ms jitter={ws_jitter}ms",
+                                    f"[{utc_str(now)}] [CHALLENGER][1s_SKIP] {sym} {d_v:5s} sc={sig_v22['score']:+.3f} "
+                                    f"ld={sig_v22['lead_bps']:+.1f}bp recv_age={recv_age}ms jitter={ws_jitter}ms",
                                     flush=True,
                                 )
                             elif (ev_sec - last_chall_1s_emit[a]) >= 3:
                                 last_chall_1s_emit[a] = ev_sec
                                 chall_acc.try_place(
                                     engine="bot_1s", symbol=sym, direction=d_v, horizon_m=10,
-                                    score=sig_v2["score"], lead_bps=sig_v2["lead_bps"],
-                                    trigger_idx=sig_v2["idx"], eval_ms=float(ws_jitter),
+                                    score=sig_v22["score"], lead_bps=sig_v22["lead_bps"],
+                                    trigger_idx=sig_v22["idx"], eval_ms=float(ws_jitter),
                                     trigger_tag="mark@60ms",
                                 )
 
-                # Attack #1 Challenger V8 Phase B Trigger at EXACT `:00.05s` (once both BTC & ETH `:00` ticks arrive!)
+                # Dual-Track Phase B Trigger at EXACT `:00.05s` (once both BTC & ETH `:00` ticks arrive!)
                 if (
-                    chall_models
+                    v8_models
                     and new_min_ready is not None
-                    and new_min_ready > chall_fired_min
+                    and new_min_ready > fired_min
                     and phase_a_cache["ready_min"] == new_min_ready
                     and phase_a_cache["data"] is not None
                     and int(state_1s.fut_idx_event_sec.get("btc") or 0) >= new_min_ready * 60
                     and int(state_1s.fut_idx_event_sec.get("eth") or 0) >= new_min_ready * 60
                 ):
-                    chall_fired_min = new_min_ready
+                    fired_min = new_min_ready
                     idx_b = float(state_1s.fut_idx.get("btc", np.nan))
                     idx_e = float(state_1s.fut_idx.get("eth", np.nan))
                     mark_b = float(state_1s.fut_mark.get("btc", idx_b))
                     mark_e = float(state_1s.fut_mark.get("eth", idx_e))
-                    prem_b = (mark_b / idx_b - 1.0) if (idx_b > 0 and np.isfinite(mark_b)) else 0.0
-                    prem_e = (mark_e / idx_e - 1.0) if (idx_e > 0 and np.isfinite(mark_e)) else 0.0
+
+                    # Track A (V8.1 legacy): prem = mark/idx - 1 (exact active prod parity)
+                    prem_b_v81 = (mark_b / idx_b - 1.0) if (idx_b > 0 and np.isfinite(mark_b)) else 0.0
+                    prem_e_v81 = (mark_e / idx_e - 1.0) if (idx_e > 0 and np.isfinite(mark_e)) else 0.0
+
+                    # Track B (V8.2 live parity fix): prem = LocalL2OrderBook impact mid / idx - 1 (restores non-zero prem_vs_mark_ema_snr!)
+                    fut_mid_b = l2_impact_mid(state_1m.books.get("BTCUSDT"), imn_usd=25000.0)
+                    fut_mid_e = l2_impact_mid(state_1m.books.get("ETHUSDT"), imn_usd=25000.0)
+                    use_fix = bool(cfg.get("v8_live_prem_parity_fix", True))
+                    prem_b_v82 = (fut_mid_b / idx_b - 1.0) if (use_fix and idx_b > 0 and np.isfinite(fut_mid_b)) else prem_b_v81
+                    prem_e_v82 = (fut_mid_e / idx_e - 1.0) if (use_fix and idx_e > 0 and np.isfinite(fut_mid_e)) else prem_e_v81
+                    last_pmk_bp["btc"] = (prem_b_v82 - prem_b_v81) * 10000.0
+                    last_pmk_bp["eth"] = (prem_e_v82 - prem_e_v81) * 10000.0
+
                     snap_m = state_1s.snapshot_row(new_min_ready * 60)
-                    live_mids: dict[str, float] = {}
+                    live_mids: dict[str, float] = {
+                        "btc_bin_fut": fut_mid_b,
+                        "eth_bin_fut": fut_mid_e,
+                    }
                     for a in ("btc", "eth"):
                         live_mids[f"{a}_bin"] = float(snap_m.get(f"{a}_bin_mid") or np.nan)
                         live_mids[f"{a}_cb"] = float(snap_m.get(f"{a}_cb_usd_mid") or snap_m.get(f"{a}_cb_mid") or np.nan)
@@ -1184,17 +1406,45 @@ async def run_arena() -> None:
                         live_mids[f"{a}_byb_perp"] = float(snap_m.get(f"{a}_byb_perp_mid") or np.nan)
                         live_mids[f"{a}_okx_swap"] = float(snap_m.get(f"{a}_okx_perp_mid") or np.nan)
 
-                    sigs_v8, eval_ms_v8 = await asyncio.to_thread(
-                        execute_v8_phase_b_sync,
-                        chall_models, phase_a_cache["data"],
-                        idx_b, prem_b, mark_b, idx_e, prem_e, mark_e, live_mids,
+                    sigs_v81, ms_v81, sigs_v82, ms_v82 = await asyncio.to_thread(
+                        evaluate_both_tracks_phase_b_sync,
+                        v8_models, phase_a_cache["data"],
+                        idx_b, mark_b, prem_b_v81, prem_b_v82,
+                        idx_e, mark_e, prem_e_v81, prem_e_v82,
+                        live_mids, cfg,
                     )
                     ph_ms = (time.time() % 60.0) * 1000.0
-                    chall_acc.record_eval_latency(eval_ms_v8, ph_ms)
-                    th_v8 = chall_adapt.current_threshold()
-                    veto_thr = float(cfg.get("dual_veto_shadow_thr", -0.10))
-                    for sg in sorted(sigs_v8, key=lambda x: (-x["confidence"], x["horizon"])):
-                        if sg["confidence"] < th_v8:
+                    champ_acc.record_eval_latency(ms_v81, ph_ms)
+                    chall_acc.record_eval_latency(ms_v82, ph_ms)
+
+                    # Track A Champion V8.1 decision
+                    th_v81 = champ_adapt.current_threshold()
+                    eval_epoch = float(new_min_ready * 60)
+                    for sg in sorted(sigs_v81, key=lambda x: (-x["confidence"], x["horizon"])):
+                        if sg["confidence"] < th_v81:
+                            append_champ_v7_audit(eval_epoch, sg, th_v81, "BELOW_THRESHOLD", ms_v81)
+                            continue
+                        a_k = "eth" if sg["symbol"].startswith("ETH") else "btc"
+                        sh_sc = tr_champ[a_k].last_score
+                        sgn = 1.0 if sg["direction"] == "LONG" else -1.0
+                        if (sgn * sh_sc) < -0.15:
+                            champ_acc.rej_veto += 1
+                            append_champ_v7_audit(eval_epoch, sg, th_v81, "SKIP:SHADOW_VETO", ms_v81)
+                            continue
+                        ok_p, det_p = champ_acc.try_place(
+                            engine="bot_v7", symbol=sg["symbol"], direction=sg["direction"],
+                            horizon_m=sg["horizon"], score=sg["confidence"], lead_bps=tr_champ[a_k].last_lead_raw * 10000.0,
+                            trigger_idx=sg["entry_price"], eval_ms=ms_v81,
+                        )
+                        append_champ_v7_audit(eval_epoch, sg, th_v81, "PLACED" if ok_p else f"SKIP:{det_p}", ms_v81)
+                    if sigs_v81:
+                        champ_adapt.observe([sg["confidence"] for sg in sigs_v81])
+
+                    # Track B Challenger V8.2 decision
+                    th_v82 = chall_adapt.current_threshold()
+                    veto_thr = float(cfg.get("dual_veto_shadow_thr", -0.15))
+                    for sg in sorted(sigs_v82, key=lambda x: (-x["confidence"], x["horizon"])):
+                        if sg["confidence"] < th_v82:
                             continue
                         a_k = "eth" if sg["symbol"].startswith("ETH") else "btc"
                         sh_sc = tr_chall[a_k].last_score
@@ -1205,16 +1455,29 @@ async def run_arena() -> None:
                         chall_acc.try_place(
                             engine="bot_v7", symbol=sg["symbol"], direction=sg["direction"],
                             horizon_m=sg["horizon"], score=sg["confidence"], lead_bps=tr_chall[a_k].last_lead_raw * 10000.0,
-                            trigger_idx=sg["entry_price"], eval_ms=eval_ms_v8,
+                            trigger_idx=sg["entry_price"], eval_ms=ms_v82,
                         )
-                    if sigs_v8:
-                        chall_adapt.observe([sg["confidence"] for sg in sigs_v8])
+                    if sigs_v82:
+                        chall_adapt.observe([sg["confidence"] for sg in sigs_v82])
+
+                    # Clean minute telemetry log every 15 minutes (or first 3 minutes after boot)
+                    if (new_min_ready % 15 == 0) or (new_min_ready - boot_min <= 3):
+                        top1 = max((s["confidence"] for s in sigs_v81), default=0.5)
+                        top2 = max((s["confidence"] for s in sigs_v82), default=0.5)
+                        p_b10 = next((s["prob_up"] for s in sigs_v82 if s["symbol"] == "BTCUSDT" and s["horizon"] == 10), 0.5)
+                        p_e10 = next((s["prob_up"] for s in sigs_v82 if s["symbol"] == "ETHUSDT" and s["horizon"] == 10), 0.5)
+                        print(
+                            f"[{utc_str(now)}] [ARENA 1m SYNC] phase={ph_ms:.0f}ms | "
+                            f"V8.1({ms_v81:.1f}ms top={top1*100:.2f}% thr={th_v81*100:.2f}%) | "
+                            f"V8.2({ms_v82:.1f}ms top={top2*100:.2f}% thr={th_v82*100:.2f}% pUP_B10={p_b10*100:.1f}% E10={p_e10*100:.1f}% "
+                            f"pmk_bp=B:{last_pmk_bp['btc']:+.2f}/E:{last_pmk_bp['eth']:+.2f})",
+                            flush=True,
+                        )
 
                 cur_s = int(now)
                 champ_acc.on_second_tick(cur_s, idx_ring)
                 chall_acc.on_second_tick(cur_s, idx_ring)
 
-                # Maintain rolling 1800s warmup snapshot (exact parity with Prod hub_trader.py)
                 both_sec = min(last_ev["btc"], last_ev["eth"])
                 if both_sec > last_ring_sec:
                     last_ring_sec = both_sec
@@ -1231,6 +1494,7 @@ async def run_arena() -> None:
                     last_summary = now
                     summary = {
                         "updated_utc": utc_str(now),
+                        "v82_live_pmk_bp": {k: round(v, 3) for k, v in last_pmk_bp.items()},
                         "champion": champ_acc.summary_dict(),
                         "challenger": chall_acc.summary_dict(),
                     }
@@ -1239,11 +1503,12 @@ async def run_arena() -> None:
                     os.replace(tmp, ARENA_DIR / "arena_summary.json")
         finally:
             save_warmup_jsonl(WARMUP_1S_PATH, list(warmup_ring))
-            sniper_task.cancel()
+            champ_sniper_task.cancel()
+            chall_sniper_task.cancel()
             m1_task.cancel()
             for t in ws_tasks:
                 t.cancel()
-            await asyncio.gather(sniper_task, m1_task, *ws_tasks, return_exceptions=True)
+            await asyncio.gather(champ_sniper_task, chall_sniper_task, m1_task, *ws_tasks, return_exceptions=True)
 
 
 if __name__ == "__main__":

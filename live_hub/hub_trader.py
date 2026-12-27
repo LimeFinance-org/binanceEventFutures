@@ -38,6 +38,8 @@ import numpy as np
 from binance_event_client import AuthExpiredError, BinanceApiError, BinanceEventClient
 from feeds_1s import (
     DynamicV2AssetTracker,
+    DynamicV22AssetTracker,
+    DynamicV23AssetTracker,
     OnlineAssetTracker,
     Shadow1sFeedState,
     load_warmup_jsonl,
@@ -185,22 +187,35 @@ HORIZON_MAP = {
 DEFAULT_ENGINE_CONFIG: dict[str, Any] = {
     "global_trading_enabled": True,
     "v7_engine_enabled": True,
+    "v7_horizons": [10, 30],
+    "v8_meta_mode": "meta_blend_epi_s15",
+    "v8_meta_blend_alpha": 0.50,
+    "v8_live_prem_parity_fix": True,
     "v7_adaptive_daily": 70,
     "v7_adaptive_window_hours": 48,
-    "v7_threshold": 0.595,
-    "v7_min_threshold": 0.595,
+    "v7_threshold": 0.585,
+    "v7_min_threshold": 0.585,
     "v7_max_slots_60m": 1,
     "v7_max_slots_30m": 1,
+    "v7_reserve_slots_for_1s": 2,
     "v7_cross_horizon_cooldown_sec": 600,
     "v7_shadow_veto_thr": -0.15,
     "shadow_1s_engine_enabled": True,
-    "shadow_1s_threshold": 0.70,
-    "shadow_1s_min_lead_bps": 10.0,
+    "shadow_1s_tracker_version": "v23",
+    "shadow_1s_w_perp": 0.44,
+    "shadow_1s_c_chase": 0.22,
+    "shadow_1s_c_perp_ex": 0.20,
+    "shadow_1s_vol_exp_pow": 0.35,
+    "shadow_1s_liq_veto_usd": 50000.0,
+    "shadow_1s_threshold": 0.85,
+    "shadow_1s_min_lead_bps": 8.0,
+    "shadow_1s_cooldown_override_sec": 120,
     "shadow_1s_max_ws_jitter_ms": 450,
     "shadow_1s_horizon_m": 10,
-    # Zero-parameter sub-second pre-boundary sniper (fires at T + fire_ms using ONLY <=now arrived BBO):
+    # Pre-boundary sniper (fires at T + fire_ms using ONLY <=now arrived BBO):
     "shadow_1s_sniper_enabled": True,
-    "shadow_1s_sniper_fire_ms": 870,
+    "shadow_1s_sniper_fire_ms": 840,
+    "shadow_1s_sniper_max_bbo_age_ms": 250,
     # Empty list = all enabled accounts; set e.g. ["k1"] for single-account canary
     "shadow_1s_sniper_accounts": [],
     # Optional passive-telemetry filters (0.0 = DISABLED by default to avoid overfitting!)
@@ -756,7 +771,8 @@ class AccountRuntime:
         elif engine == "bot_1s":
             if not bool(acc.get("shadow_1s_enabled", False)):
                 return {"account": self.slug, "accepted": False, "reason": "shadow_1s_disabled"}
-            cd_sec = int(acc.get("shadow_1s_cooldown_sec") or 180)
+            ecfg_cd = int((engine_cfg or {}).get("shadow_1s_cooldown_override_sec") or 0)
+            cd_sec = ecfg_cd if ecfg_cd > 0 else int(acc.get("shadow_1s_cooldown_sec") or 120)
             if (now_f - self.last_fire_1s.get(symbol, 0.0)) < cd_sec:
                 return {"account": self.slug, "accepted": False, "reason": f"cooldown({cd_sec}s)"}
 
@@ -811,6 +827,7 @@ class AccountRuntime:
                 ecfg = engine_cfg or {}
                 max_60m = int(ecfg.get("v7_max_slots_60m", 1))
                 max_30m = int(ecfg.get("v7_max_slots_30m", 1))
+                resv_1s = int(ecfg.get("v7_reserve_slots_for_1s", 2))
                 xh_cd = int(ecfg.get("v7_cross_horizon_cooldown_sec", 600))
                 open_h = (
                     sum(1 for x in self.ongoing_rows if int(x.get("horizon_m") or 0) == h_int)
@@ -822,6 +839,8 @@ class AccountRuntime:
                 )
                 if open_total >= max_open_eff:
                     reason = f"max_open_reached({open_total}>={max_open_eff})"
+                elif engine == "bot_v7" and resv_1s > 0 and open_total >= max(1, max_open_eff - resv_1s):
+                    reason = f"reserve_slots_for_1s({open_total}>={max(1, max_open_eff - resv_1s)})"
                 elif engine == "bot_v7" and xh_cd > 0 and (
                     in_flt_same_v7 or (now_f - self.last_fire_v7_asset_dir.get((symbol, direction), 0.0)) < xh_cd
                 ):
@@ -1119,8 +1138,8 @@ class MultiAccountHub:
             is_long = str(direction).upper() == "LONG"
             dir_icon = "🟢" if is_long else "🔴"
             dir_cn = "看涨 LONG" if is_long else "看跌 SHORT"
-            short_eng = "V8.1八家族" if engine == "bot_v7" else "1s V2.1狙击"
-            eng_name = "V8.1 八家族" if engine == "bot_v7" else "1s V2.1 亚秒狙击"
+            short_eng = "V8.2八家族" if engine == "bot_v7" else "1s V2.3狙击"
+            eng_name = "V8.2 八家族" if engine == "bot_v7" else "1s V2.3 亚秒狙击"
             payout_pct = int(round(float(placed_items[0][1].get("payout_ratio") or (0.80 if horizon_m == 10 else 0.85)) * 100))
 
             # Try to read exact locked open_price / open_ts / expire_ts from the freshest ongoing order
@@ -1167,7 +1186,7 @@ class MultiAccountHub:
             else:
                 last_s = sig_events[0]
                 l_tag = "✅" if last_s["won"] else "❌"
-                l_eng = "V8.1" if last_s["source"] == "bot_v7" else "1s V2.1"
+                l_eng = "V8.2" if last_s["source"] == "bot_v7" else "1s V2.3"
                 l_sym = str(last_s["symbol"]).replace("USDT", "")
                 l_dir = "多" if last_s["direction"] == "LONG" else "空"
                 l_hor = int(last_s["horizon_m"])
@@ -1193,10 +1212,10 @@ class MultiAccountHub:
                 parts = []
                 if v7_ev:
                     v7_w = sum(1 for x in v7_ev if x["won"])
-                    parts.append(f"V8.1 <b>{v7_w / len(v7_ev) * 100.0:.1f}%</b>（{v7_w}/{len(v7_ev)}）")
+                    parts.append(f"V8.2 <b>{v7_w / len(v7_ev) * 100.0:.1f}%</b>（{v7_w}/{len(v7_ev)}）")
                 if s1_ev:
                     s1_w = sum(1 for x in s1_ev if x["won"])
-                    parts.append(f"1s V2.1 <b>{s1_w / len(s1_ev) * 100.0:.1f}%</b>（{s1_w}/{len(s1_ev)}）")
+                    parts.append(f"1s V2.3 <b>{s1_w / len(s1_ev) * 100.0:.1f}%</b>（{s1_w}/{len(s1_ev)}）")
                 if parts:
                     lines.append("• 分引擎：" + " ｜ ".join(parts))
 
@@ -1417,7 +1436,34 @@ class MultiAccountHub:
             await asyncio.sleep(3.0)
 
     async def run(self) -> None:
-        trackers = {"btc": DynamicV2AssetTracker("btc"), "eth": DynamicV2AssetTracker("eth")}
+        cfg_init = self.engine_cfg
+        s1_ver = str(cfg_init.get("shadow_1s_tracker_version") or "v23").lower()
+        liq_veto_usd = float(cfg_init.get("shadow_1s_liq_veto_usd", 50000.0))
+        if s1_ver == "v21":
+            trackers = {"btc": DynamicV2AssetTracker("btc"), "eth": DynamicV2AssetTracker("eth")}
+            tr_desc = "DynamicV2AssetTracker (V2.1)"
+        elif s1_ver == "v22":
+            trackers = {
+                "btc": DynamicV22AssetTracker("btc", liq_veto_usd=liq_veto_usd),
+                "eth": DynamicV22AssetTracker("eth", liq_veto_usd=liq_veto_usd),
+            }
+            tr_desc = f"DynamicV22AssetTracker (V2.2 liqVeto=${liq_veto_usd:,.0f})"
+        else:
+            v23_kw = dict(
+                w_perp=float(cfg_init.get("shadow_1s_w_perp", 0.44)),
+                c_chase=float(cfg_init.get("shadow_1s_c_chase", 0.22)),
+                c_perp_ex=float(cfg_init.get("shadow_1s_c_perp_ex", 0.20)),
+                vol_exp_pow=float(cfg_init.get("shadow_1s_vol_exp_pow", 0.35)),
+                liq_veto_usd=liq_veto_usd,
+            )
+            trackers = {
+                "btc": DynamicV23AssetTracker("btc", **v23_kw),
+                "eth": DynamicV23AssetTracker("eth", **v23_kw),
+            }
+            tr_desc = (
+                f"DynamicV23AssetTracker (wp={v23_kw['w_perp']}, ch={v23_kw['c_chase']}, "
+                f"pEx={v23_kw['c_perp_ex']}, vp={v23_kw['vol_exp_pow']}, liqVeto=${liq_veto_usd:,.0f})"
+            )
         warmed = load_warmup_jsonl(WARMUP_PATH, trackers)
         state = Shadow1sFeedState()
         self.feed_state = state
@@ -1436,10 +1482,10 @@ class MultiAccountHub:
             self.session = session
             n_acc = self.reload_accounts_from_db()
             print(
-                f"=== LimeEvent Multi-Account Zero-Delay Hub & 1s V2.1 Sub-Second Sniper Engine ===\n"
+                f"=== LimeEvent Multi-Account Zero-Delay Hub & 1s V2.3 Sub-Second Sniper Engine ===\n"
                 f"  Base Dir    : {BASE_DIR}\n"
                 f"  Accounts    : {n_acc} loaded\n"
-                f"  Warm-Start  : {warmed} 1s rows loaded (DynamicV2AssetTracker + cb_usd fallback)\n",
+                f"  Warm-Start  : {warmed} 1s rows loaded ({tr_desc})\n",
                 flush=True,
             )
             gw_runner = await self.start_internal_gateway()
@@ -1500,8 +1546,9 @@ class MultiAccountHub:
                 while True:
                     try:
                         cfg_s = self.engine_cfg
-                        fire_ms = int(cfg_s.get("shadow_1s_sniper_fire_ms") or 870)
+                        fire_ms = int(cfg_s.get("shadow_1s_sniper_fire_ms") or 840)
                         fire_ms = max(650, min(940, fire_ms))
+                        max_bbo_age_s = int(cfg_s.get("shadow_1s_sniper_max_bbo_age_ms") or 250)
                         now_s = time.time()
                         cur_s = int(now_s)
                         target_t = (cur_s if (cur_s > last_sniper_sec and (now_s - cur_s) * 1000.0 < fire_ms) else (cur_s + 1)) + fire_ms / 1000.0
@@ -1519,8 +1566,8 @@ class MultiAccountHub:
                         cfg_s = self.engine_cfg
                         if not (bool(cfg_s.get("shadow_1s_engine_enabled", True)) and bool(cfg_s.get("shadow_1s_sniper_enabled", True))):
                             continue
-                        thr_s = float(cfg_s.get("shadow_1s_threshold") or 0.70)
-                        min_lead_s = float(cfg_s.get("shadow_1s_min_lead_bps") if cfg_s.get("shadow_1s_min_lead_bps") is not None else 10.0)
+                        thr_s = float(cfg_s.get("shadow_1s_threshold") or 0.85)
+                        min_lead_s = float(cfg_s.get("shadow_1s_min_lead_bps") if cfg_s.get("shadow_1s_min_lead_bps") is not None else 8.0)
                         min_live_s = int(cfg_s.get("min_const_live") or 5)
                         h_s = int(cfg_s.get("shadow_1s_horizon_m") or 10)
                         sniper_accs = cfg_s.get("shadow_1s_sniper_accounts") or []
@@ -1534,7 +1581,7 @@ class MultiAccountHub:
                                 continue
                             idx_age = now_ms_s - int(state.fut_idx_recv_ms.get(a) or 0)
                             bbo_age = now_ms_s - state.latest_const_upd_ms(a)
-                            if idx_age > 1350 or bbo_age > 450:
+                            if idx_age > 1300 or bbo_age > max_bbo_age_s:
                                 continue
                             oa = "eth" if a == "btc" else "btc"
                             sig_p = trackers[a].peek_subsecond(row_s, other_lead_raw=trackers[oa].last_lead_raw)
@@ -1543,6 +1590,17 @@ class MultiAccountHub:
                             direction = "LONG" if sig_p["score"] >= 0.0 else "SHORT"
                             signed_lead = sig_p["lead_bps"] if direction == "LONG" else -sig_p["lead_bps"]
                             if signed_lead < min_lead_s:
+                                continue
+                            if sig_p.get("liq_vetoed", False):
+                                if (fire_sec - self.last_low_lead_log_1s[a]) >= 10:
+                                    self.last_low_lead_log_1s[a] = fire_sec
+                                    l_usd = float(sig_p.get("liq_same10_usd") or 0.0)
+                                    append_1s_audit(fire_now, sym, direction, sig_p, thr_s, "SKIP_LIQ_VETO", f"sniper@{fire_ms}ms liq10=${l_usd:,.0f}")
+                                    print(
+                                        f"[{utc_str(fire_now)}] [1s LIQ_VETO] {sym} {direction:5s} "
+                                        f"sc={sig_p['score']:+.3f} ld={sig_p['lead_bps']:+.1f}bp liq10=${l_usd:,.0f}",
+                                        flush=True,
+                                    )
                                 continue
                             ok_f, f_det = _passes_optional_filters(sig_p, direction, signed_lead, cfg_s)
                             if not ok_f:
@@ -1616,8 +1674,8 @@ class MultiAccountHub:
                     now_ms = int(now * 1000)
                     cur_sec = int(now)
                     cfg = self.engine_cfg
-                    thr = float(cfg.get("shadow_1s_threshold") or 0.70)
-                    min_lead_bps = float(cfg.get("shadow_1s_min_lead_bps") if cfg.get("shadow_1s_min_lead_bps") is not None else 10.0)
+                    thr = float(cfg.get("shadow_1s_threshold") or 0.85)
+                    min_lead_bps = float(cfg.get("shadow_1s_min_lead_bps") if cfg.get("shadow_1s_min_lead_bps") is not None else 8.0)
                     max_ws_jitter_ms = int(cfg.get("shadow_1s_max_ws_jitter_ms") or 450)
                     min_live = int(cfg.get("min_const_live") or 5)
                     h_1s = int(cfg.get("shadow_1s_horizon_m") or 10)
@@ -1672,6 +1730,16 @@ class MultiAccountHub:
                                         f"[{utc_str(now)}] [1s SKIP_LOW_LEAD] {sym} {direction:5s} "
                                         f"score={sig['score']:+.2f} lead={sig['lead_bps']:+.1f}bp (min={min_lead_bps:.1f}bp) "
                                         f"ws_delta={e_delta_ms}ms jitter={ws_jitter_ms}ms",
+                                        flush=True,
+                                    )
+                            elif sig.get("liq_vetoed", False):
+                                if (ev_sec - self.last_low_lead_log_1s[a]) >= 10:
+                                    self.last_low_lead_log_1s[a] = ev_sec
+                                    l_usd = float(sig.get("liq_same10_usd") or 0.0)
+                                    append_1s_audit(now, sym, direction, sig, thr, "SKIP_LIQ_VETO", f"mark@60ms liq10=${l_usd:,.0f}")
+                                    print(
+                                        f"[{utc_str(now)}] [1s LIQ_VETO] {sym} {direction:5s} "
+                                        f"sc={sig['score']:+.3f} ld={sig['lead_bps']:+.1f}bp liq10=${l_usd:,.0f}",
                                         flush=True,
                                     )
                             elif (ev_sec - self.last_global_1s_emit[a]) >= 3:
@@ -1776,7 +1844,7 @@ class MultiAccountHub:
                         sched_tag = f" | [NO_ORDER:{blk_code}]" if blk_code else ""
                         print(
                             f"[{utc_str(now)}] [HUB HB] BTC={b_px:.2f}({row['btc_n_const_live']}/8,{b_lag}ms) ETH={e_px:.2f}({row['eth_n_const_live']}/8,{e_lag}ms) "
-                            f"| 1sV2.1>={thr:.2f}&{min_lead_bps:.0f}bp | V8.1={self.v7_status.get('threshold_pct', '-')}%({self.v7_status.get('eval_ms', '-')}ms){sched_tag} | {acc_summary}",
+                            f"| 1sV2.3>={thr:.2f}&{min_lead_bps:.0f}bp | V8.2={self.v7_status.get('threshold_pct', '-')}%({self.v7_status.get('eval_ms', '-')}ms){sched_tag} | {acc_summary}",
                             flush=True,
                         )
             finally:

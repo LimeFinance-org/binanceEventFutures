@@ -1,6 +1,6 @@
 """
 24/7 Lightweight 1-Minute L2 12-Level Orderbook Depth + 5-Minute Binance Futures Metrics
-+ Official 1m Index/Mark/Prem/Spot/Fut Snapshot Recorder for Tokyo Test Server.
++ Official 1m Index/Mark/Prem/Spot/Fut Snapshot Recorder for Test Server (<test-arena-host>).
 
 Writes daily Snappy Parquet files to `<out_dir>/l2_metrics_YYYY-MM-DD.parquet` with strict
 UTC minute-boundary timestamps (`ts_min`, `timestamp_utc`) and zero future leakage.

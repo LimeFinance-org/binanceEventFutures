@@ -1,0 +1,21 @@
+[Unit]
+Description=LimeEvent Test Server Champion vs Challenger 5-Slot Pure-Simulation Arena (1m + 1s)
+After=network-online.target lime-test-recorder-1s.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/lime_event_test
+Environment=PYTHONUNBUFFERED=1
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+Environment=NUMEXPR_NUM_THREADS=1
+ExecStart=/opt/lime_event_test/venv/bin/python -u /opt/lime_event_test/arena_runner.py
+Restart=always
+RestartSec=5
+StandardOutput=append:/opt/lime_event_test/logs/arena.log
+StandardError=append:/opt/lime_event_test/logs/arena.log
+
+[Install]
+WantedBy=multi-user.target

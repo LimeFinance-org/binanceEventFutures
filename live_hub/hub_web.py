@@ -202,9 +202,9 @@ def compute_stats(rows: list[dict[str, Any]], initial_balance: float = 0.0) -> t
 def strategy_label(acc: dict[str, Any]) -> str:
     parts = []
     if acc.get("v7_enabled"):
-        parts.append("V8.1")
+        parts.append("V8.2")
     if acc.get("shadow_1s_enabled"):
-        parts.append("1s V2.1")
+        parts.append("1s V2.3")
     return " + ".join(parts) if parts else "暂停"
 
 
@@ -807,15 +807,21 @@ def make_app(store: HubStore) -> web.Application:
         try:
             body = await request.json()
             cfg = load_engine_cfg()
-            for k in ("global_trading_enabled", "v7_engine_enabled", "shadow_1s_engine_enabled", "shadow_1s_sniper_enabled", "weekend_halt_enabled", "funding_blackout_enabled"):
+            for k in ("global_trading_enabled", "v7_engine_enabled", "v8_live_prem_parity_fix", "shadow_1s_engine_enabled", "shadow_1s_sniper_enabled", "weekend_halt_enabled", "funding_blackout_enabled"):
                 if k in body:
                     cfg[k] = bool(body[k])
-            for k in ("v7_adaptive_daily", "v7_adaptive_window_hours", "v7_cross_horizon_cooldown_sec", "shadow_1s_horizon_m", "shadow_1s_sniper_fire_ms", "min_const_live", "shadow_1s_max_ws_jitter_ms", "v7_max_slots_60m", "v7_max_slots_30m", "funding_blackout_pre_sec", "funding_blackout_post_sec"):
+            for k in ("v7_adaptive_daily", "v7_adaptive_window_hours", "v7_cross_horizon_cooldown_sec", "v7_reserve_slots_for_1s", "shadow_1s_horizon_m", "shadow_1s_sniper_fire_ms", "shadow_1s_sniper_max_bbo_age_ms", "shadow_1s_cooldown_override_sec", "min_const_live", "shadow_1s_max_ws_jitter_ms", "v7_max_slots_60m", "v7_max_slots_30m", "funding_blackout_pre_sec", "funding_blackout_post_sec"):
                 if k in body:
                     cfg[k] = int(body[k])
-            for k in ("v7_threshold", "v7_min_threshold", "shadow_1s_threshold", "shadow_1s_min_lead_bps", "shadow_1s_max_mom10_bps", "shadow_1s_max_mom60_bps", "shadow_1s_min_bin_ratio", "v7_shadow_veto_thr"):
+            for k in ("v7_threshold", "v7_min_threshold", "v8_meta_blend_alpha", "shadow_1s_threshold", "shadow_1s_min_lead_bps", "shadow_1s_liq_veto_usd", "shadow_1s_w_perp", "shadow_1s_c_chase", "shadow_1s_c_perp_ex", "shadow_1s_vol_exp_pow", "shadow_1s_max_mom10_bps", "shadow_1s_max_mom60_bps", "shadow_1s_min_bin_ratio", "v7_shadow_veto_thr"):
                 if k in body:
                     cfg[k] = float(body[k])
+            if "v8_meta_mode" in body:
+                cfg["v8_meta_mode"] = str(body["v8_meta_mode"]).strip()
+            if "shadow_1s_tracker_version" in body:
+                cfg["shadow_1s_tracker_version"] = str(body["shadow_1s_tracker_version"]).strip()
+            if "v7_horizons" in body and isinstance(body["v7_horizons"], list):
+                cfg["v7_horizons"] = [int(x) for x in body["v7_horizons"]]
             if "shadow_1s_sniper_accounts" in body and isinstance(body["shadow_1s_sniper_accounts"], list):
                 cfg["shadow_1s_sniper_accounts"] = [str(x).strip() for x in body["shadow_1s_sniper_accounts"] if str(x).strip()]
             ENGINE_CFG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")

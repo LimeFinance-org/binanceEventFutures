@@ -1,0 +1,135 @@
+{
+  "opened_utc": "2026-12-27T02:56:20.596341+00:00",
+  "gates": {
+    "gate2a_1s_future_diff": 0.0,
+    "gate3a_1s_mirror_step": 3.566e-13,
+    "gate3a_1s_mirror_peek": 2.396e-13,
+    "gate3a_1s_liq_even_mismatch": 0,
+    "gate2b_1m_future_diff": 0.0,
+    "gate3b_1m_10m_z_err": 2.67e-09,
+    "gate3b_1m_10m_p_err": 5.01e-11,
+    "gate3b_1m_30m_z_err": 3.22e-09,
+    "gate3b_1m_30m_p_err": 2.11e-10,
+    "gate3b_1m_p0": 0.5
+  },
+  "vault_1s_30pct_10h": {
+    "v21": {
+      "n": 5,
+      "per_day": 11.9,
+      "long_pct": 60.0,
+      "wr0": 100.0,
+      "wr1": 60.0,
+      "wr2": 60.0,
+      "slip1_bp": 4.9,
+      "wru": 60.0,
+      "roiu": 8.0,
+      "ev_day_u": 4.8
+    },
+    "v22_no_liq": {
+      "n": 7,
+      "per_day": 16.7,
+      "long_pct": 42.9,
+      "wr0": 85.7,
+      "wr1": 57.1,
+      "wr2": 57.1,
+      "slip1_bp": 3.9,
+      "wru": 57.14,
+      "roiu": 2.9,
+      "ev_day_u": 2.4
+    },
+    "v22_locked": {
+      "n": 6,
+      "per_day": 14.3,
+      "long_pct": 50.0,
+      "wr0": 83.3,
+      "wr1": 66.7,
+      "wr2": 66.7,
+      "slip1_bp": 3.0,
+      "wru": 66.67,
+      "roiu": 20.0,
+      "ev_day_u": 14.3,
+      "liq_vetoed": 3
+    },
+    "v22_pareto_hv": {
+      "n": 9,
+      "per_day": 21.4,
+      "long_pct": 44.4,
+      "wr0": 77.8,
+      "wr1": 66.7,
+      "wr2": 66.7,
+      "slip1_bp": 2.7,
+      "wru": 66.67,
+      "roiu": 20.0,
+      "ev_day_u": 21.4,
+      "liq_vetoed": 6
+    }
+  },
+  "vault1_91d": {
+    "v81": {
+      "n": 2322,
+      "per_day": 25.5,
+      "long_pct": 49.4,
+      "wr0": 62.49,
+      "wr1": 59.69,
+      "wr28": 54.61,
+      "roi1": 7.99,
+      "ev_day1": 10.2
+    },
+    "v82": {
+      "n": 2212,
+      "per_day": 24.3,
+      "long_pct": 51.4,
+      "wr0": 62.21,
+      "wr1": 60.04,
+      "wr28": 56.65,
+      "roi1": 8.61,
+      "ev_day1": 10.5
+    }
+  },
+  "vault2_17d_virgin": {
+    "v81": {
+      "n": 509,
+      "per_day": 29.94,
+      "long_pct": 34.77,
+      "wr0": 62.87,
+      "wr1": 61.3,
+      "wr28": 57.96,
+      "roi1": 10.61,
+      "ev_day1": 15.88,
+      "by_horizon": {
+        "10m": {
+          "n": 449,
+          "wr1": 63.25
+        },
+        "30m": {
+          "n": 8,
+          "wr1": 37.5
+        },
+        "60m": {
+          "n": 52,
+          "wr1": 48.08
+        }
+      }
+    },
+    "v82": {
+      "n": 556,
+      "per_day": 32.71,
+      "long_pct": 38.13,
+      "wr0": 63.85,
+      "wr1": 62.41,
+      "wr28": 58.63,
+      "roi1": 12.37,
+      "ev_day1": 20.22,
+      "by_horizon": {
+        "10m": {
+          "n": 551,
+          "wr1": 62.43
+        },
+        "30m": {
+          "n": 5,
+          "wr1": 60.0
+        }
+      }
+    }
+  }
+}
