@@ -232,8 +232,10 @@ def _apply_compact_dtypes(df: pd.DataFrame) -> pd.DataFrame:
         elif col.endswith(FLOAT64_SUFFIXES):
             df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
         elif pd.api.types.is_numeric_dtype(df[col]):
-            # Preserve exact int32 for non-null integer cols (e.g. *_age_ms, *_n_const_live) when no NaN present
-            if (col.endswith("_age_ms") or col.endswith("_n_const_live")) and not df[col].isna().any():
+            # Always keep *_sn840_bbo_age_ms as uniform int32 with sentinel -1 (prevents float32/int32 split across shards)
+            if col.endswith("_sn840_bbo_age_ms"):
+                df[col] = pd.to_numeric(df[col], errors="coerce").fillna(-1).astype("int32")
+            elif (col.endswith("_age_ms") or col.endswith("_n_const_live")) and not df[col].isna().any():
                 df[col] = df[col].astype("int32")
             else:
                 df[col] = pd.to_numeric(df[col], errors="coerce").astype("float32")
@@ -638,6 +640,8 @@ class Shadow1sState:
         for a in self.assets:
             idx_p = self.fut_idx[a]
             mk_p = self.fut_mark[a]
+            # Explicitly capture official idx at .840s (float64 via _idx suffix) to eliminate 2.5% flush-delay ambiguity
+            snap[f"{a}_sn840_idx"] = idx_p
             snap[f"{a}_sn840_prem"] = (
                 (mk_p / idx_p - 1.0) if (np.isfinite(idx_p) and idx_p > 0.0 and np.isfinite(mk_p)) else np.nan
             )
@@ -664,6 +668,7 @@ class Shadow1sState:
     def _empty_sn840(self) -> dict[str, float | int]:
         snap: dict[str, float | int] = {"sn840_snap_ms": -1}
         for a in self.assets:
+            snap[f"{a}_sn840_idx"] = np.nan
             snap[f"{a}_sn840_prem"] = np.nan
             for v in SN840_VENUES:
                 snap[f"{a}_{v}_sn840_mid"] = np.nan

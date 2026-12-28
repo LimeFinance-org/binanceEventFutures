@@ -273,13 +273,18 @@ class LiveMultiSourceState:
             row["prem_open"] = prem
         row["idx_high"] = max(row.get("idx_high", idx_p), idx_p)
         row["idx_low"] = min(row.get("idx_low", idx_p), idx_p)
-        row["prem_high"] = max(row.get("prem_high", prem), prem)
-        row["prem_low"] = min(row.get("prem_low", prem), prem)
+        # Never overwrite real Binance Impact-Mid premiumIndexKlines (`prem_close/high/low`) with smooth mark/idx-1!
+        row["_ws_prem"] = prem
+        if "prem_high" not in row:
+            row["prem_high"] = prem
+        if "prem_low" not in row:
+            row["prem_low"] = prem
         mk_p = "mk_eth" if sym.startswith("ETH") else "mk_btc"
         if f"{mk_p}_open" not in self.mp_rows[m]:
             self.mp_rows[m][f"{mk_p}_open"] = mark_p
         row["idx_close"] = idx_p
-        row["prem_close"] = prem
+        if "prem_close" not in row:
+            row["prem_close"] = prem
         row["mark_close"] = mark_p
         row["_live_idx"] = idx_p
         self.live_idx[sym] = idx_p
@@ -823,27 +828,49 @@ async def refresh_1s_spot_micro(session: aiohttp.ClientSession, state: LiveMulti
                 state.s1_rows[prev_min].update({f"{pref}_c59": float(c[-1]), f"{pref}_ret5s": float(np.log(max(c[-1], EPS) / max(c[-6], EPS)))})
                 return
             o = np.array([float(r[1]) for r in kl], dtype=np.float64)
+            v = np.array([float(r[5]) for r in kl], dtype=np.float64)
             qv = np.array([float(r[7]) for r in kl], dtype=np.float64)
+            cnt = np.array([float(r[8]) for r in kl], dtype=np.float64)
             tb = np.array([float(r[10]) for r in kl], dtype=np.float64)
             if len(qv) < 60:
-                o = np.pad(o, (60 - len(o), 0), mode="edge")
-                qv = np.pad(qv, (60 - len(qv), 0))
-                tb = np.pad(tb, (60 - len(tb), 0))
+                pad_n = 60 - len(qv)
+                o = np.pad(o, (pad_n, 0), mode="edge")
+                v = np.pad(v, (pad_n, 0))
+                qv = np.pad(qv, (pad_n, 0))
+                cnt = np.pad(cnt, (pad_n, 0))
+                tb = np.pad(tb, (pad_n, 0))
             sg = 2.0 * tb - qv
             R = np.empty(60, dtype=np.float64)
             R[0] = np.log(max(c[0], EPS) / max(o[0], EPS))
             R[1:] = np.log(np.maximum(c[1:], EPS) / np.maximum(c[:-1], EPS))
             rv2 = float(np.sum(R * R))
+            rv1s = float(np.sqrt(max(rv2, 0.0)))
             bv = float((np.pi / 2.0) * (60.0 / 59.0) * np.sum(np.abs(R[1:]) * np.abs(R[:-1])))
             jump = float(np.clip((rv2 - bv) / max(rv2, EPS), 0.0, 1.0))
             semivar = float((np.sum(np.where(R > 0, R * R, 0.0)) - np.sum(np.where(R < 0, R * R, 0.0))) / max(rv2, EPS))
+            v5 = float(v[-5:].sum())
+            qv5 = float(qv[-5:].sum())
+            v15 = float(v[-15:].sum())
+            qv15 = float(qv[-15:].sum())
+            vwap5 = (qv5 / v5) if v5 > EPS else float(c[-1])
+            vwap15 = (qv15 / v15) if v15 > EPS else float(c[-1])
+            qv_tot = max(float(qv.sum()), EPS)
+            cnt_tot = max(float(cnt.sum()), 1.0)
             state.s1_rows[prev_min].update({
                 f"{pref}_c59": float(c[-1]),
+                f"{pref}_vwap5s": float(vwap5),
+                f"{pref}_vwap15s": float(vwap15),
                 f"{pref}_ret3s": float(np.log(max(c[-1], EPS) / max(c[-4], EPS))),
                 f"{pref}_ret5s": float(np.log(max(c[-1], EPS) / max(c[-6], EPS))),
+                f"{pref}_ret10s": float(np.log(max(c[-1], EPS) / max(c[-11], EPS))),
                 f"{pref}_ret15s": float(np.log(max(c[-1], EPS) / max(c[-16], EPS))),
-                f"{pref}_flow5s": float(sg[-5:].sum() / max(qv[-5:].sum(), EPS)),
-                f"{pref}_flow15s": float(sg[-15:].sum() / max(qv[-15:].sum(), EPS)),
+                f"{pref}_ret30s": float(np.log(max(c[-1], EPS) / max(c[-31], EPS))),
+                f"{pref}_flow5s": float(sg[-5:].sum() / max(qv5, EPS)),
+                f"{pref}_flow15s": float(sg[-15:].sum() / max(qv15, EPS)),
+                f"{pref}_flow_first45s": float(sg[:45].sum() / max(float(qv[:45].sum()), EPS)),
+                f"{pref}_qv5s_share": float(qv5 / qv_tot),
+                f"{pref}_cnt5s_share": float(float(cnt[-5:].sum()) / cnt_tot),
+                f"{pref}_rv1s": rv1s,
                 f"{pref}_jump1s": jump,
                 f"{pref}_semivar1s": semivar,
             })
@@ -1599,10 +1626,7 @@ def execute_v8_phase_b_sync(
             ctx_oth["o_spot_prev"] = float(v_bin)
             if patch_live_fut_s1:
                 ctx_own["s1_c59"] = float(v_bin)
-        if patch_live_fut_s1:
-            v_fut = live_mids.get(f"{a}_bin_fut", np.nan)
-            if np.isfinite(v_fut) and v_fut > 0.0:
-                ctx_own["fut_prev"] = float(v_fut)
+        # Preserve genuine t-1 fut_prev (do NOT overwrite with current l2_impact_mid, which would zero out impact_1s_push_snr!)
         for k in ("cb", "okx", "kc", "bg", "byb_spot", "byb_perp", "okx_swap"):
             v_live = live_mids.get(f"{a}_{k}", np.nan)
             if np.isfinite(v_live) and v_live > 0.0:
@@ -1967,27 +1991,40 @@ async def _run_v8_two_phase_loop(
                 pass
             return {}, {}, {}
 
-        def patch_bbo_into_minute(target_m: int, mids: dict[str, float], v8_mids: dict[str, float]) -> None:
+        def patch_bbo_into_minute(
+            target_m: int,
+            mids: dict[str, float],
+            v8_mids: dict[str, float],
+            *,
+            overwrite: bool = False,
+        ) -> None:
             ext_r = state.ext_rows[target_m]
             for k, px in mids.items():
                 col = f"{k}_close"
-                if col not in ext_r:
+                if overwrite or (col not in ext_r):
                     px_f = float(px)
                     ext_r[col] = px_f
                     if f"{k}_open" not in ext_r:
                         ext_r[f"{k}_open"] = px_f
                         ext_r[f"{k}_high"] = px_f
                         ext_r[f"{k}_low"] = px_f
+                    elif overwrite:
+                        ext_r[f"{k}_high"] = max(float(ext_r.get(f"{k}_high", px_f)), px_f)
+                        ext_r[f"{k}_low"] = min(float(ext_r.get(f"{k}_low", px_f)), px_f)
             v8_r = state.v8_rows[target_m]
             for a in ("btc", "eth"):
                 for k in ("byb_spot", "byb_perp", "okx_swap"):
                     px = v8_mids.get(f"{a}_{k}")
                     col = f"{k}_{a}_close"
-                    if px is not None and col not in v8_r:
+                    if px is not None and (overwrite or col not in v8_r):
                         px_f = float(px)
                         v8_r[col] = px_f
-                        v8_r.setdefault(f"{k}_{a}_high", px_f)
-                        v8_r.setdefault(f"{k}_{a}_low", px_f)
+                        if f"{k}_{a}_high" not in v8_r:
+                            v8_r[f"{k}_{a}_high"] = px_f
+                            v8_r[f"{k}_{a}_low"] = px_f
+                        elif overwrite:
+                            v8_r[f"{k}_{a}_high"] = max(float(v8_r.get(f"{k}_{a}_high", px_f)), px_f)
+                            v8_r[f"{k}_{a}_low"] = min(float(v8_r.get(f"{k}_{a}_low", px_f)), px_f)
 
         await post_status({"ready": False, "stage": "bootstrapping", "engine_version": "V8.2", "horizons": allowed_h})
 
@@ -2230,7 +2267,8 @@ async def _run_v8_two_phase_loop(
                             return_exceptions=True,
                         )
                         mids_p, v8_mids_p, _ = await fetch_bbo(timeout_s=0.3)
-                        patch_bbo_into_minute(cur_min, mids_p, v8_mids_p)
+                        # Force-overwrite partial cur_min REST candles (which were frozen at :02.0s!) with live :52.5s BBO
+                        patch_bbo_into_minute(cur_min, mids_p, v8_mids_p, overwrite=True)
                         pa_data = await asyncio.to_thread(prepare_v8_phase_a_sync, state, target_m)
                         phase_a_cache["data"] = pa_data
                 except asyncio.CancelledError:

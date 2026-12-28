@@ -39,11 +39,14 @@ class Shadow1sFeedState:
         # liq_sell: forced SELL liquidations (longs rekt on DOWN spike) -> vetoes SHORT climax
         self.liq_buy_events: dict[str, deque[tuple[int, float]]] = {"btc": deque(maxlen=2000), "eth": deque(maxlen=2000)}
         self.liq_sell_events: dict[str, deque[tuple[int, float]]] = {"btc": deque(maxlen=2000), "eth": deque(maxlen=2000)}
+        self._last_outlier_log: dict[tuple[str, str], float] = {}
 
     def record_liq(self, asset: str, side: str, notl_usd: float, ts_ms: int | None = None) -> None:
         if asset not in ("btc", "eth") or not np.isfinite(notl_usd) or notl_usd <= 0.0:
             return
-        t_ms = int(ts_ms) if ts_ms else int(time.time() * 1000)
+        # Always stamp with unified local receive-time ms clock so remote exchanges ahead of local NTP
+        # are never silently dropped by `cut < t <= t_now` in `liq_window_usd`.
+        t_ms = int(time.time() * 1000)
         su = str(side).upper()
         if su == "BUY":
             self.liq_buy_events[asset].append((t_ms, float(notl_usd)))
@@ -65,9 +68,25 @@ class Shadow1sFeedState:
         return float(lb), float(ls)
 
     def update_bbo(self, venue: str, asset: str, bid: float, ask: float, ts_ms: int | None = None) -> None:
-        if bid > 0.0 and ask > 0.0 and ask >= bid * 0.99:
-            self.mid[(venue, asset)] = 0.5 * (bid + ask)
-            self.upd_ms[(venue, asset)] = ts_ms if ts_ms else int(time.time() * 1000)
+        if not (bid > 0.0 and ask > 0.0 and ask >= bid * 0.99 and ask <= bid * 1.02):
+            return
+        mid = 0.5 * (bid + ask)
+        # P0-3: Strictly mirror-symmetric +-2% single-venue outlier rejection against live Binance index
+        ref = self.fut_idx.get(asset, np.nan)
+        if np.isfinite(ref) and ref > 0.0 and abs(float(np.log(mid / ref))) > 0.02:
+            now_s = time.time()
+            k_warn = (venue, asset)
+            if (now_s - self._last_outlier_log.get(k_warn, 0.0)) >= 30.0:
+                self._last_outlier_log[k_warn] = now_s
+                print(
+                    f"[{utc_str(now_s)}] [1s OUTLIER REJECT] {venue}/{asset} mid={mid:.2f} vs idx={ref:.2f} "
+                    f"({(mid / ref - 1.0) * 100.0:+.2f}%)",
+                    flush=True,
+                )
+            return
+        self.mid[(venue, asset)] = mid
+        # Always stamp unified local receive-time ms clock (prevents cross-exchange clock skew breaking bbo_age)
+        self.upd_ms[(venue, asset)] = int(time.time() * 1000)
 
     def latest_const_upd_ms(self, asset: str) -> int:
         best = 0
@@ -76,6 +95,18 @@ class Shadow1sFeedState:
             if u > best:
                 best = u
         return best
+
+    def core_bbo_age_ms(self, asset: str, now_ms: int | None = None) -> int:
+        """Return worst local-clock staleness (ms) across Binance Spot (`bin`) and fresher external perp (`byb_perp`/`okx_perp`)."""
+        t_now = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+        bin_u = int(self.upd_ms.get(("bin", asset), 0) or 0)
+        perp_u = max(
+            int(self.upd_ms.get(("byb_perp", asset), 0) or 0),
+            int(self.upd_ms.get(("okx_perp", asset), 0) or 0),
+        )
+        if bin_u <= 0 or perp_u <= 0:
+            return 10**9
+        return max(0, max(t_now - bin_u, t_now - perp_u))
 
     def snapshot_row(self, sec_ts: int) -> dict:
         now_ms = int(time.time() * 1000)
@@ -115,6 +146,7 @@ class OnlineAssetTracker:
         self.bias: dict[str, float] = {v: 0.0 for v in ALL_GAP_VENUES}
         self.bias_cnt: dict[str, int] = {v: 0 for v in ALL_GAP_VENUES}
         self.prev_idx: float = np.nan
+        self.last_sec_ts: int = 0
         self.r2_win: deque[float] = deque(maxlen=300)
         self.prem_win: deque[float] = deque(maxlen=120)
 
@@ -200,6 +232,7 @@ class DynamicV2AssetTracker:
         self.bias: dict[str, float] = {v: 0.0 for v in self.venues}
         self.bias_cnt: dict[str, int] = {v: 0 for v in self.venues}
         self.prev_idx: float = np.nan
+        self.last_sec_ts: int = 0
         self.r2_win: deque[float] = deque(maxlen=300)
         self.prem_win: deque[float] = deque(maxlen=120)
         self.idx_hist: deque[tuple[int, float]] = deque(maxlen=90)
@@ -307,6 +340,32 @@ class DynamicV2AssetTracker:
             "mom10_bps": mom10_bps,
             "mom60_bps": mom60_bps,
         }
+
+    def peek_lead_raw(self, row: dict) -> float:
+        """Read-only instantaneous constituent leader raw gap for live cross-asset `.840s` evaluation."""
+        a = self.asset
+        idx = _f(row.get(f"{a}_idx"))
+        if not np.isfinite(idx) or idx <= 0.0:
+            return float("nan")
+        gaps: dict[str, float] = {}
+        ok: dict[str, bool] = {}
+        for v in ("bin", "byb", "okx", "cb", "cb_usd"):
+            px = _f(row.get(f"{a}_{v}_mid"))
+            if np.isfinite(px) and px > 0.0:
+                lr = float(np.log(px / idx))
+                if abs(lr) <= 0.02:
+                    b_prev = self.bias[v] if self.bias_cnt[v] >= 20 else 0.0
+                    gaps[v] = float(np.clip(lr - b_prev, -0.015, 0.015))
+                    ok[v] = True
+                    continue
+            gaps[v] = 0.0
+            ok[v] = False
+        cb_ok = ok["cb"] or ok["cb_usd"]
+        cb_gap = gaps["cb"] if ok["cb"] else (gaps["cb_usd"] if ok["cb_usd"] else 0.0)
+        w_sum = 0.30 * ok["bin"] + 0.25 * ok["byb"] + 0.25 * ok["okx"] + 0.20 * cb_ok
+        if w_sum <= 0.20:
+            return float("nan")
+        return float((0.30 * gaps["bin"] + 0.25 * gaps["byb"] + 0.25 * gaps["okx"] + 0.20 * cb_gap) / w_sum)
 
     def peek_subsecond(self, row: dict, other_lead_raw: float = 0.0) -> dict | None:
         """
@@ -693,9 +752,9 @@ class DynamicV23AssetTracker(DynamicV2AssetTracker):
         self,
         asset: str,
         *,
-        w_perp: float = 0.44,
+        w_perp: float = 0.50,
         c_chase: float = 0.22,
-        c_perp_ex: float = 0.20,
+        c_perp_ex: float = 0.0,
         vol_exp_pow: float = 0.35,
         liq_veto_usd: float = 50000.0,
     ):
@@ -755,16 +814,20 @@ class DynamicV23AssetTracker(DynamicV2AssetTracker):
         if not np.isfinite(sig10) or not np.isfinite(prem_mean) or not np.isfinite(prem):
             return None
 
+        # Pre-weight symmetric single-venue gap clip (+-150bp) prevents any single glitch from dominating linear sums
+        def _cg(v_name: str) -> float:
+            return float(np.clip(raw_gaps[v_name], -0.015, 0.015)) if valid_v[v_name] else 0.0
+
         cb_ok = valid_v["cb"] or valid_v["cb_usd"]
-        cb_gap = raw_gaps["cb"] if valid_v["cb"] else (raw_gaps["cb_usd"] if valid_v["cb_usd"] else 0.0)
+        cb_gap = _cg("cb") if valid_v["cb"] else (_cg("cb_usd") if valid_v["cb_usd"] else 0.0)
         w_sum = 0.30 * valid_v["bin"] + 0.25 * valid_v["byb"] + 0.25 * valid_v["okx"] + 0.20 * cb_ok
         if w_sum <= 0.20:
             return None
         leaders = (
             (
-                0.30 * (raw_gaps["bin"] if valid_v["bin"] else 0.0)
-                + 0.25 * (raw_gaps["byb"] if valid_v["byb"] else 0.0)
-                + 0.25 * (raw_gaps["okx"] if valid_v["okx"] else 0.0)
+                0.30 * _cg("bin")
+                + 0.25 * _cg("byb")
+                + 0.25 * _cg("okx")
                 + 0.20 * cb_gap
             )
             / w_sum
@@ -772,7 +835,7 @@ class DynamicV23AssetTracker(DynamicV2AssetTracker):
 
         live_const = []
         for v in CONST_VENUES:
-            g = cb_gap if (v == "cb" and cb_ok) else (raw_gaps[v] if valid_v[v] else np.nan)
+            g = cb_gap if (v == "cb" and cb_ok) else (_cg(v) if valid_v[v] else np.nan)
             if np.isfinite(g):
                 live_const.append(g)
         n_live = len(live_const)
@@ -784,8 +847,8 @@ class DynamicV23AssetTracker(DynamicV2AssetTracker):
         w_p = 0.5 * valid_v["byb_perp"] + 0.5 * valid_v["okx_perp"]
         ext_perp = (
             (
-                0.5 * (raw_gaps["byb_perp"] if valid_v["byb_perp"] else 0.0)
-                + 0.5 * (raw_gaps["okx_perp"] if valid_v["okx_perp"] else 0.0)
+                0.5 * _cg("byb_perp")
+                + 0.5 * _cg("okx_perp")
             )
             / w_p
         ) if w_p > 0 else 0.0
@@ -798,7 +861,7 @@ class DynamicV23AssetTracker(DynamicV2AssetTracker):
         mom30_snr = float(np.clip(self._compute_mom_logret(sec_ts, idx, 30) / sig10, -6.0, 6.0))
         chase_ms = 0.5 * (mom10_snr + mom30_snr)
 
-        perp_ex_snr = float(np.clip((ext_perp - raw_gaps["bin"]) / sig10, -6.0, 6.0)) if valid_v["bin"] else 0.0
+        perp_ex_snr = float(np.clip((ext_perp - _cg("bin")) / sig10, -6.0, 6.0)) if (valid_v["bin"] and w_p > 0 and self.c_perp_ex != 0.0) else 0.0
         vol_mult = float(np.clip(vol_exp, 0.5, 2.0) ** self.vol_exp_pow)
 
         score = (
@@ -840,7 +903,8 @@ class DynamicV23AssetTracker(DynamicV2AssetTracker):
         if len(self.r2_win) < 30 or len(self.prem_win) < 10:
             return None
         extra_r2 = None
-        if np.isfinite(self.prev_idx) and self.prev_idx > 0.0:
+        # Only pass extra_r2 when idx actually updated beyond prev_idx (avoids synthetic 0.0 distorting vol_exp!)
+        if np.isfinite(self.prev_idx) and self.prev_idx > 0.0 and idx != self.prev_idx:
             r1_p = float(np.log(idx / self.prev_idx))
             extra_r2 = r1_p * r1_p
         sig10 = max(float(np.sqrt(np.mean(self.r2_win)) * np.sqrt(600.0)), 1.5e-4)
@@ -856,12 +920,13 @@ class DynamicV23AssetTracker(DynamicV2AssetTracker):
             px = _f(row.get(f"{a}_{v}_mid"))
             if np.isfinite(px) and px > 0.0:
                 lr = float(np.log(px / idx))
-                b_prev = self.bias[v] if self.bias_cnt[v] >= 20 else 0.0
-                raw_gaps[v] = lr - b_prev
-                valid_v[v] = True
-            else:
-                raw_gaps[v] = np.nan
-                valid_v[v] = False
+                if abs(lr) <= 0.02:
+                    b_prev = self.bias[v] if self.bias_cnt[v] >= 20 else 0.0
+                    raw_gaps[v] = lr - b_prev
+                    valid_v[v] = True
+                    continue
+            raw_gaps[v] = np.nan
+            valid_v[v] = False
 
         sec_ts = int(row.get("ts_sec") or 0)
         bin_px = _f(row.get(f"{a}_bin_mid"))
@@ -887,12 +952,16 @@ class DynamicV23AssetTracker(DynamicV2AssetTracker):
         idx = _f(row.get(f"{a}_idx"))
         if not np.isfinite(idx) or idx <= 0.0:
             return None
-        if np.isfinite(self.prev_idx) and self.prev_idx > 0.0:
+        sec_ts = int(row.get("ts_sec") or 0)
+        # Restart outage gap guard: if dt > 5s (e.g., warmup_1s.jsonl -> live gap), reset prev_idx without spiking r2_win/vol_exp!
+        gap_ok = (self.last_sec_ts <= 0) or (sec_ts <= 0) or (0 < (sec_ts - self.last_sec_ts) <= 5)
+        if np.isfinite(self.prev_idx) and self.prev_idx > 0.0 and gap_ok:
             r1 = float(np.log(idx / self.prev_idx))
             self.r2_win.append(r1 * r1)
         self.prev_idx = idx
+        if sec_ts > 0:
+            self.last_sec_ts = sec_ts
 
-        sec_ts = int(row.get("ts_sec") or 0)
         sig10 = (
             max(float(np.sqrt(np.mean(self.r2_win)) * np.sqrt(600.0)), 1.5e-4)
             if len(self.r2_win) >= 30
@@ -907,13 +976,14 @@ class DynamicV23AssetTracker(DynamicV2AssetTracker):
             px = _f(row.get(f"{a}_{v}_mid"))
             if np.isfinite(px) and px > 0.0:
                 lr = float(np.log(px / idx))
-                new_lrs[v] = lr
-                b_prev = self.bias[v] if self.bias_cnt[v] >= 20 else 0.0
-                raw_gaps[v] = lr - b_prev
-                valid_v[v] = True
-            else:
-                raw_gaps[v] = np.nan
-                valid_v[v] = False
+                if abs(lr) <= 0.02:
+                    new_lrs[v] = lr
+                    b_prev = self.bias[v] if self.bias_cnt[v] >= 20 else 0.0
+                    raw_gaps[v] = lr - b_prev
+                    valid_v[v] = True
+                    continue
+            raw_gaps[v] = np.nan
+            valid_v[v] = False
 
         prem = _f(row.get(f"{a}_prem"))
         prem_mean = float(np.mean(self.prem_win)) if len(self.prem_win) >= 10 else np.nan
@@ -1081,9 +1151,10 @@ async def ws_bybit(session: aiohttp.ClientSession, state: Shadow1sFeedState, cat
         if category == "spot"
         else ["tickers.BTCUSDT", "tickers.ETHUSDT", "allLiquidation.BTCUSDT", "allLiquidation.ETHUSDT"]
     )
-    cache: dict[str, dict[str, float]] = {"btc": {}, "eth": {}}
     attempt = 0
     while True:
+        # Reset BBO cache on every reconnect so stale pre-disconnect bid/ask cannot cross with fresh updates
+        cache: dict[str, dict[str, float]] = {"btc": {}, "eth": {}}
         try:
             async with session.ws_connect(url, heartbeat=20.0, timeout=15.0) as ws:
                 attempt = 0

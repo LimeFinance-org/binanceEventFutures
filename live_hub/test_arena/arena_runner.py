@@ -405,9 +405,10 @@ class Paper5SlotAccount:
             return False, "max_open_5"
 
         if engine == "bot_v7" and self.reserve_slots_for_1s > 0:
-            if len(active) >= (self.max_open_orders - self.reserve_slots_for_1s):
+            open_v7 = sum(1 for o in active if o.engine == "bot_v7")
+            if open_v7 >= max(1, self.max_open_orders - self.reserve_slots_for_1s):
                 self.rej_resv_1s += 1
-                return False, f"reserve_for_1s({self.reserve_slots_for_1s})"
+                return False, f"reserve_for_1s(v7:{open_v7})"
 
         if self.reserve_slots_for_10m > 0 and horizon_m > 10:
             slow_n = sum(1 for o in active if o.horizon_m > 10)
@@ -600,9 +601,9 @@ def load_challenger_cfg() -> dict[str, Any]:
         "challenger_label": "V8.2 + 1s V2.3 @ T.840s",
         # Track B (Challenger: V8.2 + 1s V2.3)
         "s1_tracker_version": "v23",
-        "s1_w_perp": 0.44,
+        "s1_w_perp": 0.50,
         "s1_c_chase": 0.22,
-        "s1_c_perp_ex": 0.20,
+        "s1_c_perp_ex": 0.0,
         "s1_vol_exp_pow": 0.35,
         "s1_score_thr": 0.85,
         "s1_min_lead_bps": 8.0,
@@ -810,10 +811,7 @@ def execute_v8_phase_b_sync(
             ctx_oth["o_spot_prev"] = live_mids[f"{a}_bin"]
             if patch_live_fut_s1:
                 ctx_own["s1_c59"] = live_mids[f"{a}_bin"]
-        if patch_live_fut_s1:
-            fut_live = live_mids.get(f"{a}_bin_fut", np.nan)
-            if np.isfinite(fut_live) and fut_live > 0.0:
-                ctx_own["fut_prev"] = fut_live
+        # Preserve genuine t-1 fut_prev so impact_1s_push_snr is NOT zeroed out by l2_impact_mid!
         for k in ("cb", "okx", "kc", "bg", "byb_spot", "byb_perp", "okx_swap"):
             v_live = live_mids.get(f"{a}_{k}", np.nan)
             if np.isfinite(v_live) and v_live > 0:
@@ -1004,9 +1002,9 @@ async def run_arena() -> None:
         s1_chall_desc = f"1s V2.2 Perp50({cfg['s1_score_thr']}, {cfg['s1_min_lead_bps']}bp, cd={cfg['s1_cooldown_sec']}s, liqVeto=${liq_veto_usd:,.0f})"
     else:
         v23_kw = dict(
-            w_perp=float(cfg.get("s1_w_perp", 0.44)),
+            w_perp=float(cfg.get("s1_w_perp", 0.50)),
             c_chase=float(cfg.get("s1_c_chase", 0.22)),
-            c_perp_ex=float(cfg.get("s1_c_perp_ex", 0.20)),
+            c_perp_ex=float(cfg.get("s1_c_perp_ex", 0.0)),
             vol_exp_pow=float(cfg.get("s1_vol_exp_pow", 0.35)),
             liq_veto_usd=liq_veto_usd,
         )
@@ -1111,10 +1109,38 @@ async def run_arena() -> None:
                     cur_min = int(srv_now // 60)
                     sec_in = srv_now % 60.0
 
-                    # A. Shared Phase A at :48.0s for UPCOMING cur_min + 1 (serves BOTH Track A V8.1 & Track B V8.2!)
-                    if v8_models and sec_in >= 48.0 and sec_in < 56.0 and phase_a_cache["ready_min"] < cur_min + 1:
+                    # A. Shared Phase A at :51.5s for UPCOMING cur_min + 1 (force-overwrite cur_min BBO so zero 58s lag!)
+                    if v8_models and sec_in >= 51.5 and sec_in < 57.5 and phase_a_cache["ready_min"] < cur_min + 1:
                         target_m = cur_min + 1
                         phase_a_cache["ready_min"] = target_m
+                        await asyncio.gather(
+                            refresh_binance_core_klines(session, state_1m, limit=2, timeout_s=2.5),
+                            refresh_multipair(session, state_1m, limit=2, timeout_s=2.5),
+                            return_exceptions=True,
+                        )
+                        now_ms_p = int(time.time() * 1000)
+                        ext_c = state_1m.ext_rows[cur_min]
+                        v8_c = v8_rows[cur_min]
+                        for ws_v, ext_k in (("cb_usd", "cb"), ("okx", "okx"), ("kc", "kc"), ("bg", "bg")):
+                            for a in ("btc", "eth"):
+                                px_b = state_1s.mid.get((ws_v, a), np.nan)
+                                upd_b = state_1s.upd_ms.get((ws_v, a), 0)
+                                if np.isfinite(px_b) and upd_b > 0 and (now_ms_p - upd_b) <= 30000:
+                                    px_f = float(px_b)
+                                    k_ext = f"{ext_k}_{a}"
+                                    ext_c[f"{k_ext}_close"] = px_f
+                                    ext_c.setdefault(f"{k_ext}_open", px_f)
+                                    ext_c[f"{k_ext}_high"] = max(float(ext_c.get(f"{k_ext}_high", px_f)), px_f)
+                                    ext_c[f"{k_ext}_low"] = min(float(ext_c.get(f"{k_ext}_low", px_f)), px_f)
+                        for ws_v, v8_k in (("byb", "byb_spot"), ("byb_perp", "byb_perp"), ("okx_perp", "okx_swap")):
+                            for a in ("btc", "eth"):
+                                px_b = state_1s.mid.get((ws_v, a), np.nan)
+                                upd_b = state_1s.upd_ms.get((ws_v, a), 0)
+                                if np.isfinite(px_b) and upd_b > 0 and (now_ms_p - upd_b) <= 30000:
+                                    px_f = float(px_b)
+                                    v8_c[f"{v8_k}_{a}_close"] = px_f
+                                    v8_c[f"{v8_k}_{a}_high"] = max(float(v8_c.get(f"{v8_k}_{a}_high", px_f)), px_f)
+                                    v8_c[f"{v8_k}_{a}_low"] = min(float(v8_c.get(f"{v8_k}_{a}_low", px_f)), px_f)
                         pa_data = await asyncio.to_thread(prepare_v8_phase_a_sync, state_1m, v8_rows, target_m, state_1s)
                         phase_a_cache["data"] = pa_data
 
@@ -1251,15 +1277,18 @@ async def run_arena() -> None:
                         continue
                     now_ms_s = int(fire_now * 1000)
                     row_s = state_1s.snapshot_row(fire_sec)
+                    live_leads_c = {k_a: tr_chall[k_a].peek_lead_raw(row_s) for k_a in ("btc", "eth")}
                     for a, sym in (("btc", "BTCUSDT"), ("eth", "ETHUSDT")):
                         if len(delta_ring[a]) < 3:
                             continue
                         idx_age = now_ms_s - int(state_1s.fut_idx_recv_ms.get(a) or 0)
                         bbo_age = now_ms_s - state_1s.latest_const_upd_ms(a)
-                        if idx_age > 1300 or bbo_age > max_bbo_age:
+                        core_age = state_1s.core_bbo_age_ms(a, now_ms_s)
+                        if idx_age > 1300 or bbo_age > max_bbo_age or core_age > max(max_bbo_age * 4, 1500):
                             continue
                         oa = "eth" if a == "btc" else "btc"
-                        sig_p = tr_chall[a].peek_subsecond(row_s, other_lead_raw=tr_chall[oa].last_lead_raw)
+                        oth_lr = live_leads_c[oa] if np.isfinite(live_leads_c[oa]) else tr_chall[oa].last_lead_raw
+                        sig_p = tr_chall[a].peek_subsecond(row_s, other_lead_raw=oth_lr)
                         if sig_p is None or sig_p["n_live"] < 5 or abs(sig_p["score"]) < float(cfg["s1_score_thr"]):
                             continue
                         d_v = "LONG" if sig_p["score"] >= 0 else "SHORT"

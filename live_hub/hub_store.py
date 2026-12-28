@@ -83,6 +83,7 @@ def compute_event_sizing(
     score: float | None = None,
     v7_cur_thr: float | None = None,
     avail_eff: float | None = None,
+    concurrent_locked: float = 0.0,
 ) -> dict[str, Any]:
     """
     Adaptive dynamic compounding position sizing for Binance Event Contracts:
@@ -95,12 +96,14 @@ def compute_event_sizing(
     """
     mode = normalize_sizing_mode(acc.get("sizing_mode"))
     E = max(0.0, float(equity_base or 0.0))
+    # Discount 50% of currently open / in-flight concurrent exposure so 5-slot flash-crash bursts taper risk
+    E_risk = max(0.0, E - 0.5 * max(0.0, float(concurrent_locked or 0.0)))
     ev_dd = max(0.0, float(event_dd or 0.0))
     dd = ev_dd / max(E + ev_dd, 50.0)
     if dd <= 0.18:
         dd_brake = 1.0
     else:
-        dd_brake = max(0.72, min(1.0, 1.0 - 1.1 * (dd - 0.18)))
+        dd_brake = max(0.45, min(1.0, 1.0 - 1.1 * (dd - 0.18)))
 
     conf_mult = 1.0
     if mode == "fixed":
@@ -108,22 +111,23 @@ def compute_event_sizing(
         raw_stake = base_amt
     elif mode == "aggr_tiered_kelly":
         base_amt = (
-            min(E, 250.0) * 0.075
-            + min(max(E - 250.0, 0.0), 750.0) * 0.045
-            + max(E - 1000.0, 0.0) * 0.032
+            min(E_risk, 250.0) * 0.075
+            + min(max(E_risk - 250.0, 0.0), 750.0) * 0.045
+            + max(E_risk - 1000.0, 0.0) * 0.032
         )
         if engine == "bot_v7" and score is not None:
             thr = float(v7_cur_thr) if (v7_cur_thr is not None and float(v7_cur_thr) > 0.0) else 0.625
             conf_mult = 1.25 if (float(score) - thr) >= 0.025 else 0.95
         elif engine == "bot_1s" and score is not None:
-            conf_mult = 1.25 if abs(float(score)) >= 1.15 else 0.95
+            # Tightened from 1.15 -> 1.45 so only genuine top-tail 1s signals receive 1.25x A+ boost
+            conf_mult = 1.25 if abs(float(score)) >= 1.45 else 0.95
         else:
             conf_mult = 1.0
         raw_stake = base_amt * conf_mult * dd_brake
     else:  # custom_pct
         pct_raw = acc.get("order_pct")
         pct = max(0.1, min(100.0, float(pct_raw if pct_raw is not None else 3.0)))
-        base_amt = E * (pct / 100.0)
+        base_amt = E_risk * (pct / 100.0)
         raw_stake = base_amt
 
     sym_min, sym_max, sym_tick = default_symbol_bounds(symbol, sym_info)

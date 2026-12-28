@@ -142,17 +142,19 @@ async def send_telegram_order_html(session: aiohttp.ClientSession, html_text: st
     }
     if thread_id is not None:
         payload["message_thread_id"] = thread_id
-    try:
-        async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=10.0)) as resp:
-            if resp.status == 200:
-                print(f"[{utc_str(time.time())}] [TG ORDER] Pushed to chat={chat_id} thread={thread_id}", flush=True)
-                return True
-            body = await resp.text()
-            print(f"[{utc_str(time.time())}] [TG ORDER WARN] HTTP {resp.status}: {body[:160]}", flush=True)
-            return False
-    except Exception as exc:
-        print(f"[{utc_str(time.time())}] [TG ORDER ERR] {exc}", flush=True)
-        return False
+    for attempt in range(2):
+        try:
+            async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=10.0)) as resp:
+                if resp.status == 200:
+                    print(f"[{utc_str(time.time())}] [TG ORDER] Pushed to chat={chat_id} thread={thread_id}", flush=True)
+                    return True
+                body = await resp.text()
+                print(f"[{utc_str(time.time())}] [TG ORDER WARN] try={attempt+1} HTTP {resp.status}: {body[:160]}", flush=True)
+        except Exception as exc:
+            print(f"[{utc_str(time.time())}] [TG ORDER ERR] try={attempt+1} {exc}", flush=True)
+        if attempt == 0:
+            await asyncio.sleep(1.0)
+    return False
 
 
 async def send_telegram_alert(session: aiohttp.ClientSession, text: str) -> bool:
@@ -202,9 +204,9 @@ DEFAULT_ENGINE_CONFIG: dict[str, Any] = {
     "v7_shadow_veto_thr": -0.15,
     "shadow_1s_engine_enabled": True,
     "shadow_1s_tracker_version": "v23",
-    "shadow_1s_w_perp": 0.44,
+    "shadow_1s_w_perp": 0.50,
     "shadow_1s_c_chase": 0.22,
-    "shadow_1s_c_perp_ex": 0.20,
+    "shadow_1s_c_perp_ex": 0.0,
     "shadow_1s_vol_exp_pow": 0.35,
     "shadow_1s_liq_veto_usd": 50000.0,
     "shadow_1s_threshold": 0.85,
@@ -333,10 +335,23 @@ class AccountRuntime:
         self.trade_lock = asyncio.Lock()
         self._auth_alert_active: bool = False
         self._last_auth_alert_ts: float = 0.0
+        self._last_auth_retry_ts: float = 0.0
+        self._last_auth_persist_ts: float = 0.0
+        self._last_persisted_auth_msg: str = ""
 
         prev_state = self.store.get_kv(f"acc_state:{self.account_id}", {}) or {}
-        self.auth_ok: bool = self.client.has_credentials
-        self.auth_msg: str = "initializing" if self.client.has_credentials else "未配置凭证"
+        prev_auth_ok = prev_state.get("auth_ok")
+        if not self.client.has_credentials:
+            self.auth_ok = False
+            self.auth_msg = "未配置凭证"
+        elif prev_auth_ok is False:
+            # Preserve known-expired state across restarts so expired accounts never sneak into boot fanout
+            self.auth_ok = False
+            self.auth_msg = str(prev_state.get("auth_msg") or "凭证已失效")
+            self._last_persisted_auth_msg = self.auth_msg
+        else:
+            self.auth_ok = True
+            self.auth_msg = "initializing"
         self.account_state: dict[str, Any] = {
             "account_id": self.account_id,
             "slug": self.slug,
@@ -388,6 +403,8 @@ class AccountRuntime:
             self.full_synced = False
             self.last_profile_sync = 0.0
             self._last_auth_alert_ts = 0.0
+            self._last_auth_retry_ts = 0.0
+            self._last_persisted_auth_msg = ""
         elif not new_tok:
             self.auth_ok = False
             self.auth_msg = "未配置凭证"
@@ -432,16 +449,21 @@ class AccountRuntime:
 
     def _handle_api_err(self, where: str, exc: Exception) -> None:
         now = int(time.time())
+        now_f = time.time()
         if isinstance(exc, AuthExpiredError):
+            was_ok = self.auth_ok
             self.auth_ok = False
             self.auth_msg = f"凭证已失效 ({exc})"
             self.account_state["auth_ok"] = False
             self.account_state["auth_msg"] = self.auth_msg
-            self._persist_kv()
+            # Only flush SQLite when state flips or >= 60s elapsed to prevent WAL bloat blocking T.840s loop
+            if was_ok or self.auth_msg != self._last_persisted_auth_msg or (now_f - self._last_auth_persist_ts) >= 60.0:
+                self._persist_kv()
+                self._last_auth_persist_ts = now_f
+                self._last_persisted_auth_msg = self.auth_msg
             print(f"[{utc_str(now)}] [{self.slug}][AUTH ERROR] {where}: {exc}", flush=True)
             if self.client.has_credentials:
                 _, _, remind_sec = load_telegram_alert_cfg()
-                now_f = time.time()
                 if (not self._auth_alert_active) or ((now_f - self._last_auth_alert_ts) >= remind_sec):
                     is_rem = self._auth_alert_active
                     self._auth_alert_active = True
@@ -634,7 +656,11 @@ class AccountRuntime:
             self.account_state["auth_msg"] = "ok"
             self.account_state["last_sync_ts"] = now
             sync_cutoff = time.time() - 0.15
-            self.pending_reservations = [r for r in self.pending_reservations if r["ts"] > sync_cutoff]
+            # Never evict still-in-flight place_order reservations (prevents 150ms race breaching 5-slot cap!)
+            self.pending_reservations = [
+                r for r in self.pending_reservations
+                if r.get("in_flight") or r["ts"] > sync_cutoff
+            ]
             self._persist_kv()
             if self._auth_alert_active:
                 self._auth_alert_active = False
@@ -792,11 +818,19 @@ class AccountRuntime:
             elif self.account_state.get("cooling_end_ts") and cur_sec < int(self.account_state["cooling_end_ts"]):
                 reason = "binance_cooling_period"
             else:
-                self.pending_reservations = [r for r in self.pending_reservations if now_f - r["ts"] < 15.0]
+                self.pending_reservations = [
+                    r for r in self.pending_reservations
+                    if (r.get("in_flight") and (now_f - r["ts"]) < 25.0) or ((not r.get("in_flight")) and (now_f - r["ts"]) < 15.0)
+                ]
                 res_usdt = sum(float(r["amt"]) for r in self.pending_reservations)
                 in_flt_tot = len(self.pending_reservations)
+                # Filter out expired orders if sync_fast hit 500/429 (prevents ghost positions locking all 5 slots!)
+                active_ongoing = [
+                    x for x in self.ongoing_rows
+                    if not x.get("expire_ts") or float(x["expire_ts"]) > now_f
+                ]
                 # Dedicated Event Contract equity base (isolates UM futures margin & stays constant across same-second fanout)
-                ongoing_locked = sum(float(x.get("order_amount") or 0.0) for x in self.ongoing_rows)
+                ongoing_locked = sum(float(x.get("order_amount") or 0.0) for x in active_ongoing)
                 avail_now = float(self.account_state.get("available_usdt") or 0.0)
                 equity_base = max(0.0, avail_now + ongoing_locked)
                 avail_eff = avail_now - res_usdt
@@ -815,11 +849,12 @@ class AccountRuntime:
                     score=score,
                     v7_cur_thr=v7_cur_thr,
                     avail_eff=avail_eff,
+                    concurrent_locked=ongoing_locked + res_usdt,
                 )
                 order_amt = float(sizing["stake"])
 
                 max_open_eff = int(self.account_state.get("max_open_orders") or 5)
-                open_total = len(self.ongoing_rows) + in_flt_tot
+                open_total = len(active_ongoing) + in_flt_tot
                 daily_loss = float(self.account_state.get("actual_daily_loss") or 0.0)
                 binance_max_dl = float(self.account_state.get("max_daily_loss") or 0.0)
                 # V8 5-slot slow-horizon throttling + cross-horizon same-(symbol, direction) anti-stacking lock
@@ -830,8 +865,13 @@ class AccountRuntime:
                 resv_1s = int(ecfg.get("v7_reserve_slots_for_1s", 2))
                 xh_cd = int(ecfg.get("v7_cross_horizon_cooldown_sec", 600))
                 open_h = (
-                    sum(1 for x in self.ongoing_rows if int(x.get("horizon_m") or 0) == h_int)
+                    sum(1 for x in active_ongoing if int(x.get("horizon_m") or 0) == h_int)
                     + sum(1 for r in self.pending_reservations if int(r.get("horizon_m") or 0) == h_int)
+                )
+                # Count only bot_v7 open slots for reserve_slots_for_1s so 1s activity cannot starve V8.2!
+                open_v7 = (
+                    sum(1 for x in active_ongoing if x.get("source") == "bot_v7")
+                    + sum(1 for r in self.pending_reservations if r.get("engine") == "bot_v7")
                 )
                 in_flt_same_v7 = any(
                     r.get("engine") == "bot_v7" and r.get("symbol") == symbol and r.get("direction") == direction
@@ -839,8 +879,8 @@ class AccountRuntime:
                 )
                 if open_total >= max_open_eff:
                     reason = f"max_open_reached({open_total}>={max_open_eff})"
-                elif engine == "bot_v7" and resv_1s > 0 and open_total >= max(1, max_open_eff - resv_1s):
-                    reason = f"reserve_slots_for_1s({open_total}>={max(1, max_open_eff - resv_1s)})"
+                elif engine == "bot_v7" and resv_1s > 0 and open_v7 >= max(1, max_open_eff - resv_1s):
+                    reason = f"reserve_slots_for_1s(v7:{open_v7}>={max(1, max_open_eff - resv_1s)})"
                 elif engine == "bot_v7" and xh_cd > 0 and (
                     in_flt_same_v7 or (now_f - self.last_fire_v7_asset_dir.get((symbol, direction), 0.0)) < xh_cd
                 ):
@@ -873,6 +913,7 @@ class AccountRuntime:
                 "direction": direction,
                 "horizon_m": int(horizon_m),
                 "pid": None,
+                "in_flight": True,
             }
             self.pending_reservations.append(res_token)
 
@@ -888,6 +929,7 @@ class AccountRuntime:
                 wallet_type="UM",
             )
             lat_ms = (time.perf_counter() - t0) * 1000.0
+            res_token["in_flight"] = False
             # Update cooldown ONLY on confirmed acceptance!
             if engine == "bot_v7":
                 now_done = time.time()
@@ -940,8 +982,19 @@ class AccountRuntime:
                 "placement_id": pid,
             }
         except Exception as exc:
+            res_token["in_flight"] = False
             if res_token in self.pending_reservations:
                 self.pending_reservations.remove(res_token)
+            # On ambiguous network timeout / 5xx (non-auth, non-explicit API rejection), apply 30s protective
+            # cooldown so a filled-but-timed-out order cannot be duplicated before sync_fast reconciles it!
+            if not isinstance(exc, (AuthExpiredError, BinanceApiError)):
+                now_err = time.time()
+                guard_sec = 30.0
+                if engine == "bot_v7":
+                    k_cd = (symbol, int(horizon_m))
+                    self.last_fire_v7[k_cd] = max(self.last_fire_v7.get(k_cd, 0.0), now_err - max(cd_sec - guard_sec, 0.0))
+                elif engine == "bot_1s":
+                    self.last_fire_1s[symbol] = max(self.last_fire_1s.get(symbol, 0.0), now_err - max(cd_sec - guard_sec, 0.0))
             code = exc.code if isinstance(exc, BinanceApiError) else ("401" if isinstance(exc, AuthExpiredError) else "ERR")
             self.store.log_placement(
                 account_id=self.account_id, ts=float(time.time()), engine=engine,
@@ -1404,10 +1457,10 @@ class MultiAccountHub:
                 rts = list(self.runtimes.values())
                 if rts:
                     now = time.time()
-                    # Run initial full syncs and available-symbol refreshes in parallel
+                    # Run initial full syncs and available-symbol refreshes ONLY for healthy (auth_ok) accounts
                     init_tasks = []
                     for rt in rts:
-                        if not rt.client.has_credentials:
+                        if not rt.client.has_credentials or not rt.auth_ok:
                             continue
                         if not rt.avail_symbols or (now - rt.last_avail_sync) >= 90.0:
                             init_tasks.append(rt.sync_available_symbols())
@@ -1418,14 +1471,24 @@ class MultiAccountHub:
                     if init_tasks:
                         await asyncio.gather(*init_tasks, return_exceptions=True)
 
-                    # Fast 3-second parallel balance + ongoing orders sync across all accounts
-                    await asyncio.gather(*(rt.sync_fast() for rt in rts), return_exceptions=True)
+                    # Fast 3s sync for healthy accounts; 120s low-frequency recovery probe for 401-expired accounts
+                    fast_tasks = []
+                    for rt in rts:
+                        if not rt.client.has_credentials:
+                            continue
+                        if rt.auth_ok:
+                            fast_tasks.append(rt.sync_fast())
+                        elif (now - rt._last_auth_retry_ts) >= 120.0:
+                            rt._last_auth_retry_ts = now
+                            fast_tasks.append(rt.sync_fast())
+                    if fast_tasks:
+                        await asyncio.gather(*fast_tasks, return_exceptions=True)
 
-                    # Periodic closed orders sync every 12s
+                    # Periodic closed orders sync every 12s ONLY for healthy accounts
                     closed_tasks = [
                         rt.sync_closed_recent()
                         for rt in rts
-                        if rt.client.has_credentials and (time.time() - rt.last_closed_sync) >= 12.0
+                        if rt.client.has_credentials and rt.auth_ok and (time.time() - rt.last_closed_sync) >= 12.0
                     ]
                     if closed_tasks:
                         await asyncio.gather(*closed_tasks, return_exceptions=True)
@@ -1450,9 +1513,9 @@ class MultiAccountHub:
             tr_desc = f"DynamicV22AssetTracker (V2.2 liqVeto=${liq_veto_usd:,.0f})"
         else:
             v23_kw = dict(
-                w_perp=float(cfg_init.get("shadow_1s_w_perp", 0.44)),
+                w_perp=float(cfg_init.get("shadow_1s_w_perp", 0.50)),
                 c_chase=float(cfg_init.get("shadow_1s_c_chase", 0.22)),
-                c_perp_ex=float(cfg_init.get("shadow_1s_c_perp_ex", 0.20)),
+                c_perp_ex=float(cfg_init.get("shadow_1s_c_perp_ex", 0.0)),
                 vol_exp_pow=float(cfg_init.get("shadow_1s_vol_exp_pow", 0.35)),
                 liq_veto_usd=liq_veto_usd,
             )
@@ -1576,15 +1639,22 @@ class MultiAccountHub:
 
                         now_ms_s = int(fire_now * 1000)
                         row_s = state.snapshot_row(fire_sec)
+                        # Compute live .840s cross-asset lead_raw for both assets (replaces stale 783ms-old last_lead_raw!)
+                        live_leads_s = {
+                            k_a: trackers[k_a].peek_lead_raw(row_s)
+                            for k_a in ("btc", "eth")
+                        }
                         for a, sym in (("btc", "BTCUSDT"), ("eth", "ETHUSDT")):
                             if len(delta_ring[a]) < 3:
                                 continue
                             idx_age = now_ms_s - int(state.fut_idx_recv_ms.get(a) or 0)
                             bbo_age = now_ms_s - state.latest_const_upd_ms(a)
-                            if idx_age > 1300 or bbo_age > max_bbo_age_s:
+                            core_age = state.core_bbo_age_ms(a, now_ms_s)
+                            if idx_age > 1300 or bbo_age > max_bbo_age_s or core_age > max(max_bbo_age_s * 4, 1500):
                                 continue
                             oa = "eth" if a == "btc" else "btc"
-                            sig_p = trackers[a].peek_subsecond(row_s, other_lead_raw=trackers[oa].last_lead_raw)
+                            oth_lr = live_leads_s[oa] if np.isfinite(live_leads_s[oa]) else trackers[oa].last_lead_raw
+                            sig_p = trackers[a].peek_subsecond(row_s, other_lead_raw=oth_lr)
                             if sig_p is None or sig_p["n_live"] < min_live_s or abs(sig_p["score"]) < thr_s:
                                 continue
                             direction = "LONG" if sig_p["score"] >= 0.0 else "SHORT"

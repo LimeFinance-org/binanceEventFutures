@@ -170,6 +170,14 @@ def extract_phase_a_context(
     o_spot_c = od["spot_close"].astype(np.float64)
 
     pk1 = np.log(np.maximum(idx_h, EPS) / np.maximum(idx_l, EPS)) / np.sqrt(4.0 * np.log(2.0))
+    o_pk1 = np.log(np.maximum(od["idx_high"].astype(np.float64), EPS) / np.maximum(od["idx_low"].astype(np.float64), EPS)) / np.sqrt(4.0 * np.log(2.0))
+    o_sig10_lin = max(float(o_pk1.iloc[-15:].mean()), 1e-5) * np.sqrt(10.0)
+    o_sig10_gbdt = max(
+        0.45 * float(o_pk1.iloc[-5:].mean())
+        + 0.35 * float(o_pk1.iloc[-15:].mean())
+        + 0.20 * float(o_pk1.iloc[-60:].mean()),
+        1e-5,
+    ) * np.sqrt(10.0)
     sig10 = max(float(sig10_own), 1e-5)
     sig60 = max(float(pk1.iloc[-60:].mean()), 1e-5) * np.sqrt(10.0)
     sig240 = max(float(pk1.iloc[-240:].mean()), 1e-5) * np.sqrt(10.0)
@@ -180,7 +188,9 @@ def extract_phase_a_context(
         "sig60": sig60,
         "sig240": sig240,
         "sig_hyb": float(np.sqrt(sig10 * sig240)),
-        "o_sig10": max(float(sig10_oth), 1e-5),
+        "o_sig10": o_sig10_lin,
+        "o_sig10_lin": o_sig10_lin,
+        "o_sig10_gbdt": o_sig10_gbdt,
         "idx_prev": float(idx_c.iloc[-1]),
         "prem_prev": float(prem_p.iloc[-1]),
         "fut_prev": float(fut_c.iloc[-1]),
@@ -241,6 +251,41 @@ def extract_phase_a_context(
         if "fx_fdusd_close" in mp_prev.index and f"{sp_fd_p}_close" in mp_prev.index:
             ctx["fd_eq_c"] = float(mp_prev[f"{sp_fd_p}_close"]) * float(mp_prev["fx_fdusd_close"])
             ctx["uc_fu_eq_c"] = float(mp_prev[f"{fu_uc_p}_close"]) * float(mp_prev["fx_usdc_close"])
+
+    # V8-A convergence velocity lags (g4_lead at t-1 and t-3, strictly <= t-1!), V8-C iv_rv_log, V8-E fund_win
+    def _vgap_ser(src: pd.DataFrame | None, col: str) -> pd.Series:
+        if src is None or col not in src.columns:
+            return pd.Series(0.0, index=df_own.index, dtype=np.float64)
+        px_s = src.reindex(df_own.index).shift(1)[col].astype(np.float64)
+        ic_s = df_own["idx_close"].shift(1).astype(np.float64)
+        io_s = df_own["idx_open"].astype(np.float64)
+        b_s = np.log(np.maximum(px_s.shift(1), EPS) / np.maximum(ic_s.shift(1), EPS)).ewm(span=180, min_periods=15).mean()
+        return np.log(np.maximum(px_s * np.exp(-b_s), EPS) / np.maximum(io_s, EPS)).fillna(0.0)
+
+    bin_sp_s = np.log(np.maximum(df_own["spot_close"].shift(1).astype(np.float64), EPS) / np.maximum(df_own["idx_open"].astype(np.float64), EPS)).fillna(0.0)
+    byb_sp_s = _vgap_ser(df_v7, f"byb_spot_{a}_close")
+    okx_sp_s = _vgap_ser(df_ext, f"okx_{a}_close")
+    cb_sp_s = _vgap_ser(df_ext, f"cb_{a}_close")
+    g4_ser = 0.25 * bin_sp_s + 0.28 * byb_sp_s + 0.27 * okx_sp_s + 0.20 * cb_sp_s
+    ctx["g4_lead_prev1"] = float(g4_ser.iloc[-2]) if len(g4_ser) >= 2 and np.isfinite(g4_ser.iloc[-2]) else 0.0
+    ctx["g4_lead_prev3"] = float(g4_ser.iloc[-4]) if len(g4_ser) >= 4 and np.isfinite(g4_ser.iloc[-4]) else 0.0
+
+    iv_rv_val = 0.0
+    if df_v7 is not None and f"dvol_{a}_close" in df_v7.columns:
+        dv_s = df_v7.reindex(df_own.index).shift(1)[f"dvol_{a}_close"].astype(np.float64)
+        dv_last = float(dv_s.iloc[-1]) if len(dv_s) > 0 and np.isfinite(dv_s.iloc[-1]) else np.nan
+        if np.isfinite(dv_last) and dv_last > 0.0:
+            dvol_10m = max((dv_last / 100.0) * np.sqrt(10.0 / 525600.0), 1e-5)
+            iv_rv_val = float(np.clip(np.log(dvol_10m / sig10), -2.0, 2.0))
+    ctx["iv_rv_log"] = iv_rv_val
+
+    fund_win_val = 0.0
+    if "timestamp_utc" in df_own.columns and len(df_own) > 0:
+        ts_last = pd.to_datetime(df_own["timestamp_utc"].iloc[-1], utc=True)
+        mod_8h = float((ts_last.hour * 60 + ts_last.minute) % 480)
+        dist_8h = min(mod_8h, 480.0 - mod_8h)
+        fund_win_val = float(np.exp(-0.5 * (dist_8h / 15.0) ** 2))
+    ctx["fund_win"] = fund_win_val
     return ctx
 
 
@@ -285,7 +330,26 @@ def patch_phase_b_exact(
     sig60 = ctx["sig60"]
     sig240 = ctx["sig240"]
     sig_hyb = ctx["sig_hyb"]
-    o_sig10 = ctx["o_sig10"]
+    o_sig10_lin = ctx.get("o_sig10_lin", ctx["o_sig10"])
+    o_sig10_gbdt = ctx.get("o_sig10_gbdt", ctx["o_sig10"])
+
+    # P0-3: Strictly EVEN/mirror-safe +-2% single-venue outlier guard (blocks bad ticks without distorting real moves)
+    MAX_VENUE_DEV = 0.02
+
+    def _safe_vgap(px: float, bias: float, ref_idx: float) -> float:
+        if not (np.isfinite(px) and px > 0.0 and np.isfinite(ref_idx) and ref_idx > 0.0):
+            return 0.0
+        if abs(np.log(px / ref_idx)) > MAX_VENUE_DEV:
+            return 0.0
+        return float(np.log(max(px * np.exp(-bias), EPS) / max(ref_idx, EPS)))
+
+    def _safe_direct_gap(px: float, ref_idx: float) -> float:
+        if not (np.isfinite(px) and px > 0.0 and np.isfinite(ref_idx) and ref_idx > 0.0):
+            return 0.0
+        lr = float(np.log(px / ref_idx))
+        if abs(lr) > MAX_VENUE_DEV:
+            return 0.0
+        return lr
 
     for w in (3, 5, 15, 30, 60, 240, 720):
         raw_p = prem_open - ctx[f"prem_ma_{w}"]
@@ -310,14 +374,15 @@ def patch_phase_b_exact(
     raw_pmk = prem_open - ((mark_open / max(idx_open, EPS)) - 1.0)
     o_raw_pmk = o_prem_open - ((o_mark_open / max(o_idx_open, EPS)) - 1.0)
     pmk_snr = float(np.clip(raw_pmk / sig10, -8, 8))
-    o_pmk_snr = float(np.clip(o_raw_pmk / o_sig10, -8, 8))
+    o_pmk_snr_l = float(np.clip(o_raw_pmk / o_sig10_lin, -8, 8))
+    o_pmk_snr_g = float(np.clip(o_raw_pmk / o_sig10_gbdt, -8, 8))
     set_l("prem_vs_mark_ema_snr", pmk_snr)
     set_l("prem_vs_mark_ema_feesnr", float(np.clip(raw_pmk / sig_fee, -8, 8)))
-    set_l("x_prem_vs_mark_ema_snr", o_pmk_snr)
-    set_l("mkt_prem_vs_mark_ema_snr", 0.5 * (pmk_snr + o_pmk_snr))
+    set_l("x_prem_vs_mark_ema_snr", o_pmk_snr_l)
+    set_l("mkt_prem_vs_mark_ema_snr", 0.5 * (pmk_snr + o_pmk_snr_l))
     set_g("prem_vs_mark_ema_snr", pmk_snr)
-    set_g("x_prem_vs_mark_ema_snr", o_pmk_snr)
-    set_g("mkt_prem_vs_mark_ema_snr", 0.5 * (pmk_snr + o_pmk_snr))
+    set_g("x_prem_vs_mark_ema_snr", o_pmk_snr_g)
+    set_g("mkt_prem_vs_mark_ema_snr", 0.5 * (pmk_snr + o_pmk_snr_g))
 
     op15_l = (o_prem_open - ctx["o_prem_ma_15"]) / sig10
     op60_l = (o_prem_open - ctx["o_prem_ma_60"]) / sig10
@@ -327,8 +392,8 @@ def patch_phase_b_exact(
     set_l("mkt_prem_open_gap60_snr", 0.5 * (p60 + op60_l))
     set_l("rel_prem_open_gap15_snr", p15 - op15_l)
 
-    op15_g = float(np.clip((o_prem_open - ctx["o_prem_ma_15"]) / o_sig10, -8, 8))
-    op60_g = float(np.clip((o_prem_open - ctx["o_prem_ma_60"]) / o_sig10, -8, 8))
+    op15_g = float(np.clip((o_prem_open - ctx["o_prem_ma_15"]) / o_sig10_gbdt, -8, 8))
+    op60_g = float(np.clip((o_prem_open - ctx["o_prem_ma_60"]) / o_sig10_gbdt, -8, 8))
     set_g("x_prem_gap15_snr", op15_g)
     set_g("x_prem_gap60_snr", op60_g)
     set_g("mkt_prem_gap15_snr", 0.5 * (p15_g + op15_g))
@@ -341,8 +406,8 @@ def patch_phase_b_exact(
     set_l("idx_jump_1s_snr", idx_j)
     set_g("idx_jump_1s_snr", float(np.clip(idx_j, -8, 8)))
 
-    bf_c_io = np.log(max(ctx["fut_prev"], EPS) / max(idx_open, EPS))
-    bs_c_io = np.log(max(ctx["spot_prev"], EPS) / max(idx_open, EPS))
+    bf_c_io = _safe_direct_gap(ctx["fut_prev"], idx_open)
+    bs_c_io = _safe_direct_gap(ctx["spot_prev"], idx_open)
     for w in (15, 60, 240):
         set_l(f"strict_fut_c_io_gap{w}_snr", (bf_c_io - ctx[f"bf_ma_{w}"]) / sig10)
         set_l(f"strict_spot_c_io_gap{w}_snr", (bs_c_io - ctx[f"bs_ma_{w}"]) / sig10)
@@ -354,18 +419,18 @@ def patch_phase_b_exact(
     mk_b = np.log(max(mark_open, EPS) / max(idx_open, EPS))
     set_l("mark_open_gap60_snr", (mk_b - ctx["mk_ma_60"]) / sig10)
 
-    # External venue gaps vs fresh idx_open[t] (180 & 45 spans)
+    # External venue gaps vs fresh idx_open[t] (180 & 45 spans, with +-2% single-venue outlier guard!)
     rg180 = {"bin": bs_c_io}
     rg45 = {"bin": bs_c_io}
-    org180 = {"bin": np.log(max(ctx["o_spot_prev"], EPS) / max(o_idx_open, EPS))}
+    org180 = {"bin": _safe_direct_gap(ctx["o_spot_prev"], o_idx_open)}
     for k in ("cb", "okx", "kc", "bg", "bs"):
         px = ctx.get(f"px_own_{k}", np.nan)
-        rg180[k] = np.log(max(px * np.exp(-ctx.get(f"b180_own_{k}", 0.0)), EPS) / max(idx_open, EPS)) if np.isfinite(px) else 0.0
-        rg45[k] = np.log(max(px * np.exp(-ctx.get(f"b45_own_{k}", 0.0)), EPS) / max(idx_open, EPS)) if np.isfinite(px) else 0.0
+        rg180[k] = _safe_vgap(px, ctx.get(f"b180_own_{k}", 0.0), idx_open)
+        rg45[k] = _safe_vgap(px, ctx.get(f"b45_own_{k}", 0.0), idx_open)
         set_l(f"ext_{k}_gap180_snr", float(np.clip(rg180[k] / sig10, -8, 8)))
         set_g(f"ext_{k}_gap180_snr", float(np.clip(rg180[k] / sig10, -8, 8)))
         opx = ctx.get(f"px_oth_{k}", np.nan)
-        org180[k] = np.log(max(opx * np.exp(-ctx.get(f"b180_oth_{k}", 0.0)), EPS) / max(o_idx_open, EPS)) if np.isfinite(opx) else 0.0
+        org180[k] = _safe_vgap(opx, ctx.get(f"b180_oth_{k}", 0.0), o_idx_open)
 
     set_l("ext_cb_gap45_snr", float(np.clip(rg45["cb"] / sig10, -8, 8)))
     set_l("ext_okx_gap45_snr", float(np.clip(rg45["okx"] / sig10, -8, 8)))
@@ -378,7 +443,7 @@ def patch_phase_b_exact(
     o_raw_lead = 0.38 * org180["okx"] + 0.37 * org180["cb"] + 0.25 * org180["bin"]
     ld_snr = float(np.clip(raw_lead / sig10, -8, 8))
     ld_fsnr = float(np.clip(raw_lead / sig_fee, -8, 8))
-    o_ld_snr = float(np.clip(o_raw_lead / o_sig10, -8, 8))
+    o_ld_snr = float(np.clip(o_raw_lead / o_sig10_lin, -8, 8))
 
     set_l("ext_leaders_snr", ld_snr)
     set_l("ext_leaders_feesnr", ld_fsnr)
@@ -392,7 +457,7 @@ def patch_phase_b_exact(
     ld_g = 0.38 * float(np.clip(rg180["okx"] / sig10, -8, 8)) + 0.37 * float(np.clip(rg180["cb"] / sig10, -8, 8)) + 0.25 * float(np.clip(bs_c_io / sig10, -8, 8))
     ld45_g = 0.42 * float(np.clip(rg45["okx"] / sig10, -8, 8)) + 0.42 * float(np.clip(rg45["cb"] / sig10, -8, 8)) + 0.16 * float(np.clip(bs_c_io / sig10, -8, 8))
     lag_g = 0.55 * float(np.clip(rg180["bs"] / sig10, -8, 8)) + 0.45 * float(np.clip(rg180["kc"] / sig10, -8, 8))
-    o_ld_g = 0.38 * float(np.clip(org180["okx"] / o_sig10, -8, 8)) + 0.37 * float(np.clip(org180["cb"] / o_sig10, -8, 8)) + 0.25 * float(np.clip(org180["bin"] / o_sig10, -8, 8))
+    o_ld_g = 0.38 * float(np.clip(org180["okx"] / o_sig10_gbdt, -8, 8)) + 0.37 * float(np.clip(org180["cb"] / o_sig10_gbdt, -8, 8)) + 0.25 * float(np.clip(org180["bin"] / o_sig10_gbdt, -8, 8))
     set_g("ext_leaders180_snr", ld_g)
     set_g("ext_leaders45_snr", ld45_g)
     set_g("ext_leader_minus_laggard_snr", float(np.clip(ld_g - lag_g, -8, 8)))
@@ -411,27 +476,67 @@ def patch_phase_b_exact(
         set_l("strict_fdusd_c_vs_io_snr", np.log(max(ctx["fd_eq_c"], EPS) / max(idx_open, EPS)) / sig10)
         set_l("strict_usdc_fu_c_vs_io_snr", np.log(max(ctx["uc_fu_eq_c"], EPS) / max(idx_open, EPS)) / sig10)
 
-    # V8 cross-venue gaps if present
-    for k, col in (("byb_spot", "v8_byb_spot_gap180_snr"), ("byb_perp", "v8_byb_perp_gap180_snr"), ("okx_swap", "v8_okx_swap_gap180_snr")):
-        px = ctx.get(f"px_own_{k}", np.nan)
-        if np.isfinite(px):
-            g_v = np.log(max(px * np.exp(-ctx.get(f"b180_own_{k}", 0.0)), EPS) / max(idx_open, EPS))
-            set_l(col, float(np.clip(g_v / sig10, -8, 8)))
-            set_g(col, float(np.clip(g_v / sig10, -8, 8)))
+    # Full V8-A cross-venue features (all 14 features touching idx_open[t] / o_idx_open[t]!)
+    byb_sp_180 = _safe_vgap(ctx.get("px_own_byb_spot", np.nan), ctx.get("b180_own_byb_spot", 0.0), idx_open)
+    byb_sp_45 = _safe_vgap(ctx.get("px_own_byb_spot", np.nan), ctx.get("b45_own_byb_spot", 0.0), idx_open)
+    byb_pp_180 = _safe_vgap(ctx.get("px_own_byb_perp", np.nan), ctx.get("b180_own_byb_perp", 0.0), idx_open)
+    okx_sw_180 = _safe_vgap(ctx.get("px_own_okx_swap", np.nan), ctx.get("b180_own_okx_swap", 0.0), idx_open)
+    o_byb_sp_180 = _safe_vgap(ctx.get("px_oth_byb_spot", np.nan), ctx.get("b180_oth_byb_spot", 0.0), o_idx_open)
+    o_byb_pp_180 = _safe_vgap(ctx.get("px_oth_byb_perp", np.nan), ctx.get("b180_oth_byb_perp", 0.0), o_idx_open)
+    o_okx_sw_180 = _safe_vgap(ctx.get("px_oth_okx_swap", np.nan), ctx.get("b180_oth_okx_swap", 0.0), o_idx_open)
+
+    def _set_lg(k: str, v: float):
+        set_l(k, v)
+        set_g(k, v)
+
+    _set_lg("v8_byb_spot_gap180_snr", float(np.clip(byb_sp_180 / sig10, -8, 8)))
+    _set_lg("v8_byb_spot_gap45_snr", float(np.clip(byb_sp_45 / sig10, -8, 8)))
+    _set_lg("v8_byb_perp_gap180_snr", float(np.clip(byb_pp_180 / sig10, -8, 8)))
+    _set_lg("v8_okx_swap_gap180_snr", float(np.clip(okx_sw_180 / sig10, -8, 8)))
+    ext_perp_mean = 0.5 * (byb_pp_180 + okx_sw_180)
+    o_ext_perp_mean = 0.5 * (o_byb_pp_180 + o_okx_sw_180)
+    v8_ep_snr = float(np.clip(ext_perp_mean / sig10, -8, 8))
+    _set_lg("v8_ext_perp_mean_snr", v8_ep_snr)
+    _set_lg("v8_ext_perp_mean_feesnr", float(np.clip(ext_perp_mean / sig_fee, -8, 8)))
+    _set_lg("v8_mkt_ext_perp_snr", 0.5 * (v8_ep_snr + float(np.clip(o_ext_perp_mean / o_sig10_lin, -8, 8))))
+    _set_lg("v8_x_byb_spot_gap180_snr", float(np.clip(o_byb_sp_180 / o_sig10_lin, -8, 8)))
+
+    g4_lead = 0.25 * bs_c_io + 0.28 * byb_sp_180 + 0.27 * rg180["okx"] + 0.20 * rg180["cb"]
+    g4_fsnr = float(np.clip(g4_lead / sig_fee, -8, 8))
+    _set_lg("v8_global4_lead_snr", float(np.clip(g4_lead / sig10, -8, 8)))
+    _set_lg("v8_global4_lead_feesnr", g4_fsnr)
+    _set_lg("v8_global4_conv_vel1", float(np.clip((g4_lead - ctx.get("g4_lead_prev1", 0.0)) / sig10, -6, 6)))
+    _set_lg("v8_global4_conv_vel3", float(np.clip((g4_lead - ctx.get("g4_lead_prev3", 0.0)) / sig10, -6, 6)))
+    _set_lg("v8_perp_minus_spot_lead_snr", float(np.clip((ext_perp_mean - g4_lead) / sig10, -6, 6)))
+
+    g7_vals = [bs_c_io, byb_sp_180, rg180["okx"], rg180["cb"], rg180["kc"], rg180["bg"], rg180["bs"]]
+    _set_lg("v8_global7_unanimous", (sum(1 for x in g7_vals if x > 0.0) - sum(1 for x in g7_vals if x < 0.0)) / 7.0)
+    _set_lg("v8_global7_med_snr", float(np.clip(float(np.median(g7_vals)) / sig10, -8, 8)))
+    set_g("sym_v8_global7_disp", float(np.clip(float(np.std(g7_vals, ddof=1)) / sig10, 0.0, 8.0)))
+    set_g("sym_v8_perp_spot_agree", float(np.tanh((ext_perp_mean / sig10) * (g4_lead / sig10))))
+
+    # V8-C & V8-E opening-tick modulators
+    sfair_v8 = 0.55 * float(np.clip(raw_p15 / sig_fee, -8, 8)) + 0.45 * g4_fsnr
+    _set_lg("v8_mod_sfair_x_ivrv", float(np.clip(sfair_v8 * ctx.get("iv_rv_log", 0.0), -8, 8)))
+    _set_lg("v8_mod_prem_fundwin", float(np.clip(raw_p15 / sig10, -6, 6)) * ctx.get("fund_win", 0.0))
 
     if np.isfinite(ctx.get("s1_c59", np.nan)):
-        s1_g = float(np.clip(np.log(max(ctx["s1_c59"], EPS) / max(idx_open, EPS)) / sig10, -8, 8))
+        s1_g = float(np.clip(_safe_direct_gap(ctx["s1_c59"], idx_open) / sig10, -8, 8))
         set_l("s1_c59_vs_io_snr", s1_g)
         set_g("s1_c59_vs_io_snr", s1_g)
     if np.isfinite(ctx.get("s1_vwap5s", np.nan)):
-        vw_g = float(np.clip(np.log(max(ctx["s1_vwap5s"], EPS) / max(idx_open, EPS)) / sig10, -8, 8))
+        vw_g = float(np.clip(_safe_direct_gap(ctx["s1_vwap5s"], idx_open) / sig10, -8, 8))
         set_l("v8_s1_vwap5s_vs_io_snr", vw_g)
         set_g("v8_s1_vwap5s_vs_io_snr", vw_g)
 
-    # Update composites, interactions, arb_bps, & hinges to exact 1e-6 parity!
+    # Update composites, interactions, CaseA, arb_bps, & hinges to exact 1e-6 parity!
     mp15_l = get_l("mkt_prem_open_gap15_snr")
     dl10_l, dl20_l = get_l("dep_logr_10"), get_l("dep_logr_20")
     zr60_l, zr240_l, fl60_l = get_l("idx_z_60"), get_l("idx_z_240"), get_l("fut_flow_imb_60")
+    dep_avg_l = float(np.clip(0.5 * dl10_l + 0.5 * dl20_l, -3.0, 3.0))
+    rev60_l = float(np.clip(-zr60_l, -5.0, 5.0))
+    set_l("caseA_prem_x_dep", float(np.clip(p15, -6.0, 6.0)) * dep_avg_l)
+    set_l("caseA_prem_x_rev", float(np.clip(p15, -6.0, 6.0)) * rev60_l)
     set_l("comp_strict_core", 0.7 * np.clip(p15, -8, 8) + 0.5 * np.clip(p60, -8, 8) + 0.4 * np.clip(mp15_l, -8, 8) + 0.8 * np.clip(dl10_l, -4, 4) + 0.8 * np.clip(dl20_l, -4, 4) - 0.6 * np.clip(zr60_l, -8, 8) - 0.4 * np.clip(zr240_l, -8, 8) - 1.5 * fl60_l)
     set_l("agree_prem_x_ext", (np.sign(p15) * min(abs(p15), abs(ld_snr))) if (p15 * ld_snr > 0.0) else 0.0)
     raw_arb_bps = (0.55 * raw_p15 + 0.45 * raw_lead) * 10000.0
