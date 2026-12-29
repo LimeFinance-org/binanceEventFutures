@@ -11,6 +11,7 @@ venv/
 data/
 research_v8/cache/
 research_v83/cache/
+research_1s_v3/cache/
 data_2025/
 research_v83/models_v83_challenger/
 research_v82/vault2_data/
@@ -19,6 +20,7 @@ research_v8/models_v8_challenger/
 live_hub/test_arena/data/
 *.parquet
 *.npy
+*.jsonl.gz
 *_oof_cache.pkl
 
 # Live runtime logs, state, databases & backups

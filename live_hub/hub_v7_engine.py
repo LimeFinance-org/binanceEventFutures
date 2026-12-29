@@ -95,6 +95,7 @@ ADAPT_PATH = V7_DIR / "data" / "python_v7_adaptive_confs_1m.npy"
 ADAPT_PATH_V8 = V7_DIR / "data" / "python_v8_adaptive_confs_1m.npy"
 ADAPT_PATH_V82 = V7_DIR / "data" / "python_v82_adaptive_confs_1m.npy"
 ADAPT_PATH_V83 = V7_DIR / "data" / "python_v83_adaptive_confs_1m.npy"
+ADAPT_PATH_V83_30M = V7_DIR / "data" / "python_v83_adaptive_confs_30m.npy"
 DEP_CACHE_PATH = V7_DIR / "data" / "v7_dep_cache.json"
 LOG_DIR = BASE_DIR / "data" / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -1769,30 +1770,43 @@ async def run_v7_engine() -> None:
             eng_ver = "V8.3"
             loaded_hs = v83_hs
             adapt_path = ADAPT_PATH_V83
+            adapt_path_30m = ADAPT_PATH_V83_30M
             meta_desc = "meta_v83_monolgbm_hybrid"
         else:
             v8_models = {h: V8SuperEnsemble.load(MODEL_DIR / f"live_v8_{h}m") for h in v8_hs}
             eng_ver = "V8.2"
             loaded_hs = v8_hs
             adapt_path = ADAPT_PATH_V82 if meta_mode == "meta_blend_epi_s15" else ADAPT_PATH_V8
+            adapt_path_30m = V7_DIR / "data" / "python_v82_adaptive_confs_30m.npy"
             meta_desc = f"{meta_mode} a={meta_alpha:.2f}"
-        adapt = CausalAdaptiveThreshold(
-            target_daily=int(cfg.get("v7_adaptive_daily", 35)),
-            n_streams=2 * max(1, len(allowed_h)),
+        wh_cfg = int(cfg.get("v7_adaptive_window_hours", 48))
+        adapt_10 = CausalAdaptiveThreshold(
+            target_daily=int(cfg.get("v7_adaptive_daily", 50)),
+            n_streams=2,
             fallback_threshold=float(cfg.get("v7_threshold", 0.590)),
             persist_path=adapt_path,
             min_threshold=float(cfg.get("v7_min_threshold", 0.590)),
-            window_hours=int(cfg.get("v7_adaptive_window_hours", 48)),
+            window_hours=wh_cfg,
         )
+        adapt_30 = CausalAdaptiveThreshold(
+            target_daily=int(cfg.get("v7_adaptive_daily_30m", 20)),
+            n_streams=2,
+            fallback_threshold=float(cfg.get("v7_min_threshold_30m", 0.580)),
+            persist_path=adapt_path_30m,
+            min_threshold=float(cfg.get("v7_min_threshold_30m", 0.580)),
+            window_hours=wh_cfg,
+        )
+        adapt_by_h: dict[int, CausalAdaptiveThreshold] = {10: adapt_10, 30: adapt_30}
         print(
             f"=== LimeEvent Hub Shared {eng_ver} 8-Family Two-Phase (<0.2s) Zero-Delay Engine ===\n"
             f"  Loaded Models : {eng_ver} {loaded_hs}m (emit={allowed_h}m, meta={meta_desc}, livePremFix={live_fix})\n"
-            f"  Adaptive Buf  : {len(adapt.buf)} rows ({adapt.window_hours}h, {adapt_path.name}) | target={adapt.target_daily}/d | cur_thr={adapt.current_threshold()*100:.2f}% (floor={adapt.min_threshold*100:.2f}%)\n"
-            f"  Veto / Caps   : shadow_veto={float(cfg.get('v7_shadow_veto_thr', -0.15)):+.2f} | 30m<={int(cfg.get('v7_max_slots_30m', 1))}, resv1s={int(cfg.get('v7_reserve_slots_for_1s', 2))}, xh_cd={int(cfg.get('v7_cross_horizon_cooldown_sec', 600))}s\n"
+            f"  Adaptive 10m  : {len(adapt_10.buf)} rows ({adapt_10.window_hours}h, {adapt_path.name}) | target={adapt_10.target_daily}/d | cur_thr={adapt_10.current_threshold()*100:.2f}% (floor={adapt_10.min_threshold*100:.2f}%)\n"
+            f"  Adaptive 30m  : {len(adapt_30.buf)} rows ({adapt_30.window_hours}h, {adapt_path_30m.name}) | target={adapt_30.target_daily}/d | cur_thr={adapt_30.current_threshold()*100:.2f}% (floor={adapt_30.min_threshold*100:.2f}%)\n"
+            f"  Veto / Caps   : shadow_veto={float(cfg.get('v7_shadow_veto_thr', -0.15)):+.2f} | 30m<={int(cfg.get('v7_max_slots_30m', 1))}, resv1s={int(cfg.get('v7_reserve_slots_for_1s', 1))}, xh_cd={int(cfg.get('v7_cross_horizon_cooldown_sec', 900))}s, xh_blk10={bool(cfg.get('v7_cross_horizon_blocks_10m', False))}\n"
             f"  Gateway URL   : {GATEWAY_URL}\n",
             flush=True,
         )
-        await _run_v8_two_phase_loop(v8_models, adapt, allowed_h)
+        await _run_v8_two_phase_loop(v8_models, adapt_by_h, allowed_h)
         return
 
     hs_to_load = [h for h in (10, 30, 60) if (MODEL_DIR / f"live_super_{h}m.pkl").exists()]
@@ -1998,7 +2012,7 @@ async def run_v7_engine() -> None:
 
 async def _run_v8_two_phase_loop(
     v8_models: dict[int, Any],
-    adapt: CausalAdaptiveThreshold,
+    adapt: CausalAdaptiveThreshold | dict[int, CausalAdaptiveThreshold],
     allowed_h: list[int],
 ) -> None:
     """
@@ -2008,6 +2022,7 @@ async def _run_v8_two_phase_loop(
         mirror-antisym inference + live 1s V2 Shadow Conflict Veto + immediate loopback fanout to hub_trader.
       - `:02.0s` (post-minute background): Finalize closed bar OHLCV/1s-micro/ext/v8/DVOL/L2 + persist caches.
     """
+    adapt_by_h: dict[int, CausalAdaptiveThreshold] = adapt if isinstance(adapt, dict) else {10: adapt}
     state = LiveMultiSourceState()
     state.mark_event = asyncio.Event()
     connector = aiohttp.TCPConnector(limit=64, ttl_dns_cache=300, keepalive_timeout=60)
@@ -2100,15 +2115,22 @@ async def _run_v8_two_phase_loop(
             flush=True,
         )
 
-        await post_status({
+        adapt_10_init = adapt_by_h[10]
+        adapt_30_init = adapt_by_h.get(30)
+        init_status = {
             "ready": True,
             "stage": "running",
             "engine_version": eng_ver,
             "horizons": allowed_h,
-            "threshold_pct": round(adapt.current_threshold() * 100.0, 2),
-            "adaptive_rows": len(adapt.buf),
+            "threshold_pct": round(adapt_10_init.current_threshold() * 100.0, 2),
+            "threshold_10m_pct": round(adapt_10_init.current_threshold() * 100.0, 2),
+            "adaptive_rows": len(adapt_10_init.buf),
             "last_eval_ts": int(time.time()),
-        })
+        }
+        if adapt_30_init is not None and 30 in allowed_h:
+            init_status["threshold_30m_pct"] = round(adapt_30_init.current_threshold() * 100.0, 2)
+            init_status["adaptive_rows_30m"] = len(adapt_30_init.buf)
+        await post_status(init_status)
 
         phase_a_cache: dict[str, Any] = {"ready_min": -1, "data": None}
         finalized_min = boot_min
@@ -2127,29 +2149,48 @@ async def _run_v8_two_phase_loop(
             nonlocal eval_count, veto_count
             eval_count += 1
             cfg = load_cfg()
-            eff_allowed_h = cur_allowed_h if cur_allowed_h is not None else _resolve_v7_horizons(cfg, default=(10,))
+            eff_allowed_h = cur_allowed_h if cur_allowed_h is not None else _resolve_v7_horizons(cfg, default=(10, 30))
             v7_global_on = bool(cfg.get("v7_engine_enabled", True))
-            adapt.target_daily = int(cfg.get("v7_adaptive_daily", 35))
-            adapt.fallback_threshold = float(cfg.get("v7_threshold", 0.590))
-            adapt.min_threshold = float(cfg.get("v7_min_threshold", 0.590))
-            adapt.set_window_hours(int(cfg.get("v7_adaptive_window_hours", 48)))
-            adapt.set_n_streams(2 * max(1, len(eff_allowed_h)))
+            wh_now = int(cfg.get("v7_adaptive_window_hours", 48))
+
+            a10 = adapt_by_h[10]
+            a10.target_daily = int(cfg.get("v7_adaptive_daily", 50))
+            a10.fallback_threshold = float(cfg.get("v7_threshold", 0.590))
+            a10.min_threshold = float(cfg.get("v7_min_threshold", 0.590))
+            a10.set_window_hours(wh_now)
+            a10.set_n_streams(2)
+
+            a30 = adapt_by_h.get(30)
+            if a30 is not None:
+                a30.target_daily = int(cfg.get("v7_adaptive_daily_30m", 20))
+                fl30 = float(cfg.get("v7_min_threshold_30m", 0.580))
+                a30.fallback_threshold = fl30
+                a30.min_threshold = fl30
+                a30.set_window_hours(wh_now)
+                a30.set_n_streams(2)
+
             veto_thr = float(cfg.get("v7_shadow_veto_thr", -0.15))
             min_live_v8 = int(cfg.get("min_const_live") or 5)
 
-            th_now = adapt.current_threshold()
+            th_10 = a10.current_threshold()
+            th_30 = a30.current_threshold() if a30 is not None else th_10
+            th_by_h = {10: th_10, 30: th_30}
             eval_epoch = float(eval_min * 60)
             phase_ms = (time.time() % 60.0) * 1000.0
             now_sec = int(time.time())
-            ordered = sorted(sigs, key=lambda x: (-x["confidence"], x["horizon"]))
+            # Strictly 10m-first priority so 30m never starves higher-turnover 10m slots,
+            # and highest confidence first within each horizon.
+            ordered = sorted(sigs, key=lambda x: (0 if int(x["horizon"]) == 10 else 1, int(x["horizon"]), -float(x["confidence"])))
 
             fired_any = False
             for sg in ordered:
-                if sg["confidence"] < th_now:
-                    append_v7_audit(eval_epoch, sg, th_now, "BELOW_THRESHOLD", infer_ms, tag)
+                h_sg = int(sg["horizon"])
+                th_now_h = th_by_h.get(h_sg, th_10)
+                if sg["confidence"] < th_now_h:
+                    append_v7_audit(eval_epoch, sg, th_now_h, "BELOW_THRESHOLD", infer_ms, tag)
                     continue
                 if not v7_global_on:
-                    append_v7_audit(eval_epoch, sg, th_now, "ENGINE_PAUSED", infer_ms, "v7_engine_enabled=false")
+                    append_v7_audit(eval_epoch, sg, th_now_h, "ENGINE_PAUSED", infer_ms, "v7_engine_enabled=false")
                     continue
 
                 # Dual-Engine Live 1s V2 Shadow Conflict Veto & Fresh Constituent Lead Telemetry
@@ -2163,9 +2204,9 @@ async def _run_v8_two_phase_loop(
                 if sh_fresh and (sgn * sh_sc) < veto_thr:
                     veto_count += 1
                     v_det = f"1s_sc={sh_sc:+.3f} lead={float(sh.get('lead_bps') or 0.0):+.1f}bp thr={veto_thr:+.2f}"
-                    append_v7_audit(eval_epoch, sg, th_now, "VETO_1S_CONFLICT", infer_ms, v_det)
+                    append_v7_audit(eval_epoch, sg, th_now_h, "VETO_1S_CONFLICT", infer_ms, v_det)
                     print(
-                        f"[{utc_str(time.time())}] [V8 VETO] {sg['symbol']} {sg['horizon']}m {sg['direction']:5s} "
+                        f"[{utc_str(time.time())}] [V8 VETO] {sg['symbol']} {h_sg}m {sg['direction']:5s} "
                         f"conf={sg['confidence']*100:.2f}% vetoed ({v_det})",
                         flush=True,
                     )
@@ -2176,8 +2217,9 @@ async def _run_v8_two_phase_loop(
                     "engine": "bot_v7",
                     "symbol": sg["symbol"],
                     "direction": sg["direction"],
-                    "horizon_m": sg["horizon"],
+                    "horizon_m": h_sg,
                     "score": round(float(sg["confidence"]), 5),
+                    "cur_thr": round(float(th_now_h), 5),
                     "lead_bps": round(float(sh.get("lead_bps") or 0.0), 2) if sh_fresh else 0.0,
                     "n_live": sh_n if sh_fresh else 0,
                     "idx_price": float(sg["entry_price"]),
@@ -2190,44 +2232,66 @@ async def _run_v8_two_phase_loop(
                     disp_n = int(ack.get("dispatched") or 0)
                     st_tag = "PLACED" if placed_n > 0 else "FANOUT_SKIP"
                     det = f"placed={placed_n}/{disp_n} fanout={ack.get('fanout_ms', 0)}ms phase={phase_ms:.0f}ms {tag}"
-                    append_v7_audit(eval_epoch, sg, th_now, st_tag, infer_ms, det)
+                    append_v7_audit(eval_epoch, sg, th_now_h, st_tag, infer_ms, det)
                     print(
-                        f"[{utc_str(time.time())}] [V8 FANOUT] {sg['symbol']} {sg['horizon']}m {sg['direction']:5s} "
-                        f"conf={sg['confidence']*100:.2f}% (thr={th_now*100:.2f}%) infer={infer_ms:.1f}ms phase={phase_ms:.0f}ms -> {det}",
+                        f"[{utc_str(time.time())}] [V8 FANOUT] {sg['symbol']} {h_sg}m {sg['direction']:5s} "
+                        f"conf={sg['confidence']*100:.2f}% (thr={th_now_h*100:.2f}%) infer={infer_ms:.1f}ms phase={phase_ms:.0f}ms -> {det}",
                         flush=True,
                     )
                 except Exception as e:
-                    append_v7_audit(eval_epoch, sg, th_now, "ERROR", infer_ms, str(e))
+                    append_v7_audit(eval_epoch, sg, th_now_h, "ERROR", infer_ms, str(e))
                     print(f"[{utc_str(time.time())}] [V8 FANOUT ERR] {e}", flush=True)
 
             obs_ok = should_observe_adaptive(eval_epoch, cfg)
             if sigs and obs_ok:
-                adapt.observe([sg["confidence"] for sg in sigs])
+                for h_obs in eff_allowed_h:
+                    ad_h = adapt_by_h.get(int(h_obs))
+                    if ad_h is None:
+                        continue
+                    h_confs = [float(sg["confidence"]) for sg in sigs if int(sg["horizon"]) == int(h_obs)]
+                    if h_confs:
+                        ad_h.observe(h_confs)
             top_conf = max((sg["confidence"] for sg in sigs), default=0.0)
             if eval_count <= 5 or (eval_count % 10 == 0) or fired_any:
                 b10 = next((s["prob_up"] for s in sigs if s["symbol"] == "BTCUSDT" and s["horizon"] == 10), 0.5)
                 e10 = next((s["prob_up"] for s in sigs if s["symbol"] == "ETHUSDT" and s["horizon"] == 10), 0.5)
                 frz_tag = "" if obs_ok else " [ADAPT_FROZEN]"
+                if 30 in eff_allowed_h and a30 is not None:
+                    b30 = next((s["prob_up"] for s in sigs if s["symbol"] == "BTCUSDT" and s["horizon"] == 30), 0.5)
+                    e30 = next((s["prob_up"] for s in sigs if s["symbol"] == "ETHUSDT" and s["horizon"] == 30), 0.5)
+                    thr_log = (
+                        f"thr10={th_10*100:.2f}%(td={a10.target_daily},buf={len(a10.buf)}) "
+                        f"thr30={th_30*100:.2f}%(td={a30.target_daily},buf={len(a30.buf)})"
+                    )
+                    pup_log = f"pUP10m B={b10:.4f}/E={e10:.4f} pUP30m B={b30:.4f}/E={e30:.4f}"
+                else:
+                    thr_log = f"thr={th_10*100:.2f}% (td={a10.target_daily}, buf={len(a10.buf)})"
+                    pup_log = f"pUP10m BTC={b10:.4f} ETH={e10:.4f}"
                 print(
                     f"[{utc_str(time.time())}] [{eng_ver} EVAL #{eval_count}] ({tag}) infer={infer_ms:.1f}ms phase={phase_ms:.0f}ms | "
-                    f"top={top_conf*100:.2f}% thr={th_now*100:.2f}% (td={adapt.target_daily}, buf={len(adapt.buf)}){frz_tag} | "
-                    f"pUP10m BTC={b10:.4f} ETH={e10:.4f} | pmk_bp=B:{last_pmk_bp['btc']:+.2f}/E:{last_pmk_bp['eth']:+.2f} | vetos={veto_count}",
+                    f"top={top_conf*100:.2f}% {thr_log}{frz_tag} | "
+                    f"{pup_log} | pmk_bp=B:{last_pmk_bp['btc']:+.2f}/E:{last_pmk_bp['eth']:+.2f} | vetos={veto_count}",
                     flush=True,
                 )
-            await post_status({
+            st_payload = {
                 "ready": True,
                 "stage": "running",
                 "engine_version": eng_ver,
                 "horizons": eff_allowed_h,
-                "threshold_pct": round(th_now * 100.0, 2),
+                "threshold_pct": round(th_10 * 100.0, 2),
+                "threshold_10m_pct": round(th_10 * 100.0, 2),
                 "top_conf_pct": round(top_conf * 100.0, 2),
                 "eval_ms": round(infer_ms, 1),
                 "phase_ms": round(phase_ms, 1),
                 "pmk_bp": {"btc": round(last_pmk_bp["btc"], 3), "eth": round(last_pmk_bp["eth"], 3)},
                 "veto_count": veto_count,
-                "adaptive_rows": len(adapt.buf),
+                "adaptive_rows": len(a10.buf),
                 "last_eval_ts": int(time.time()),
-            })
+            }
+            if 30 in eff_allowed_h and a30 is not None:
+                st_payload["threshold_30m_pct"] = round(th_30 * 100.0, 2)
+                st_payload["adaptive_rows_30m"] = len(a30.buf)
+            await post_status(st_payload)
 
         async def _v8_maint_and_phase_a() -> None:
             nonlocal clock_offset, last_meta_refresh_ts, last_dvol_refresh_ts, finalized_min

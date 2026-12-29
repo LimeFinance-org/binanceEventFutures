@@ -63,20 +63,24 @@ BOT_SOURCES = ("bot_v7", "bot_1s", "bot")
 DEFAULT_ENGINE_CFG: dict[str, Any] = {
     "global_trading_enabled": True,
     "v7_engine_enabled": True,
-    "v7_horizons": [10],
+    "v7_horizons": [10, 30],
     "v8_meta_mode": "meta_blend_epi_s15",
     "v8_meta_blend_alpha": 0.50,
     "v8_live_prem_parity_fix": True,
-    "v7_adaptive_daily": 35,
+    "v7_adaptive_daily": 50,
+    "v7_adaptive_daily_30m": 20,
     "v7_adaptive_window_hours": 48,
     "v7_threshold": 0.590,
     "v7_min_threshold": 0.590,
+    "v7_min_threshold_30m": 0.580,
     "v7_max_slots_60m": 1,
     "v7_max_slots_30m": 1,
-    "v7_reserve_slots_for_1s": 2,
-    "v7_cross_horizon_cooldown_sec": 600,
+    "v7_reserve_slots_for_1s": 1,
+    "v7_cross_horizon_cooldown_sec": 900,
+    "v7_cross_horizon_blocks_10m": False,
     "v7_shadow_veto_thr": -0.15,
     "v7_max_same_dir_lead_bps": 6.0,
+    "micro_account_max_open_1_below_usdt": 0.0,
     "cross_engine_opp_mutex_enabled": True,
     "cross_engine_opp_mutex_min_rem_sec": 180,
     "shadow_1s_engine_enabled": False,
@@ -279,7 +283,7 @@ def strategy_label(acc: dict[str, Any], engine_cfg: dict[str, Any] | None = None
     if acc.get("v7_enabled") and ecfg.get("v7_engine_enabled", True) is not False:
         parts.append("V8.3")
     if acc.get("shadow_1s_enabled") and bool(ecfg.get("shadow_1s_engine_enabled", False)):
-        parts.append("1s V2.3")
+        parts.append("1s V3")
     return " + ".join(parts) if parts else "暂停"
 
 
@@ -291,8 +295,9 @@ def compute_account_display_sizing(
 ) -> tuple[float, dict[str, Any]]:
     ongoing_locked = sum(float(x.get("order_amount") or 0.0) for x in ong)
     equity_base = max(0.0, float(rt.get("available_usdt") or 0.0) + ongoing_locked)
+    bot_settled = [x for x in settled if str(x.get("source") or "account") in BOT_SOURCES]
     chrono = sorted(
-        settled,
+        bot_settled,
         key=lambda x: (float(x.get("expire_ts") or x.get("open_ts") or 0.0), int(x.get("order_id") or 0)),
     )
     event_dd, _, _ = compute_event_drawdown_from_pnls([float(x.get("pnl") or 0.0) for x in chrono])
@@ -871,20 +876,24 @@ def make_app(store: HubStore) -> web.Application:
         try:
             body = await request.json()
             cfg = load_engine_cfg()
-            for k in ("global_trading_enabled", "v7_engine_enabled", "v8_live_prem_parity_fix", "shadow_1s_engine_enabled", "shadow_1s_sniper_enabled", "shadow_1s_mark_fallback_enabled", "cross_engine_opp_mutex_enabled", "weekend_halt_enabled", "funding_blackout_enabled"):
+            for k in ("global_trading_enabled", "v7_engine_enabled", "v8_live_prem_parity_fix", "v7_cross_horizon_blocks_10m", "shadow_1s_engine_enabled", "shadow_1s_sniper_enabled", "shadow_1s_mark_fallback_enabled", "cross_engine_opp_mutex_enabled", "weekend_halt_enabled", "funding_blackout_enabled"):
                 if k in body and body[k] is not None:
                     cfg[k] = bool(body[k])
-            for k in ("v7_adaptive_daily", "v7_adaptive_window_hours", "v7_cross_horizon_cooldown_sec", "v7_reserve_slots_for_1s", "cross_engine_opp_mutex_min_rem_sec", "shadow_1s_horizon_m", "shadow_1s_sniper_fire_ms", "shadow_1s_sniper_max_bbo_age_ms", "shadow_1s_cooldown_override_sec", "min_const_live", "shadow_1s_max_ws_jitter_ms", "v7_max_slots_60m", "v7_max_slots_30m", "funding_blackout_pre_sec", "funding_blackout_post_sec"):
+            for k in ("v7_adaptive_daily", "v7_adaptive_daily_30m", "v7_adaptive_window_hours", "v7_cross_horizon_cooldown_sec", "v7_reserve_slots_for_1s", "cross_engine_opp_mutex_min_rem_sec", "shadow_1s_horizon_m", "shadow_1s_sniper_fire_ms", "shadow_1s_sniper_max_bbo_age_ms", "shadow_1s_cooldown_override_sec", "min_const_live", "shadow_1s_max_ws_jitter_ms", "v7_max_slots_60m", "v7_max_slots_30m", "funding_blackout_pre_sec", "funding_blackout_post_sec"):
                 if k in body and body[k] is not None:
                     v_int = int(body[k])
                     if k in ("cross_engine_opp_mutex_min_rem_sec", "funding_blackout_pre_sec", "funding_blackout_post_sec"):
                         v_int = max(0, v_int)
+                    elif k in ("v7_adaptive_daily", "v7_adaptive_daily_30m"):
+                        v_int = max(1, v_int)
                     cfg[k] = v_int
-            for k in ("v7_threshold", "v7_min_threshold", "v8_meta_blend_alpha", "shadow_1s_threshold", "shadow_1s_min_lead_bps", "shadow_1s_liq_veto_usd", "shadow_1s_w_perp", "shadow_1s_c_chase", "shadow_1s_c_perp_ex", "shadow_1s_vol_exp_pow", "shadow_1s_max_mom10_bps", "shadow_1s_max_mom60_bps", "shadow_1s_min_bin_ratio", "v7_shadow_veto_thr", "v7_max_same_dir_lead_bps"):
+            for k in ("v7_threshold", "v7_min_threshold", "v7_min_threshold_30m", "v8_meta_blend_alpha", "shadow_1s_threshold", "shadow_1s_min_lead_bps", "shadow_1s_liq_veto_usd", "shadow_1s_w_perp", "shadow_1s_c_chase", "shadow_1s_c_perp_ex", "shadow_1s_vol_exp_pow", "shadow_1s_max_mom10_bps", "shadow_1s_max_mom60_bps", "shadow_1s_min_bin_ratio", "v7_shadow_veto_thr", "v7_max_same_dir_lead_bps", "micro_account_max_open_1_below_usdt"):
                 if k in body and body[k] is not None:
                     v_flt = float(body[k])
-                    if k == "v7_max_same_dir_lead_bps":
+                    if k in ("v7_max_same_dir_lead_bps", "micro_account_max_open_1_below_usdt"):
                         v_flt = max(0.0, v_flt)
+                    elif k in ("v7_threshold", "v7_min_threshold", "v7_min_threshold_30m"):
+                        v_flt = min(0.95, max(0.50, v_flt))
                     cfg[k] = v_flt
             if "v8_meta_mode" in body and body["v8_meta_mode"] is not None:
                 cfg["v8_meta_mode"] = str(body["v8_meta_mode"]).strip()

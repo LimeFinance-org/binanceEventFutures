@@ -207,7 +207,7 @@ function fmtPx(px, sym){
 }
 function srcLabel(s){
   if(s === 'bot_v7') return '<span class="src-tag">V8.3 机器</span>';
-  if(s === 'bot_1s' || s === 'bot') return '<span class="src-tag">1s V2.3</span>';
+  if(s === 'bot_1s' || s === 'bot') return '<span class="src-tag">1s V3</span>';
   return '<span class="src-tag manual">手动</span>';
 }
 
@@ -306,7 +306,7 @@ function renderAll(){
     <div class="kpi">
       <div class="kpi-top"><span>运行策略</span><span>${acc.enabled?'自动实盘':'已暂停'}</span></div>
       <div class="kpi-val" style="font-size:20px">${esc(acc.strategy_label)}</div>
-      <div class="kpi-sub">V8.3:${acc.v7_enabled?'开':'关'} · 1s V2.3:${acc.shadow_1s_enabled?'开':'关'}</div>
+      <div class="kpi-sub">V8.3:${acc.v7_enabled?'开':'关'} · 1s V3:${acc.shadow_1s_enabled?'开':'关'}</div>
     </div>
   `;
 
@@ -322,33 +322,37 @@ function renderChart(hist, initBal, eventPnl, eventRoi){
   const panel = document.getElementById('chartPanel');
   if(!hist || hist.length < 2){ panel.style.display = 'none'; return; }
   panel.style.display = 'block';
-  const W=800, H=190, PL=54, PR=14, PT=18, PB=26;
+  const W=800, H=190, PL=58, PR=14, PT=18, PB=26;
   const pw=W-PL-PR, ph=H-PT-PB;
-  const vals = hist.map(x => Number(x.balance||0));
-  const base = initBal > 0 ? initBal : 0;
-  const lo = Math.min(...vals, base) * 0.995;
-  const hi = Math.max(...vals, base) * 1.005;
+  const initRef = initBal > 0 ? initBal : 0;
+  const vals = hist.map(x => (x.pnl != null ? Number(x.pnl) : (Number(x.balance||0) - initRef)));
+  const base = 0;
+  const minV = Math.min(...vals, base);
+  const maxV = Math.max(...vals, base);
+  const pad = Math.max((maxV - minV) * 0.16, 1.0);
+  const lo = minV - pad;
+  const hi = maxV + pad;
   const rng = Math.max(hi - lo, 0.5);
   const xs = vals.map((_, i) => PL + (i / (vals.length - 1)) * pw);
   const ys = vals.map(v => PT + ph - ((v - lo) / rng) * ph);
   const baseY = PT + ph - ((base - lo) / rng) * ph;
   const path = xs.map((x, i) => `${i===0?'M':'L'}${x.toFixed(1)},${ys[i].toFixed(1)}`).join(' ');
-  const area = `${path} L${xs[xs.length-1].toFixed(1)},${(PT+ph).toFixed(1)} L${xs[0].toFixed(1)},${(PT+ph).toFixed(1)} Z`;
+  const area = `${path} L${xs[xs.length-1].toFixed(1)},${baseY.toFixed(1)} L${xs[0].toFixed(1)},${baseY.toFixed(1)} Z`;
   const diff = Number(eventPnl || 0);
   const up = diff >= 0;
   const col = up ? '#00d68f' : '#ff3b5c';
-  const pct = initBal > 0 ? (diff / initBal * 100) : Number(eventRoi || 0);
   const sumEl = document.getElementById('chartSummary');
   sumEl.className = 'mono ' + (diff >= 0 ? 'pos' : 'neg');
-  sumEl.textContent = `${diff>=0?'+':''}${diff.toFixed(2)} USDT (${pct>=0?'+':''}${pct.toFixed(2)}%)`;
+  sumEl.textContent = `${diff>=0?'+':''}${diff.toFixed(2)} USDT`;
 
   document.getElementById('equitySvg').innerHTML = `
     <defs><linearGradient id="eqG" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="${col}" stop-opacity=".28"/><stop offset="100%" stop-color="${col}" stop-opacity="0"/>
     </linearGradient></defs>
     <line x1="${PL}" x2="${W-PR}" y1="${baseY.toFixed(1)}" y2="${baseY.toFixed(1)}" stroke="rgba(255,255,255,.22)" stroke-dasharray="4 4"/>
-    <text x="${PL-6}" y="${(PT+8).toFixed(1)}" text-anchor="end" fill="#8fa399" font-size="10">${hi.toFixed(1)}</text>
-    <text x="${PL-6}" y="${(PT+ph).toFixed(1)}" text-anchor="end" fill="#8fa399" font-size="10">${lo.toFixed(1)}</text>
+    <text x="${W-PR}" y="${(baseY-4).toFixed(1)}" text-anchor="end" fill="#8fa399" font-size="10">0.00 USDT</text>
+    <text x="${PL-6}" y="${(PT+8).toFixed(1)}" text-anchor="end" fill="#8fa399" font-size="10">${hi>0?'+':''}${hi.toFixed(2)}</text>
+    <text x="${PL-6}" y="${(PT+ph).toFixed(1)}" text-anchor="end" fill="#8fa399" font-size="10">${lo>0?'+':''}${lo.toFixed(2)}</text>
     <path d="${area}" fill="url(#eqG)"/>
     <path d="${path}" fill="none" stroke="${col}" stroke-width="2.2" stroke-linecap="round"/>
     <circle cx="${xs[xs.length-1].toFixed(1)}" cy="${ys[ys.length-1].toFixed(1)}" r="4" fill="#fff" stroke="${col}" stroke-width="2.5"/>

@@ -6,7 +6,9 @@ WebSocket feed and strictly causal 0-parameter physics signal tracker.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
+import os
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -1445,3 +1447,1154 @@ async def poll_mexc_bbo(session: aiohttp.ClientSession, state: Shadow1sFeedState
         except Exception:
             pass
         await asyncio.sleep(1.0)
+
+
+# ==============================================================================
+# 1s V3 (`B14` QuietMicroV3Tracker) — Zero-DOF 6-Pillar Equal-Weight Engine
+# ==============================================================================
+# Locked spec (`research_1s_v3/cache/s1_v3_locked_spec.json`):
+#   - 6 strictly orthogonal, exact mirror-antisymmetric pillars (weight = 1/sqrt(k_finite), k >= 3):
+#       1. P_OPT1_SKEW_REV    : 3-ex (Binance/Bybit/Gate) opt1_rr25_skew demeaned 1800s, rms 7200s (<= t-60s)
+#       2. P_PERP_FLOW_REV600 : 4-ex (Binance/Bybit/OKX/Gate) 600s VWAP perp taker flow rev, rms 3600s (shift 1)
+#       3. P_L2_NEAR_REV      : Binance 0-10bp 60s avg + Bybit top200 30s avg L2 imb rev, rms 3600s (shift 1)
+#       4. P_CROWD_LS_REV60m  : 3-ex (BinG/BinT/Byb/Gate) log L/S ratio demeaned 3600s, rms 7200s (<= t-60s)
+#       5. P_LIQ_LOGEXH_600   : 3-ex (Bin/Byb/OKX) 600s log-compressed liq exhaustion, rms 3600s (shift 1)
+#       6. P_MR_1800          : 1800s official index mean reversion (-r1800 / (sig10*sqrt(3))), rms 7200s (shift 1)
+#   - Entry gate: |lead_bps| <= 5.0bp, n_live >= 5, |score| >= 2.00, horizon = 30m (85% payout), cd = 1800s
+#   - Strictly zero future leakage: step(prev_row) consumes strictly <= (t-1).001s & l2 <= t-60s;
+#     peek_subsecond() only reads already-computed V3 score + instantaneous sn840 |lead_bps|.
+
+
+class _O1RollingMeanValid:
+    """Exact O(1) rolling mean ignoring NaN with periodic exact re-sum to avoid float drift."""
+
+    def __init__(self, window: int, min_periods: int):
+        self.w = int(window)
+        self.min_p = int(min_periods)
+        self.buf: deque[float] = deque(maxlen=self.w)
+        self.s = 0.0
+        self.c = 0
+        self._ops = 0
+
+    def push(self, x: float) -> float:
+        if len(self.buf) == self.w:
+            old = self.buf[0]
+            if np.isfinite(old):
+                self.s -= old
+                self.c -= 1
+        val = float(x) if (x is not None and np.isfinite(x)) else np.nan
+        self.buf.append(val)
+        if np.isfinite(val):
+            self.s += val
+            self.c += 1
+        self._ops += 1
+        if (self._ops & 4095) == 0:
+            self.s = 0.0
+            self.c = 0
+            for v in self.buf:
+                if np.isfinite(v):
+                    self.s += v
+                    self.c += 1
+        return (self.s / self.c) if self.c >= self.min_p else np.nan
+
+
+class _O1RollingSumZero:
+    """Exact O(1) rolling sum treating NaN as 0.0."""
+
+    def __init__(self, window: int):
+        self.w = int(window)
+        self.buf: deque[float] = deque(maxlen=self.w)
+        self.s = 0.0
+        self._ops = 0
+
+    def push(self, x: float) -> float:
+        if len(self.buf) == self.w:
+            self.s -= self.buf[0]
+        val = float(x) if (x is not None and np.isfinite(x)) else 0.0
+        self.buf.append(val)
+        self.s += val
+        self._ops += 1
+        if (self._ops & 4095) == 0:
+            self.s = float(sum(self.buf))
+        return self.s
+
+
+class _O1CausalDemean:
+    """Matches offline `_demean_causal(arr, w, min_p)`: `arr[t] - mean(arr[t-w..t-1])` (strictly ODD)."""
+
+    def __init__(self, window: int, min_periods: int):
+        self.rm = _O1RollingMeanValid(window, min_periods)
+        self.prev_mu = np.nan
+
+    def step(self, x: float) -> float:
+        xf = float(x) if (x is not None and np.isfinite(x)) else np.nan
+        mu_prev = self.prev_mu
+        self.prev_mu = self.rm.push(xf)
+        if np.isfinite(xf) and np.isfinite(mu_prev):
+            return xf - mu_prev
+        return np.nan
+
+
+class _O1CausalRMSScale:
+    """Matches offline `_zscore_even_scale(arr, w, min_p)`: `clip(x / rms_prev, -6, 6)` (strictly ODD)."""
+
+    def __init__(self, window: int, min_periods: int):
+        self.rm_sq = _O1RollingMeanValid(window, min_periods)
+        self.prev_rms = np.nan
+
+    def step(self, x: float) -> float:
+        xf = float(x) if (x is not None and np.isfinite(x)) else np.nan
+        rms_prev = self.prev_rms
+        sq = (xf * xf) if np.isfinite(xf) else np.nan
+        m2 = self.rm_sq.push(sq)
+        self.prev_rms = float(np.sqrt(max(m2, 1e-12))) if np.isfinite(m2) else np.nan
+        if np.isfinite(xf) and np.isfinite(rms_prev) and rms_prev > 1e-9:
+            v = xf / rms_prev
+            return 6.0 if v > 6.0 else (-6.0 if v < -6.0 else v)
+        return np.nan
+
+
+def _zmean_vals(vals: list[float], min_k: int = 1) -> float:
+    s = 0.0
+    c = 0
+    for v in vals:
+        if np.isfinite(v):
+            s += v
+            c += 1
+    return (s / float(np.sqrt(c))) if c >= min_k else np.nan
+
+
+class QuietMicroV3Tracker:
+    """
+    1s V3 (`B14`) Quiet-Entry Microstructure + L2 Skew/Crowd Mean-Reversion Tracker.
+
+    Exact offline-to-live parity (< 1e-9 vs `features_1s_v3.py` / `run_1s_v3_rd_final_rounds.py`),
+    exact mirror-antisymmetry (`max|z(x) + z(T(x))| < 1e-10`, `P(UP|0) == 0.500000`),
+    O(1) per-second CPU (< 0.1ms/tick), zero pandas dependency.
+    """
+
+    def __init__(
+        self,
+        asset: str,
+        *,
+        score_thr: float = 2.00,
+        max_abs_lead_bps: float = 5.0,
+        horizon_m: int = 30,
+        min_pillars: int = 3,
+    ):
+        self.asset = str(asset).lower()
+        self.score_thr = float(score_thr)
+        self.max_abs_lead_bps = float(max_abs_lead_bps)
+        self.horizon_m = int(horizon_m)
+        self.min_pillars = int(min_pillars)
+
+        # Shadow-index lead state (exact match to DynamicV2AssetTracker for quiet |lead| <= 5bp gate!)
+        self.alpha_bias = 2.0 / (600.0 + 1.0)
+        self.venues = ALL_GAP_VENUES + ("cb_usd",)
+        self.bias: dict[str, float] = {v: 0.0 for v in self.venues}
+        self.bias_cnt: dict[str, int] = {v: 0 for v in self.venues}
+        self.last_lead_raw: float = 0.0
+
+        # Shifted index return volatility & 1800s mean reversion history
+        self.prev_idx: float = np.nan
+        self.last_sec_ts: int = 0
+        self.r2_rm = _O1RollingMeanValid(300, 30)
+        self.idx_ring_1800: deque[tuple[int, float]] = deque(maxlen=2000)
+
+        # Pillar 1: 3-ex Options RR25 skew demeaned 1800s, rms 7200s
+        self.opt1_keys = ("opt1_rr25_skew", "byb_opt1_rr25_skew", "gate_opt1_rr25_skew")
+        self.opt1_dm = {k: _O1CausalDemean(1800, 120) for k in self.opt1_keys}
+        self.opt1_zs = {k: _O1CausalRMSScale(7200, 240) for k in self.opt1_keys}
+
+        # Pillar 2: 4-ex 600s VWAP perp taker flow reversal, rms 3600s
+        self.perp_fv = ("fut", "byb_perp", "okx_perp", "gate_perp")
+        self.perp_num = {fv: _O1RollingSumZero(600) for fv in self.perp_fv}
+        self.perp_den = {fv: _O1RollingSumZero(600) for fv in self.perp_fv}
+        self.perp_zs = {fv: _O1CausalRMSScale(3600, 120) for fv in self.perp_fv}
+
+        # Pillar 3: L2 near-book reversal (Binance 0-10bp 60s avg + Bybit top200 30s avg), rms 3600s
+        self.bin010_rm = _O1RollingMeanValid(60, 15)
+        self.bin010_zs = _O1CausalRMSScale(3600, 120)
+        self.byb200_rm = _O1RollingMeanValid(30, 5)
+        self.byb200_zs = _O1CausalRMSScale(3600, 120)
+
+        # Pillar 4: Crowd log L/S ratio demeaned 3600s, rms 7200s
+        self.ls_keys = ("met_global_ls", "met_top_acct_ls", "byb_acct_ls", "gate_lsr_acct")
+        self.ls_dm = {k: _O1CausalDemean(3600, 240) for k in self.ls_keys}
+        self.ls_zs = {k: _O1CausalRMSScale(7200, 240) for k in self.ls_keys}
+
+        # Pillar 5: 3-ex 600s log-compressed liquidation exhaustion, rms 3600s
+        self.liq_b_sum = _O1RollingSumZero(600)
+        self.liq_s_sum = _O1RollingSumZero(600)
+        self.liq_zs = _O1CausalRMSScale(3600, 120)
+
+        # Pillar 6: 1800s index mean reversion, rms 7200s
+        self.mr_zs = _O1CausalRMSScale(7200, 240)
+
+        # Latest stepped causal state
+        self.last_score: float = np.nan
+        self.last_pillars: dict[str, float] = {}
+        self.last_n_pillars: int = 0
+        self.last_lead_bps: float = np.nan
+        self.last_n_live: int = 0
+        self.last_idx: float = np.nan
+
+    def _compute_lead_and_update(self, row: dict, idx: float, update_bias: bool) -> tuple[float, int]:
+        a = self.asset
+        gaps: dict[str, float] = {}
+        val: dict[str, bool] = {}
+        new_lrs: dict[str, float] = {}
+        for v in self.venues:
+            px = _f(row.get(f"{a}_{v}_sn840_mid"))
+            if not (np.isfinite(px) and px > 0.0):
+                px = _f(row.get(f"{a}_{v}_mid"))
+            if np.isfinite(px) and px > 0.0 and np.isfinite(idx) and idx > 0.0:
+                lr = float(np.log(px / idx))
+                if abs(lr) <= 0.02:
+                    new_lrs[v] = lr
+                    b_prev = self.bias[v] if self.bias_cnt[v] >= 20 else 0.0
+                    g = lr - b_prev
+                    gaps[v] = 0.015 if g > 0.015 else (-0.015 if g < -0.015 else g)
+                    val[v] = True
+                    continue
+            gaps[v] = 0.0
+            val[v] = False
+        cb_ok = val["cb"] or val["cb_usd"]
+        cb_g = gaps["cb"] if val["cb"] else (gaps["cb_usd"] if val["cb_usd"] else 0.0)
+        w_sum = 0.30 * val["bin"] + 0.25 * val["byb"] + 0.25 * val["okx"] + 0.20 * cb_ok
+        leaders = (
+            (0.30 * gaps["bin"] + 0.25 * gaps["byb"] + 0.25 * gaps["okx"] + 0.20 * cb_g) / w_sum
+            if w_sum > 0.20 else np.nan
+        )
+        n_live = int(val["bin"]) + int(val["byb"]) + int(val["okx"]) + int(cb_ok) + int(val["gate"]) + int(val["kc"]) + int(val["bg"]) + int(val["mexc"])
+        if update_bias:
+            for v, lr in new_lrs.items():
+                if self.bias_cnt[v] == 0:
+                    self.bias[v] = lr
+                else:
+                    self.bias[v] = (1.0 - self.alpha_bias) * self.bias[v] + self.alpha_bias * lr
+                self.bias_cnt[v] += 1
+        return leaders, n_live
+
+    def step(self, row_causal: dict) -> dict | None:
+        """
+        Advance ALL rolling buffers by 1 strictly causal second (`row_causal` holds
+        already-shifted `.001s` features `<= (t-1).001s`, `sn840_*` mids from `(t-1).840s`,
+        and `l2_*` metrics strictly `<= t - 60s`).
+        """
+        a = self.asset
+        sec_ts = int(row_causal.get("ts_sec") or 0)
+        idx = _f(row_causal.get(f"{a}_dec_idx"))
+        if not (np.isfinite(idx) and idx > 0.0):
+            idx = _f(row_causal.get(f"{a}_idx"))
+        ok_idx = bool(np.isfinite(idx) and idx > 0.0)
+
+        gap_ok = (self.last_sec_ts <= 0) or (sec_ts <= 0) or (0 < (sec_ts - self.last_sec_ts) <= 5)
+        r1 = 0.0
+        if ok_idx and np.isfinite(self.prev_idx) and self.prev_idx > 0.0 and gap_ok:
+            r1 = float(np.log(idx / self.prev_idx))
+        m2_r = self.r2_rm.push(r1 * r1)
+        sig10 = max(float(np.sqrt(max(m2_r, 0.0) * 600.0)), 1.5e-4) if np.isfinite(m2_r) else np.nan
+        if ok_idx:
+            self.prev_idx = idx
+        if sec_ts > 0:
+            self.last_sec_ts = sec_ts
+
+        # Index 1800s history lookup (strictly matches offline `1800 <= dt <= 1860`)
+        mr_raw = np.nan
+        if ok_idx and sec_ts > 0 and np.isfinite(sig10) and sig10 > 0.0:
+            ref_px = np.nan
+            for t_h, p_h in reversed(self.idx_ring_1800):
+                dt = sec_ts - t_h
+                if 1800 <= dt <= 1860:
+                    ref_px = p_h
+                    break
+                if dt > 1860:
+                    break
+            if np.isfinite(ref_px) and ref_px > 0.0:
+                rk = float(np.log(idx / ref_px))
+                mr_raw = -rk / (sig10 * float(np.sqrt(3.0)))
+        if ok_idx and sec_ts > 0:
+            if not self.idx_ring_1800 or sec_ts > self.idx_ring_1800[-1][0]:
+                self.idx_ring_1800.append((sec_ts, idx))
+            elif sec_ts == self.idx_ring_1800[-1][0]:
+                self.idx_ring_1800[-1] = (sec_ts, idx)
+
+        # Pillar 1: P_OPT1_SKEW_REV (<= t-60s)
+        sk_vals = []
+        for k in self.opt1_keys:
+            v = _f(row_causal.get(f"l2_{a}_{k}"))
+            dm = self.opt1_dm[k].step(v)
+            sk_vals.append(self.opt1_zs[k].step(-dm if np.isfinite(dm) else np.nan))
+        p_opt1 = _zmean_vals(sk_vals, 1)
+
+        # Pillar 2: P_PERP_FLOW_REV600
+        pf_vals = []
+        for fv in self.perp_fv:
+            fl = _f(row_causal.get(f"{a}_{fv}_flow1s"))
+            qv = _f(row_causal.get(f"{a}_{fv}_qv1s"))
+            ok_f = np.isfinite(fl) and np.isfinite(qv) and qv > 0.0
+            num = self.perp_num[fv].push((fl * qv) if ok_f else 0.0)
+            den = self.perp_den[fv].push(qv if ok_f else 0.0)
+            vw = (num / den) if den >= 200.0 else 0.0
+            pf_vals.append(self.perp_zs[fv].step(-vw))
+        p_perp = _zmean_vals(pf_vals, 1)
+
+        # Pillar 3: P_L2_NEAR_REV
+        b010 = _f(row_causal.get(f"{a}_bid010"))
+        a010 = _f(row_causal.get(f"{a}_ask010"))
+        tot010 = b010 + a010
+        imb010 = ((b010 - a010) / tot010) if (np.isfinite(b010) and np.isfinite(a010) and tot010 > 0.0) else np.nan
+        m60_010 = self.bin010_rm.push(imb010)
+        z_b010 = self.bin010_zs.step(-m60_010 if np.isfinite(m60_010) else np.nan)
+        t200 = _f(row_causal.get(f"{a}_byb_top200_imb"))
+        m30_200 = self.byb200_rm.push(t200)
+        z_b200 = self.byb200_zs.step(-m30_200 if np.isfinite(m30_200) else np.nan)
+        p_l2 = _zmean_vals([z_b010, z_b200], 1)
+
+        # Pillar 4: P_CROWD_LS_REV60m (<= t-60s)
+        ls_vals = []
+        for k in self.ls_keys:
+            raw_ls = _f(row_causal.get(f"l2_{a}_{k}"))
+            lv = float(np.log(max(raw_ls, 1e-6))) if np.isfinite(raw_ls) else np.nan
+            dm = self.ls_dm[k].step(lv)
+            ls_vals.append(self.ls_zs[k].step(-dm if np.isfinite(dm) else np.nan))
+        p_crowd = _zmean_vals(ls_vals, 1)
+
+        # Pillar 5: P_LIQ_LOGEXH_600
+        lb3 = (
+            (max(_f(row_causal.get(f"{a}_liq_buy_qv1s")), 0.0) if np.isfinite(_f(row_causal.get(f"{a}_liq_buy_qv1s"))) else 0.0)
+            + (max(_f(row_causal.get(f"{a}_byb_liq_buy_qv1s")), 0.0) if np.isfinite(_f(row_causal.get(f"{a}_byb_liq_buy_qv1s"))) else 0.0)
+            + (max(_f(row_causal.get(f"{a}_okx_liq_buy_qv1s")), 0.0) if np.isfinite(_f(row_causal.get(f"{a}_okx_liq_buy_qv1s"))) else 0.0)
+        )
+        ls3 = (
+            (max(_f(row_causal.get(f"{a}_liq_sell_qv1s")), 0.0) if np.isfinite(_f(row_causal.get(f"{a}_liq_sell_qv1s"))) else 0.0)
+            + (max(_f(row_causal.get(f"{a}_byb_liq_sell_qv1s")), 0.0) if np.isfinite(_f(row_causal.get(f"{a}_byb_liq_sell_qv1s"))) else 0.0)
+            + (max(_f(row_causal.get(f"{a}_okx_liq_sell_qv1s")), 0.0) if np.isfinite(_f(row_causal.get(f"{a}_okx_liq_sell_qv1s"))) else 0.0)
+        )
+        sb = max(self.liq_b_sum.push(lb3), 0.0)
+        ss = max(self.liq_s_sum.push(ls3), 0.0)
+        p_liq = self.liq_zs.step(-(float(np.log1p(sb)) - float(np.log1p(ss))))
+
+        # Pillar 6: P_MR_1800
+        p_mr = self.mr_zs.step(mr_raw)
+
+        pillars = {
+            "P_OPT1_SKEW_REV": p_opt1,
+            "P_PERP_FLOW_REV600": p_perp,
+            "P_L2_NEAR_REV": p_l2,
+            "P_CROWD_LS_REV60m": p_crowd,
+            "P_LIQ_LOGEXH_600": p_liq,
+            "P_MR_1800": p_mr,
+        }
+        p_list = [p_opt1, p_perp, p_l2, p_crowd, p_liq, p_mr]
+        score = _zmean_vals(p_list, self.min_pillars)
+        n_p = sum(1 for v in p_list if np.isfinite(v))
+
+        leaders, n_live = self._compute_lead_and_update(row_causal, idx, update_bias=ok_idx)
+        lead_bps = (leaders * 10000.0) if np.isfinite(leaders) else np.nan
+        if np.isfinite(leaders):
+            self.last_lead_raw = leaders
+
+        self.last_score = score
+        self.last_pillars = pillars
+        self.last_n_pillars = n_p
+        self.last_lead_bps = lead_bps
+        self.last_n_live = n_live
+        self.last_idx = idx
+
+        if not ok_idx or not np.isfinite(score):
+            return None
+        return {
+            "idx": idx,
+            "score": score,
+            "lead_bps": lead_bps if np.isfinite(lead_bps) else 0.0,
+            "n_live": n_live,
+            "n_pillars": n_p,
+            "pillars": pillars,
+            "horizon_m": self.horizon_m,
+            "quiet_ok": bool(n_live >= 5 and np.isfinite(lead_bps) and abs(lead_bps) <= self.max_abs_lead_bps),
+            "triggered": bool(
+                n_live >= 5 and np.isfinite(lead_bps) and abs(lead_bps) <= self.max_abs_lead_bps and abs(score) >= self.score_thr
+            ),
+            "direction": ("LONG" if score >= 0.0 else "SHORT"),
+        }
+
+    def peek_subsecond(self, row_sn840: dict, max_stale_sec: int = 5) -> dict | None:
+        """
+        Read-only T.840s evaluation (zero state mutation).
+        Checks instantaneous sn840 `|lead_bps| <= max_abs_lead_bps` paired with latest
+        strictly-causal already-stepped B14 score!
+        """
+        a = self.asset
+        sec_ts = int(row_sn840.get("ts_sec") or 0)
+        if sec_ts > 0 and self.last_sec_ts > 0 and (sec_ts - self.last_sec_ts) > int(max_stale_sec):
+            return None
+        idx = _f(row_sn840.get(f"{a}_idx"))
+        if not (np.isfinite(idx) and idx > 0.0) or not np.isfinite(self.last_score):
+            return None
+        leaders, n_live = self._compute_lead_and_update(row_sn840, idx, update_bias=False)
+        lead_bps = (leaders * 10000.0) if np.isfinite(leaders) else np.nan
+        quiet_ok = bool(n_live >= 5 and np.isfinite(lead_bps) and abs(lead_bps) <= self.max_abs_lead_bps)
+        return {
+            "idx": idx,
+            "score": self.last_score,
+            "lead_bps": lead_bps if np.isfinite(lead_bps) else 0.0,
+            "n_live": n_live,
+            "n_pillars": self.last_n_pillars,
+            "pillars": dict(self.last_pillars),
+            "horizon_m": self.horizon_m,
+            "quiet_ok": quiet_ok,
+            "triggered": bool(quiet_ok and abs(self.last_score) >= self.score_thr),
+            "direction": ("LONG" if self.last_score >= 0.0 else "SHORT"),
+        }
+
+
+# --- Lightweight Live Sidecar Feed State & Public WS/REST Collectors for 1s V3 ---
+
+_V3_GATE_QUANTO = {"btc": 0.0001, "eth": 0.01}
+
+
+class _V3SimpleL2Book:
+    """Compact L2 book for live `bid010/ask010` (Binance) and `top200_imb` (Bybit Spot)."""
+
+    def __init__(self, max_levels: int = 200):
+        self.max_levels = int(max_levels)
+        self.bids: dict[float, float] = {}
+        self.asks: dict[float, float] = {}
+        self.last_update_id: int = -1
+        self.ready: bool = False
+        self.resync_needed: bool = False
+
+    def reset(self) -> None:
+        self.bids.clear()
+        self.asks.clear()
+        self.last_update_id = -1
+        self.ready = False
+        self.resync_needed = False
+
+    def _prune_near_mid(self, trigger: int = 2500, keep: int = 1500) -> None:
+        if len(self.bids) > trigger:
+            top = sorted(self.bids.keys(), reverse=True)[:keep]
+            self.bids = {p: self.bids[p] for p in top}
+        if len(self.asks) > trigger:
+            top = sorted(self.asks.keys())[:keep]
+            self.asks = {p: self.asks[p] for p in top}
+
+    def load_bin_snapshot(self, book: dict, buffered_diffs: list[dict] | None = None) -> None:
+        self.bids = {float(p): float(q) for p, q in book.get("bids", []) if float(q) > 0}
+        self.asks = {float(p): float(q) for p, q in book.get("asks", []) if float(q) > 0}
+        self.last_update_id = int(book.get("lastUpdateId", -1))
+        self.ready = bool(self.bids and self.asks and self.last_update_id > 0)
+        self.resync_needed = False
+        if self.ready and buffered_diffs:
+            first_applied = False
+            for d in buffered_diffs:
+                u_first, u_last = int(d.get("U", 0)), int(d.get("u", 0))
+                if u_last < self.last_update_id:
+                    continue
+                if not first_applied:
+                    if u_first <= self.last_update_id <= u_last:
+                        self._apply_bin_levels(d, u_last)
+                        first_applied = True
+                    else:
+                        self.ready = False
+                        self.resync_needed = True
+                        return
+                elif not self.apply_bin_diff(d):
+                    return
+
+    def _apply_bin_levels(self, d: dict, u_last: int) -> None:
+        for p_s, q_s in d.get("b", []):
+            p, q = float(p_s), float(q_s)
+            if q <= 0.0:
+                self.bids.pop(p, None)
+            else:
+                self.bids[p] = q
+        for p_s, q_s in d.get("a", []):
+            p, q = float(p_s), float(q_s)
+            if q <= 0.0:
+                self.asks.pop(p, None)
+            else:
+                self.asks[p] = q
+        self.last_update_id = u_last
+        self._prune_near_mid()
+
+    def apply_bin_diff(self, d: dict) -> bool:
+        if not self.ready:
+            return False
+        u_first, u_last, pu = int(d.get("U", 0)), int(d.get("u", 0)), int(d.get("pu", -1))
+        if u_last <= self.last_update_id:
+            return True
+        if not ((u_first <= self.last_update_id + 1 <= u_last) or pu == self.last_update_id):
+            self.ready = False
+            self.resync_needed = True
+            return False
+        self._apply_bin_levels(d, u_last)
+        return True
+
+    def apply_byb(self, msg_type: str, data: dict) -> None:
+        is_snap = (msg_type == "snapshot") or (int(data.get("u") or 0) == 1)
+        if is_snap:
+            self.bids = {float(p): float(q) for p, q in (data.get("b") or []) if float(q) > 0}
+            self.asks = {float(p): float(q) for p, q in (data.get("a") or []) if float(q) > 0}
+            self.ready = bool(self.bids and self.asks)
+            return
+        if not self.ready:
+            return
+        for p_s, q_s in data.get("b") or []:
+            p, q = float(p_s), float(q_s)
+            if q <= 0.0:
+                self.bids.pop(p, None)
+            else:
+                self.bids[p] = q
+        for p_s, q_s in data.get("a") or []:
+            p, q = float(p_s), float(q_s)
+            if q <= 0.0:
+                self.asks.pop(p, None)
+            else:
+                self.asks[p] = q
+        lim = self.max_levels + 80
+        if len(self.bids) > lim:
+            keep = sorted(self.bids.keys(), reverse=True)[: self.max_levels + 20]
+            self.bids = {p: self.bids[p] for p in keep}
+        if len(self.asks) > lim:
+            keep = sorted(self.asks.keys())[: self.max_levels + 20]
+            self.asks = {p: self.asks[p] for p in keep}
+
+    def band010(self) -> tuple[float, float]:
+        if not self.ready or not self.bids or not self.asks:
+            return np.nan, np.nan
+        bb, ba = max(self.bids.keys()), min(self.asks.keys())
+        mid = 0.5 * (bb + ba)
+        if mid <= 0.0:
+            return np.nan, np.nan
+        lo, hi = mid * 0.9990, mid * 1.0010
+        bn = sum(p * q for p, q in self.bids.items() if p >= lo)
+        an = sum(p * q for p, q in self.asks.items() if p <= hi)
+        return float(bn), float(an)
+
+    def top200_imb(self) -> float:
+        if not self.ready or not self.bids or not self.asks:
+            return np.nan
+        sb = sorted(self.bids.items(), key=lambda x: x[0], reverse=True)[:200]
+        sa = sorted(self.asks.items(), key=lambda x: x[0])[:200]
+        bn = sum(p * q for p, q in sb)
+        an = sum(p * q for p, q in sa)
+        tot = bn + an
+        return ((bn - an) / tot) if tot > 0.0 else 0.0
+
+
+class V3MicroFeedState:
+    """Sidecar live 1s trade/L2/liq/1m-regime state for `QuietMicroV3Tracker` (zero impact on V2/V2.3)."""
+
+    def __init__(self):
+        self.assets = ("btc", "eth")
+        self.bin_books = {"btc": _V3SimpleL2Book(1000), "eth": _V3SimpleL2Book(1000)}
+        self.byb_books = {"btc": _V3SimpleL2Book(200), "eth": _V3SimpleL2Book(200)}
+        # [qv, tbqv] per second per venue
+        self.tr_acc: dict[tuple[str, str], list[float]] = {
+            (v, a): [0.0, 0.0] for v in ("fut", "byb_perp", "okx_perp", "gate_perp") for a in self.assets
+        }
+        # 1s liquidation accumulators (from Shadow1sFeedState diffing or direct callback)
+        self.liq_sec: dict[tuple[str, str], list[float]] = {
+            (v, a): [0.0, 0.0] for v in ("bin", "byb", "okx") for a in self.assets
+        }
+        # Timestamped 1m L2 regime ring: (ts_sec, dict_of_l2_keys) — strictly queried with ts_sec <= now - 60!
+        self.l2_hist: deque[tuple[int, dict[str, float]]] = deque(maxlen=120)
+
+    def add_trade(self, venue: str, asset: str, notl_usd: float, is_buy: bool) -> None:
+        if asset not in self.assets or not np.isfinite(notl_usd) or notl_usd <= 0.0:
+            return
+        acc = self.tr_acc.get((venue, asset))
+        if acc is None:
+            return
+        acc[0] += float(notl_usd)
+        if is_buy:
+            acc[1] += float(notl_usd)
+
+    def add_liq(self, venue: str, asset: str, order_side: str, notl_usd: float) -> None:
+        if asset not in self.assets or not np.isfinite(notl_usd) or notl_usd <= 0.0:
+            return
+        acc = self.liq_sec.get((venue, asset))
+        if acc is None:
+            return
+        su = str(order_side).upper()
+        if su == "BUY":
+            acc[0] += float(notl_usd)
+        elif su == "SELL":
+            acc[1] += float(notl_usd)
+
+    def latest_l2_delayed(self, sec_ts: int, delay_sec: int = 60, max_age_sec: int = 360) -> dict[str, float]:
+        cut = int(sec_ts) - int(delay_sec)
+        min_ts = int(sec_ts) - int(max_age_sec)
+        for ts_m, d in reversed(self.l2_hist):
+            if ts_m <= cut:
+                return d if ts_m >= min_ts else {}
+        return {}
+
+    def consume_second_row(self, sec_ts: int, base_row: dict) -> dict:
+        """Consume completed 1s accumulators & merge strictly delayed `<= t-60s` L2 regime keys."""
+        row = dict(base_row)
+        row["ts_sec"] = int(sec_ts)
+        l2_d = self.latest_l2_delayed(sec_ts, delay_sec=60)
+        row.update(l2_d)
+        for a in self.assets:
+            for v in ("fut", "byb_perp", "okx_perp", "gate_perp"):
+                qv, tb = self.tr_acc[(v, a)]
+                self.tr_acc[(v, a)] = [0.0, 0.0]
+                row[f"{a}_{v}_qv1s"] = qv
+                row[f"{a}_{v}_flow1s"] = ((2.0 * tb - qv) / qv) if qv > 0.0 else 0.0
+            b010, a010 = self.bin_books[a].band010()
+            row[f"{a}_bid010"] = b010
+            row[f"{a}_ask010"] = a010
+            row[f"{a}_byb_top200_imb"] = self.byb_books[a].top200_imb()
+            # Consume 1s liq buckets
+            for v_src, pref in (("bin", ""), ("byb", "byb_"), ("okx", "okx_")):
+                lb, ls = self.liq_sec[(v_src, a)]
+                self.liq_sec[(v_src, a)] = [0.0, 0.0]
+                row[f"{a}_{pref}liq_buy_qv1s"] = lb
+                row[f"{a}_{pref}liq_sell_qv1s"] = ls
+        return row
+
+
+async def ws_binance_v3_micro(session: aiohttp.ClientSession, v3: V3MicroFeedState) -> None:
+    """Binance Futures @aggTrade + @depth@100ms + @forceOrder for V3 live micro state."""
+    url_tr = "wss://fstream.binance.com/market/stream?streams=btcusdt@aggTrade/ethusdt@aggTrade/btcusdt@forceOrder/ethusdt@forceOrder"
+    url_dp = "wss://fstream.binance.com/public/stream?streams=btcusdt@depth@100ms/ethusdt@depth@100ms"
+
+    async def _run_tr():
+        att = 0
+        while True:
+            try:
+                async with session.ws_connect(url_tr, heartbeat=25.0, timeout=15.0) as ws:
+                    att = 0
+                    async for msg in ws:
+                        if msg.type != aiohttp.WSMsgType.TEXT:
+                            if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                                break
+                            continue
+                        d = json.loads(msg.data)
+                        d = d.get("data", d)
+                        ev = d.get("e")
+                        if ev == "aggTrade":
+                            sym = str(d.get("s", "")).upper()
+                            a = "eth" if sym.startswith("ETH") else ("btc" if sym.startswith("BTC") else "")
+                            if a:
+                                notl = float(d.get("p") or 0.0) * float(d.get("q") or 0.0)
+                                v3.add_trade("fut", a, notl, is_buy=(not bool(d.get("m", False))))
+                        elif ev == "forceOrder":
+                            o = d.get("o") or {}
+                            sym = str(o.get("s", "")).upper()
+                            a = "eth" if sym.startswith("ETH") else ("btc" if sym.startswith("BTC") else "")
+                            if a:
+                                px = float(o.get("ap") or 0.0) or float(o.get("p") or 0.0)
+                                qty = float(o.get("z") or 0.0) or float(o.get("l") or 0.0) or float(o.get("q") or 0.0)
+                                v3.add_liq("bin", a, str(o.get("S", "")), px * qty)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                delay = min(30, 1 << min(5, att)); att += 1
+                print(f"[{utc_str(time.time())}] [WS bin_v3_tr] err: {e} (retry {delay}s)", flush=True)
+                await asyncio.sleep(delay)
+
+    async def _run_dp():
+        syncing: dict[str, bool] = {"btc": False, "eth": False}
+        diff_buf: dict[str, list[dict]] = {"btc": [], "eth": []}
+        last_sync_ts: dict[str, float] = {"btc": 0.0, "eth": 0.0}
+
+        async def _sync_with_buffer(sym: str, a: str, force: bool = False) -> None:
+            now_s = time.monotonic()
+            if syncing[a] or (not force and (now_s - last_sync_ts[a]) < 5.0):
+                return
+            syncing[a] = True
+            last_sync_ts[a] = now_s
+            diff_buf[a] = []
+            try:
+                async with session.get(
+                    f"https://fapi.binance.com/fapi/v1/depth?symbol={sym}&limit=1000",
+                    timeout=aiohttp.ClientTimeout(total=6),
+                ) as r:
+                    if r.status == 200:
+                        snap = await r.json()
+                        v3.bin_books[a].load_bin_snapshot(snap, diff_buf[a])
+                    else:
+                        v3.bin_books[a].ready = False
+                        v3.bin_books[a].resync_needed = True
+            except Exception:
+                v3.bin_books[a].ready = False
+                v3.bin_books[a].resync_needed = True
+            finally:
+                diff_buf[a] = []
+                syncing[a] = False
+
+        att = 0
+        while True:
+            try:
+                async with session.ws_connect(url_dp, heartbeat=25.0, timeout=15.0) as ws:
+                    att = 0
+                    for a_r in ("btc", "eth"):
+                        v3.bin_books[a_r].reset()
+                        asyncio.create_task(_sync_with_buffer("ETHUSDT" if a_r == "eth" else "BTCUSDT", a_r, force=True))
+                    async for msg in ws:
+                        if msg.type != aiohttp.WSMsgType.TEXT:
+                            if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                                break
+                            continue
+                        d = json.loads(msg.data)
+                        d = d.get("data", d)
+                        sym = str(d.get("s", "")).upper()
+                        a = "eth" if sym.startswith("ETH") else ("btc" if sym.startswith("BTC") else "")
+                        if not a:
+                            continue
+                        if syncing[a]:
+                            if len(diff_buf[a]) < 200:
+                                diff_buf[a].append(d)
+                            continue
+                        if not v3.bin_books[a].ready or v3.bin_books[a].resync_needed:
+                            v3.bin_books[a].resync_needed = False
+                            asyncio.create_task(_sync_with_buffer(sym, a))
+                            continue
+                        if not v3.bin_books[a].apply_bin_diff(d) and v3.bin_books[a].resync_needed:
+                            v3.bin_books[a].resync_needed = False
+                            asyncio.create_task(_sync_with_buffer(sym, a))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                delay = min(30, 1 << min(5, att)); att += 1
+                print(f"[{utc_str(time.time())}] [WS bin_v3_dp] err: {e} (retry {delay}s)", flush=True)
+                await asyncio.sleep(delay)
+
+    await asyncio.gather(_run_tr(), _run_dp())
+
+
+async def ws_bybit_v3_micro(session: aiohttp.ClientSession, v3: V3MicroFeedState) -> None:
+    """Bybit Spot `orderbook.200` + Linear `publicTrade` (excludes BT==True block trades!) + `allLiquidation`."""
+    async def _spot():
+        att = 0
+        while True:
+            try:
+                async with session.ws_connect("wss://stream.bybit.com/v5/public/spot", heartbeat=20.0, timeout=15.0) as ws:
+                    att = 0
+                    for a_r in ("btc", "eth"):
+                        v3.byb_books[a_r].reset()
+                    await ws.send_json({"op": "subscribe", "args": ["orderbook.200.BTCUSDT", "orderbook.200.ETHUSDT"]})
+                    async for msg in ws:
+                        if msg.type != aiohttp.WSMsgType.TEXT:
+                            if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                                break
+                            continue
+                        js = json.loads(msg.data)
+                        topic = str(js.get("topic", ""))
+                        if not topic.startswith("orderbook.200."):
+                            continue
+                        a = "eth" if "ETHUSDT" in topic else ("btc" if "BTCUSDT" in topic else "")
+                        if a and js.get("data"):
+                            v3.byb_books[a].apply_byb(str(js.get("type", "")), js["data"])
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                delay = min(30, 1 << min(5, att)); att += 1
+                print(f"[{utc_str(time.time())}] [WS byb_v3_sp] err: {e} (retry {delay}s)", flush=True)
+                await asyncio.sleep(delay)
+
+    async def _lin():
+        att = 0
+        while True:
+            try:
+                async with session.ws_connect("wss://stream.bybit.com/v5/public/linear", heartbeat=20.0, timeout=15.0) as ws:
+                    att = 0
+                    await ws.send_json({"op": "subscribe", "args": [
+                        "publicTrade.BTCUSDT", "publicTrade.ETHUSDT",
+                        "allLiquidation.BTCUSDT", "allLiquidation.ETHUSDT",
+                    ]})
+                    async for msg in ws:
+                        if msg.type != aiohttp.WSMsgType.TEXT:
+                            if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                                break
+                            continue
+                        js = json.loads(msg.data)
+                        topic = str(js.get("topic", ""))
+                        d = js.get("data")
+                        if not d:
+                            continue
+                        a = "eth" if "ETHUSDT" in topic else ("btc" if "BTCUSDT" in topic else "")
+                        if not a:
+                            continue
+                        items = d if isinstance(d, list) else [d]
+                        if topic.startswith("publicTrade."):
+                            for tr in items:
+                                # Exact match to record_1s_shadow_index.py: EXCLUDE block trades (BT == True)!
+                                if not isinstance(tr, dict) or bool(tr.get("BT", False)):
+                                    continue
+                                notl = float(tr.get("p") or 0.0) * float(tr.get("v") or 0.0)
+                                v3.add_trade("byb_perp", a, notl, is_buy=(str(tr.get("S", "")).upper() == "BUY"))
+                        elif topic.startswith("allLiquidation."):
+                            for liq in items:
+                                if not isinstance(liq, dict):
+                                    continue
+                                notl = float(liq.get("p") or 0.0) * float(liq.get("v") or 0.0)
+                                s_raw = str(liq.get("S", "")).strip().upper()
+                                order_side = "SELL" if s_raw == "BUY" else ("BUY" if s_raw == "SELL" else "")
+                                if order_side:
+                                    v3.add_liq("byb", a, order_side, notl)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                delay = min(30, 1 << min(5, att)); att += 1
+                print(f"[{utc_str(time.time())}] [WS byb_v3_lin] err: {e} (retry {delay}s)", flush=True)
+                await asyncio.sleep(delay)
+
+    await asyncio.gather(_spot(), _lin())
+
+
+async def ws_okx_v3_perp_trades(session: aiohttp.ClientSession, v3: V3MicroFeedState) -> None:
+    url = "wss://ws.okx.com:8443/ws/v5/public"
+    sub = {"op": "subscribe", "args": [
+        {"channel": "trades", "instId": "BTC-USDT-SWAP"},
+        {"channel": "trades", "instId": "ETH-USDT-SWAP"},
+        {"channel": "liquidation-orders", "instType": "SWAP"},
+    ]}
+    ctval = {"btc": 0.01, "eth": 0.1}
+    att = 0
+    while True:
+        try:
+            async with session.ws_connect(url, heartbeat=20.0, timeout=15.0) as ws:
+                att = 0
+                await ws.send_json(sub)
+                async for msg in ws:
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+                        continue
+                    js = json.loads(msg.data)
+                    arg = js.get("arg") or {}
+                    ch = str(arg.get("channel", ""))
+                    rows = js.get("data") or []
+                    if ch == "trades":
+                        inst = str(arg.get("instId", ""))
+                        a = "eth" if inst.startswith("ETH") else ("btc" if inst.startswith("BTC") else "")
+                        if not a:
+                            continue
+                        mult = ctval[a]
+                        for tr in rows:
+                            px = float(tr.get("px") or 0.0); sz = float(tr.get("sz") or 0.0)
+                            if px > 0.0 and sz > 0.0:
+                                v3.add_trade("okx_perp", a, px * sz * mult, is_buy=(str(tr.get("side", "")).lower() == "buy"))
+                    elif ch == "liquidation-orders":
+                        for row in rows:
+                            ir = str(row.get("instId", "")).upper()
+                            if ir not in ("BTC-USDT-SWAP", "ETH-USDT-SWAP"):
+                                continue
+                            a_l = "eth" if ir.startswith("ETH") else "btc"
+                            mult = ctval[a_l]
+                            for det in (row.get("details") if isinstance(row.get("details"), list) else [row]):
+                                if not isinstance(det, dict):
+                                    continue
+                                px = float(det.get("bkPx") or det.get("px") or 0.0); sz = float(det.get("sz") or 0.0)
+                                if px > 0.0 and sz > 0.0:
+                                    v3.add_liq("okx", a_l, str(det.get("side") or ""), px * sz * mult)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            delay = min(30, 1 << min(5, att)); att += 1
+            print(f"[{utc_str(time.time())}] [WS okx_v3_tr] err: {e} (retry {delay}s)", flush=True)
+            await asyncio.sleep(delay)
+
+
+async def ws_gate_v3_perp_trades(session: aiohttp.ClientSession, v3: V3MicroFeedState) -> None:
+    url = "wss://fx-ws.gateio.ws/v4/ws/usdt"
+    att = 0
+    while True:
+        try:
+            async with session.ws_connect(url, heartbeat=20.0, timeout=15.0) as ws:
+                att = 0
+                await ws.send_json({
+                    "time": int(time.time()), "channel": "futures.trades",
+                    "event": "subscribe", "payload": ["BTC_USDT", "ETH_USDT"],
+                })
+                async for msg in ws:
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+                        continue
+                    js = json.loads(msg.data)
+                    if js.get("channel") != "futures.trades" or js.get("event") != "update":
+                        continue
+                    res = js.get("result") or []
+                    for tr in (res if isinstance(res, list) else [res]):
+                        if not isinstance(tr, dict):
+                            continue
+                        cn = str(tr.get("contract", "")).upper()
+                        a = "eth" if cn == "ETH_USDT" else ("btc" if cn == "BTC_USDT" else "")
+                        if not a:
+                            continue
+                        px = float(tr.get("price") or 0.0); sz = float(tr.get("size") or 0.0)
+                        if px > 0.0 and sz != 0.0:
+                            v3.add_trade("gate_perp", a, px * abs(sz) * _V3_GATE_QUANTO[a], is_buy=(sz > 0.0))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            delay = min(30, 1 << min(5, att)); att += 1
+            print(f"[{utc_str(time.time())}] [WS gate_v3_tr] err: {e} (retry {delay}s)", flush=True)
+            await asyncio.sleep(delay)
+
+
+def _interp_rr25_from_pts(calls: list[tuple[float, float]], puts: list[tuple[float, float]]) -> float:
+    def _at(pts: list[tuple[float, float]], target: float) -> float:
+        if not pts:
+            return np.nan
+        pts = sorted(pts, key=lambda x: x[0])
+        for i in range(len(pts) - 1):
+            d0, iv0 = pts[i]; d1, iv1 = pts[i + 1]
+            if d0 <= target <= d1:
+                return (0.5 * (iv0 + iv1)) if abs(d1 - d0) < 1e-9 else (iv0 + (target - d0) / (d1 - d0) * (iv1 - iv0))
+        bd, biv = min(pts, key=lambda x: abs(x[0] - target))
+        return biv if abs(bd - target) <= 0.12 else np.nan
+    c25 = _at(calls, 0.25)
+    p25 = _at(puts, -0.25)
+    return (c25 - p25) if (np.isfinite(c25) and np.isfinite(p25)) else np.nan
+
+
+def _parse_yymmdd_ts(code: str) -> float | None:
+    if not code or len(code) != 6 or not code.isdigit():
+        return None
+    try:
+        return datetime(2000 + int(code[0:2]), int(code[2:4]), int(code[4:6]), 8, 0, 0, tzinfo=timezone.utc).timestamp()
+    except Exception:
+        return None
+
+
+def _parse_bin_opt1_rr25(mark_rows: object, now_ts: float) -> dict[str, float]:
+    """Match `record_l2_metrics.py` exactly: nearest expiry >= 4h with >=3 calls AND >=3 puts."""
+    out: dict[str, float] = {}
+    if not isinstance(mark_rows, list):
+        return out
+    by_a: dict[str, dict[str, dict[str, list[tuple[float, float]]]]] = {"btc": {}, "eth": {}}
+    exp_ts_map: dict[str, float] = {}
+    for r in mark_rows:
+        if not isinstance(r, dict):
+            continue
+        parts = str(r.get("symbol", "")).upper().split("-")
+        if len(parts) != 4 or parts[0] not in ("BTC", "ETH") or parts[3] not in ("C", "P"):
+            continue
+        ets = exp_ts_map.get(parts[1])
+        if ets is None:
+            ets = _parse_yymmdd_ts(parts[1])
+            if ets is None:
+                continue
+            exp_ts_map[parts[1]] = ets
+        if (ets - now_ts) < 4.0 * 3600.0:
+            continue
+        try:
+            iv, dl = float(r.get("markIV") or 0.0), float(r["delta"])
+        except Exception:
+            continue
+        if 0.05 <= iv <= 5.0 and np.isfinite(dl):
+            by_a[parts[0].lower()].setdefault(parts[1], {"C": [], "P": []})[parts[3]].append((dl, iv))
+    for a in ("btc", "eth"):
+        exps = sorted(
+            (exp_ts_map[e], e) for e, b in by_a[a].items() if len(b["C"]) >= 3 and len(b["P"]) >= 3
+        )
+        if exps:
+            d0 = by_a[a][exps[0][1]]
+            rr = _interp_rr25_from_pts(d0["C"], d0["P"])
+            if np.isfinite(rr):
+                out[f"l2_{a}_opt1_rr25_skew"] = rr
+    return out
+
+
+def _parse_byb_opt1_rr25(js: object, asset: str, now_ts: float) -> float:
+    """Match `record_l2_metrics.py` exactly: nearest expiry >= 4h with >=3 calls AND >=3 puts."""
+    if not isinstance(js, dict):
+        return np.nan
+    items = (js.get("result") or {}).get("list") or []
+    by_e: dict[str, dict[str, list[tuple[float, float]]]] = {}
+    exp_ts_map: dict[str, float] = {}
+    for r in items:
+        if not isinstance(r, dict):
+            continue
+        parts = str(r.get("symbol", "")).upper().split("-")
+        if len(parts) < 4 or parts[3] not in ("C", "P"):
+            continue
+        ets = exp_ts_map.get(parts[1])
+        if ets is None:
+            try:
+                ets = datetime.strptime(parts[1], "%d%b%y").replace(hour=8, tzinfo=timezone.utc).timestamp()
+            except Exception:
+                continue
+            exp_ts_map[parts[1]] = ets
+        if (ets - now_ts) < 4.0 * 3600.0:
+            continue
+        try:
+            iv, dl = float(r.get("markIv") or 0.0), float(r["delta"])
+        except Exception:
+            continue
+        if 0.05 <= iv <= 5.0 and np.isfinite(dl):
+            by_e.setdefault(parts[1], {"C": [], "P": []})[parts[3]].append((dl, iv))
+    exps = sorted(
+        (exp_ts_map[e], e) for e, b in by_e.items() if len(b["C"]) >= 3 and len(b["P"]) >= 3
+    )
+    if not exps:
+        return np.nan
+    return _interp_rr25_from_pts(by_e[exps[0][1]]["C"], by_e[exps[0][1]]["P"])
+
+
+def _parse_gate_opt1_rr25(rows: object, now_ts: float) -> float:
+    """Match `record_l2_metrics.py` exactly: use `expiration_time`, `parts[-1]`, >=3 calls AND >=3 puts."""
+    if not isinstance(rows, list):
+        return np.nan
+    by_e: dict[int, dict[str, list[tuple[float, float]]]] = {}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        parts = str(r.get("name", "")).upper().split("-")
+        if len(parts) < 4 or parts[-1] not in ("C", "P"):
+            continue
+        try:
+            ets = int(r.get("expiration_time") or 0)
+            iv, dl = float(r.get("mark_iv") or 0.0), float(r["delta"])
+        except Exception:
+            continue
+        if ets <= 0 or (ets - now_ts) < 4.0 * 3600.0 or not (0.05 <= iv <= 5.0 and np.isfinite(dl)):
+            continue
+        by_e.setdefault(ets, {"C": [], "P": []})[parts[-1]].append((dl, iv))
+    exps = sorted(
+        ets for ets, b in by_e.items() if len(b["C"]) >= 3 and len(b["P"]) >= 3
+    )
+    if not exps:
+        return np.nan
+    return _interp_rr25_from_pts(by_e[exps[0]]["C"], by_e[exps[0]]["P"])
+
+
+async def poll_v3_l2_regime(session: aiohttp.ClientSession, v3: V3MicroFeedState, interval_sec: float = 60.0) -> None:
+    """
+    Lightweight 60s public zero-auth REST collector for B14's `opt1_rr25_skew` & `crowd L/S` pillars.
+    Minute-aligned and stamped AFTER polling completes (matching `record_l2_metrics.py:1200`) so
+    `latest_l2_delayed(sec_ts, 60)` strictly guarantees `ts_sec <= t - 60s`.
+    """
+    to = aiohttp.ClientTimeout(total=8)
+    while True:
+        snap: dict[str, float] = {}
+        now_ts = time.time()
+        try:
+            async def _get(url: str):
+                async with session.get(url, timeout=to) as r:
+                    return (await r.json()) if r.status == 200 else None
+
+            res = await asyncio.gather(
+                _get("https://eapi.binance.com/eapi/v1/mark"),
+                _get("https://api.bybit.com/v5/market/tickers?category=option&baseCoin=BTC"),
+                _get("https://api.bybit.com/v5/market/tickers?category=option&baseCoin=ETH"),
+                _get("https://api.gateio.ws/api/v4/options/tickers?underlying=BTC_USDT"),
+                _get("https://api.gateio.ws/api/v4/options/tickers?underlying=ETH_USDT"),
+                _get("https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=BTCUSDT&period=5m&limit=1"),
+                _get("https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=ETHUSDT&period=5m&limit=1"),
+                _get("https://fapi.binance.com/futures/data/topLongShortAccountRatio?symbol=BTCUSDT&period=5m&limit=1"),
+                _get("https://fapi.binance.com/futures/data/topLongShortAccountRatio?symbol=ETHUSDT&period=5m&limit=1"),
+                _get("https://api.bybit.com/v5/market/account-ratio?category=linear&symbol=BTCUSDT&period=5min&limit=1"),
+                _get("https://api.bybit.com/v5/market/account-ratio?category=linear&symbol=ETHUSDT&period=5min&limit=1"),
+                _get("https://api.gateio.ws/api/v4/futures/usdt/contract_stats?contract=BTC_USDT&interval=5m&limit=1"),
+                _get("https://api.gateio.ws/api/v4/futures/usdt/contract_stats?contract=ETH_USDT&interval=5m&limit=1"),
+                return_exceptions=True,
+            )
+            snap.update(_parse_bin_opt1_rr25(res[0], now_ts))
+            for a, js in (("btc", res[1]), ("eth", res[2])):
+                rr = _parse_byb_opt1_rr25(js, a, now_ts)
+                if np.isfinite(rr):
+                    snap[f"l2_{a}_byb_opt1_rr25_skew"] = rr
+            for a, js in (("btc", res[3]), ("eth", res[4])):
+                rr = _parse_gate_opt1_rr25(js, now_ts)
+                if np.isfinite(rr):
+                    snap[f"l2_{a}_gate_opt1_rr25_skew"] = rr
+            # Crowd L/S Ratios
+            for key, js in (
+                ("l2_btc_met_global_ls", res[5]), ("l2_eth_met_global_ls", res[6]),
+                ("l2_btc_met_top_acct_ls", res[7]), ("l2_eth_met_top_acct_ls", res[8]),
+            ):
+                if isinstance(js, list) and js:
+                    try:
+                        snap[key] = float(js[-1]["longShortRatio"])
+                    except Exception:
+                        pass
+            for key, js in (("l2_btc_byb_acct_ls", res[9]), ("l2_eth_byb_acct_ls", res[10])):
+                if isinstance(js, dict):
+                    items = (js.get("result") or {}).get("list") or []
+                    if items:
+                        try:
+                            br, sr = float(items[0]["buyRatio"]), float(items[0]["sellRatio"])
+                            if sr > 0:
+                                snap[key] = br / sr
+                        except Exception:
+                            pass
+            for key, js in (("l2_btc_gate_lsr_acct", res[11]), ("l2_eth_gate_lsr_acct", res[12])):
+                if isinstance(js, list) and js:
+                    try:
+                        v = float(js[-1].get("lsr_account") or 0.0)
+                        if v > 0:
+                            snap[key] = v
+                    except Exception:
+                        pass
+            if snap:
+                v3.l2_hist.append((int(time.time()), snap))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[{utc_str(time.time())}] [POLL v3_l2] err: {e}", flush=True)
+        # Minute-aligned wake-up avoids cumulative drift past 60s
+        step_s = max(10.0, float(interval_sec))
+        now_done = time.time()
+        next_wake = (int(now_done // step_s) + 1) * step_s + 0.45
+        await asyncio.sleep(max(1.0, next_wake - now_done))
+
+
+def _sanitize_json_row(row: dict) -> dict:
+    out: dict = {}
+    for k, v in row.items():
+        if isinstance(v, (bool, int, str)) or v is None:
+            out[k] = v
+        elif isinstance(v, (float, np.floating)):
+            fv = float(v)
+            if np.isfinite(fv):
+                out[k] = round(fv, 8)
+        elif isinstance(v, np.integer):
+            out[k] = int(v)
+    return out
+
+
+def save_v3_warmup_jsonl(path: Path, rows: list[dict]) -> None:
+    """Atomically persist up to 7200 causal 1s rows for QuietMicroV3Tracker warm restarts."""
+    try:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        opener = (lambda p: gzip.open(p, "wt", encoding="utf-8")) if path.suffix == ".gz" else (lambda p: p.open("w", encoding="utf-8"))
+        with opener(tmp) as f:
+            for r in rows:
+                f.write(json.dumps(_sanitize_json_row(r), separators=(",", ":")) + "\n")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def load_v3_warmup_jsonl(path: Path, trackers: dict[str, QuietMicroV3Tracker]) -> list[dict]:
+    """Chronologically replay persisted V3 rows into `trackers` and return loaded row list (last 7200)."""
+    path = Path(path)
+    if not path.exists():
+        return []
+    rows: list[dict] = []
+    try:
+        opener = (lambda p: gzip.open(p, "rt", encoding="utf-8")) if path.suffix == ".gz" else (lambda p: p.open("r", encoding="utf-8"))
+        with opener(path) as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                rows.append(json.loads(s))
+    except Exception:
+        return []
+    rows = sorted(rows, key=lambda x: int(x.get("ts_sec") or 0))[-7200:]
+    for r in rows:
+        for tr in trackers.values():
+            tr.step(r)
+    return rows

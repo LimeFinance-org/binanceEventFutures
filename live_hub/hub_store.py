@@ -84,6 +84,7 @@ def compute_event_sizing(
     v7_cur_thr: float | None = None,
     avail_eff: float | None = None,
     concurrent_locked: float = 0.0,
+    s1_aplus_thr: float = 1.45,
 ) -> dict[str, Any]:
     """
     Adaptive dynamic compounding position sizing for Binance Event Contracts:
@@ -119,8 +120,8 @@ def compute_event_sizing(
             thr = float(v7_cur_thr) if (v7_cur_thr is not None and float(v7_cur_thr) > 0.0) else 0.625
             conf_mult = 1.25 if (float(score) - thr) >= 0.025 else 0.95
         elif engine == "bot_1s" and score is not None:
-            # Tightened from 1.15 -> 1.45 so only genuine top-tail 1s signals receive 1.25x A+ boost
-            conf_mult = 1.25 if abs(float(score)) >= 1.45 else 0.95
+            # Reserve 1.25x A+ boost for top-tail signals (V2.3: 1.45; V3 B14 entry>=2.0: 2.60)
+            conf_mult = 1.25 if abs(float(score)) >= float(s1_aplus_thr) else 0.95
         else:
             conf_mult = 1.0
         raw_stake = base_amt * conf_mult * dd_brake
@@ -913,11 +914,13 @@ class HubStore:
         return out
 
     def get_event_drawdown(self, account_id: int, min_open_ts: float = 0.0) -> tuple[float, float, float]:
-        """Compute pure Event Contract realized peak drawdown (immune to transfers & regular futures PnL)."""
+        """Compute pure bot Event Contract realized peak drawdown (excludes manual account orders)."""
         rows = self.conn.execute(
             """
             SELECT pnl FROM real_orders
-            WHERE account_id=? AND status='SETTLED' AND open_ts >= ?
+            WHERE account_id=? AND status='SETTLED'
+              AND source IN ('bot_v7', 'bot_1s', 'bot')
+              AND open_ts >= ?
             ORDER BY COALESCE(expire_ts, open_ts) ASC, order_id ASC
             """,
             (int(account_id), float(min_open_ts)),
