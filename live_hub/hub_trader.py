@@ -423,11 +423,51 @@ class AccountRuntime:
         self.last_fire_v7: dict[tuple[str, int], float] = {}
         self.last_fire_v7_asset_dir: dict[tuple[str, str], float] = {}
         self.last_fire_1s: dict[str, float] = {}
+        self._restore_recent_cooldowns()
         self.full_synced: bool = False
         self.last_closed_sync: float = 0.0
         self.last_avail_sync: float = 0.0
         self.last_profile_sync: float = 0.0
         self.last_hist_min: int = -1
+
+    def _restore_recent_cooldowns(self, lookback_sec: float = 3600.0) -> None:
+        """Restore recent accepted placements from hub.db so service restarts never wipe active cooldowns or opp_mutex."""
+        try:
+            now_f = time.time()
+            rows = self.store.conn.execute(
+                """
+                SELECT ts, engine, symbol, direction, horizon_m
+                FROM bot_placements
+                WHERE account_id=? AND success=1 AND ts>=?
+                ORDER BY ts ASC
+                """,
+                (int(self.account_id), now_f - float(lookback_sec)),
+            ).fetchall()
+            for r in rows:
+                ts_f = float(r["ts"] or 0.0)
+                eng = str(r["engine"] or "")
+                sym = str(r["symbol"] or "").upper()
+                d = str(r["direction"] or "").upper()
+                hm = int(r["horizon_m"] or 10)
+                if not sym or ts_f <= 0.0:
+                    continue
+                if eng == "bot_1s":
+                    self.last_fire_1s[sym] = max(self.last_fire_1s.get(sym, 0.0), ts_f)
+                elif eng == "bot_v7":
+                    self.last_fire_v7[(sym, hm)] = max(self.last_fire_v7.get((sym, hm), 0.0), ts_f)
+                    self.last_fire_v7_asset_dir[(sym, d)] = max(self.last_fire_v7_asset_dir.get((sym, d), 0.0), ts_f)
+                    self.last_fire_v7_asset_dir[(sym, d, hm)] = max(self.last_fire_v7_asset_dir.get((sym, d, hm), 0.0), ts_f)
+                exp_ts = ts_f + float(hm) * 60.0
+                if exp_ts > now_f and eng in ("bot_1s", "bot_v7"):
+                    self.recent_bot_orders.append({
+                        "engine": eng,
+                        "symbol": sym,
+                        "direction": d,
+                        "expire_ts": exp_ts,
+                        "ts": ts_f,
+                    })
+        except Exception as exc:
+            print(f"[{utc_str(time.time())}] [{self.slug}][WARN] restore_recent_cooldowns failed: {exc}", flush=True)
 
     def update_config(self, acc: dict[str, Any]) -> None:
         old_tok = (self.acc.get("creds") or {}).get("x_token")
@@ -939,11 +979,11 @@ class AccountRuntime:
                 v7_cd_tol = min(5.0, cd_sec * 0.1) if cd_sec > 0 else 0.0
                 v7_xh_tol = min(5.0, xh_cd * 0.1) if xh_cd > 0 else 0.0
                 s1_cd_tol = min(0.5, cd_sec * 0.05) if cd_sec > 0 else 0.0
-                open_h = (
-                    sum(1 for x in active_ongoing if int(x.get("horizon_m") or 0) == h_int)
-                    + sum(1 for r in self.pending_reservations if int(r.get("horizon_m") or 0) == h_int)
+                # Count only bot_v7 open slots for slow-horizon caps & reserve_slots_for_1s so 1s V3 (30m) cannot starve V8!
+                open_v7_h = (
+                    sum(1 for x in active_ongoing if x.get("source") == "bot_v7" and int(x.get("horizon_m") or 0) == h_int)
+                    + sum(1 for r in self.pending_reservations if r.get("engine") == "bot_v7" and int(r.get("horizon_m") or 0) == h_int)
                 )
-                # Count only bot_v7 open slots for reserve_slots_for_1s so 1s activity cannot starve V8!
                 open_v7 = (
                     sum(1 for x in active_ongoing if x.get("source") == "bot_v7")
                     + sum(1 for r in self.pending_reservations if r.get("engine") == "bot_v7")
@@ -1055,10 +1095,10 @@ class AccountRuntime:
                     in_flt_same_v7 or (v7_last_ad > 0.0 and v7_xh_dt < max(0.0, xh_cd - v7_xh_tol))
                 ):
                     reason = f"cross_horizon_cd({xh_cd}s,dt={v7_xh_dt:.1f}s)" if not in_flt_same_v7 else f"cross_horizon_cd({xh_cd}s,in_flight)"
-                elif engine == "bot_v7" and h_int == 60 and max_60m > 0 and open_h >= max_60m:
-                    reason = f"horizon_slot_cap(60m:{open_h}>={max_60m})"
-                elif engine == "bot_v7" and h_int == 30 and max_30m > 0 and open_h >= max_30m:
-                    reason = f"horizon_slot_cap(30m:{open_h}>={max_30m})"
+                elif engine == "bot_v7" and h_int == 60 and max_60m > 0 and open_v7_h >= max_60m:
+                    reason = f"horizon_slot_cap(v7_60m:{open_v7_h}>={max_60m})"
+                elif engine == "bot_v7" and h_int == 30 and max_30m > 0 and open_v7_h >= max_30m:
+                    reason = f"horizon_slot_cap(v7_30m:{open_v7_h}>={max_30m})"
                 elif sizing["insufficient"]:
                     reason = f"insufficient_balance({avail_eff:.2f}<{sizing['sym_min']:.2f})"
                 elif binance_max_dl > 0 and daily_loss >= binance_max_dl:
