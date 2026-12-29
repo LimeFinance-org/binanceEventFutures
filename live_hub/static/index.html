@@ -206,7 +206,7 @@ function fmtPx(px, sym){
   return Number(px).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2});
 }
 function srcLabel(s){
-  if(s === 'bot_v7') return '<span class="src-tag">V8.2 机器</span>';
+  if(s === 'bot_v7') return '<span class="src-tag">V8.3 机器</span>';
   if(s === 'bot_1s' || s === 'bot') return '<span class="src-tag">1s V2.3</span>';
   return '<span class="src-tag manual">手动</span>';
 }
@@ -306,7 +306,7 @@ function renderAll(){
     <div class="kpi">
       <div class="kpi-top"><span>运行策略</span><span>${acc.enabled?'自动实盘':'已暂停'}</span></div>
       <div class="kpi-val" style="font-size:20px">${esc(acc.strategy_label)}</div>
-      <div class="kpi-sub">V8.2:${acc.v7_enabled?'开':'关'} · 1s V2.3:${acc.shadow_1s_enabled?'开':'关'}</div>
+      <div class="kpi-sub">V8.3:${acc.v7_enabled?'开':'关'} · 1s V2.3:${acc.shadow_1s_enabled?'开':'关'}</div>
     </div>
   `;
 

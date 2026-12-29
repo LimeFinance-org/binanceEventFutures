@@ -55,10 +55,46 @@ except Exception as _v8_imp_err:
     HAS_V8 = False
     _V8_IMP_ERR = str(_v8_imp_err)
 
+try:
+    _V83_RES = Path(__file__).resolve().parent.parent / "research_v83"
+    if _V83_RES.exists() and str(_V83_RES) not in sys.path:
+        sys.path.insert(0, str(_V83_RES))
+    from features_v83 import (  # noqa: E402
+        build_v83_forward_magnitude_features,
+        build_v83_gbdt_features,
+        build_v83_linear_features,
+    )
+    from fast_eval_v83 import (  # noqa: E402
+        SPOT_1S_STREAM_SPECS,
+        Spot1sWsAccumulator,
+        extract_phase_a_context_v83,
+        fast_predict_head_logits_pair_v83,
+        is_binance_active_session,
+        l2_official_premium_index,
+        patch_phase_b_v83_exact,
+    )
+    from v83_model_bundle import V83SuperEnsemble  # noqa: E402
+    HAS_V83 = True
+except Exception:
+    HAS_V83 = False
+    Spot1sWsAccumulator = None  # type: ignore
+    SPOT_1S_STREAM_SPECS = {}
+
+    def is_binance_active_session(ts_epoch: float, horizon_m: int = 0) -> bool:
+        dt_utc = datetime.fromtimestamp(float(ts_epoch), tz=timezone.utc)
+        if dt_utc.weekday() in (5, 6):
+            return False
+        sec_in_8h = float(ts_epoch) % 28800.0
+        return not (sec_in_8h < 55.0 or sec_in_8h >= (28800.0 - 15.0))
+
+    def l2_official_premium_index(book: Any, idx_price: float, imn_usd: float = 25000.0) -> float:
+        return float("nan")
+
 CONFIG_PATH = BASE_DIR / "engine_config.json"
 ADAPT_PATH = V7_DIR / "data" / "python_v7_adaptive_confs_1m.npy"
 ADAPT_PATH_V8 = V7_DIR / "data" / "python_v8_adaptive_confs_1m.npy"
 ADAPT_PATH_V82 = V7_DIR / "data" / "python_v82_adaptive_confs_1m.npy"
+ADAPT_PATH_V83 = V7_DIR / "data" / "python_v83_adaptive_confs_1m.npy"
 DEP_CACHE_PATH = V7_DIR / "data" / "v7_dep_cache.json"
 LOG_DIR = BASE_DIR / "data" / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -68,12 +104,43 @@ FAPI_REST = "https://fapi.binance.com"
 SPOT_REST = "https://api.binance.com"
 FAPI_WS_MARKET = "wss://fstream.binance.com/market/stream?streams="
 FAPI_WS_PUBLIC = "wss://fstream.binance.com/public/stream?streams="
+SPOT_WS_COMBINED = "wss://stream.binance.com:9443/stream?streams="
 EPS = 1e-12
 DEPTH_BANDS = (("02", 0.002), ("10", 0.01), ("20", 0.02), ("30", 0.03), ("40", 0.04), ("50", 0.05))
 
 
 def utc_str(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def should_observe_adaptive(eval_epoch: float, cfg: dict[str, Any] | None = None) -> bool:
+    """
+    Freeze CausalAdaptiveThreshold observation during Binance weekend market close
+    (Sat 00:00 UTC -> Mon 00:00 UTC = Sat 08:00 UTC+8 -> Mon 08:00 UTC+8) and 8h
+    funding settlement blackout windows so dead-market / anomalous predictions do
+    not pollute the rolling 48h weekday adaptive threshold buffer.
+    """
+    ecfg = cfg or {}
+    dt_utc = datetime.fromtimestamp(float(eval_epoch), tz=timezone.utc)
+    if bool(ecfg.get("weekend_halt_enabled", True)) and dt_utc.weekday() in (5, 6):
+        return False
+    if bool(ecfg.get("funding_blackout_enabled", True)):
+        pre_raw = ecfg.get("funding_blackout_pre_sec")
+        post_raw = ecfg.get("funding_blackout_post_sec")
+        pre_s = max(0.0, float(pre_raw if pre_raw is not None else 15.0))
+        post_s = max(0.0, float(post_raw if post_raw is not None else 55.0))
+        sec_in_8h = float(eval_epoch) % 28800.0
+        if sec_in_8h < post_s or sec_in_8h >= (28800.0 - pre_s):
+            return False
+    return True
+
+
+def _resolve_v7_horizons(cfg: dict[str, Any] | None, default: tuple[int, ...] = (10,)) -> list[int]:
+    ecfg = cfg or {}
+    raw = ecfg.get("v7_horizons")
+    if raw is None or not isinstance(raw, list):
+        return list(default)
+    return sorted({int(x) for x in raw if int(x) in (10, 30, 60)})
 
 
 def append_v7_audit(eval_ts: float, sg: dict[str, Any], threshold: float, status: str, eval_ms: float, detail: str = "") -> None:
@@ -100,11 +167,19 @@ def append_v7_audit(eval_ts: float, sg: dict[str, Any], threshold: float, status
         pass
 
 
+_LAST_GOOD_CFG: dict[str, Any] = {}
+
+
 def load_cfg() -> dict[str, Any]:
+    global _LAST_GOOD_CFG
     try:
-        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        parsed = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            _LAST_GOOD_CFG = dict(parsed)
+            return parsed
     except Exception:
-        return {}
+        pass
+    return dict(_LAST_GOOD_CFG)
 
 
 class LocalL2OrderBook:
@@ -209,6 +284,14 @@ class CausalAdaptiveThreshold:
         self.max_len = int(round((wh / 24.0) * 1440 * self.n_streams))
         self.buf = deque(list(self.buf)[-self.max_len:], maxlen=self.max_len)
 
+    def set_n_streams(self, n_streams: int) -> None:
+        ns = max(1, int(n_streams))
+        if ns == self.n_streams:
+            return
+        self.n_streams = ns
+        self.max_len = int(round((self.window_hours / 24.0) * 1440 * self.n_streams))
+        self.buf = deque(list(self.buf)[-self.max_len:], maxlen=self.max_len)
+
     def current_threshold(self) -> float:
         if self.target_daily <= 0 or len(self.buf) < max(200, 120 * self.n_streams):
             return max(self.min_threshold, self.fallback_threshold)
@@ -250,6 +333,7 @@ class LiveMultiSourceState:
         self.live_idx: dict[str, float] = {s: np.nan for s in SYMBOLS}
         self.live_mark: dict[str, float] = {s: np.nan for s in SYMBOLS}
         self.live_mark_sec: dict[str, int] = {s: 0 for s in SYMBOLS}
+        self.s1_ws = Spot1sWsAccumulator() if Spot1sWsAccumulator is not None else None
         self.mark_event: asyncio.Event | None = None
         self.last_eval_min: int = -1
 
@@ -354,6 +438,11 @@ class LiveMultiSourceState:
             if snap:
                 row.update(snap)
                 row["_depth_ms"] = ev_ms
+            if sec_in_min >= 58.0:
+                idx_now = float(self.live_idx.get(sym, np.nan))
+                p_dz = l2_official_premium_index(book, idx_now, imn_usd=25000.0)
+                if np.isfinite(p_dz):
+                    row["_live_l2_prem"] = p_dz
 
     def trim(self, cur_min: int) -> None:
         cut = cur_min - self.max_minutes
@@ -377,7 +466,12 @@ class LiveMultiSourceState:
         if not mins:
             return pd.DataFrame()
         grid = pd.RangeIndex(min(mins), up_to_min + 1, name="minute")
-        df = pd.DataFrame([dict(store.get(m, {})) for m in grid], index=grid, dtype=np.float32)
+        # Thread-safe shallow copy snapshot of each minute dict (prevents WS concurrent mutation races)
+        rows_snap = []
+        for m in grid:
+            r_raw = store.get(m)
+            rows_snap.append(dict(list(r_raw.items())) if r_raw else {})
+        df = pd.DataFrame(rows_snap, index=grid, dtype=np.float32)
         return df.ffill(limit=ffill_lim) if ffill_lim > 0 else df
 
     def mp_df(self, up_to_min: int) -> pd.DataFrame:
@@ -413,7 +507,11 @@ class LiveMultiSourceState:
         if not mins:
             return pd.DataFrame()
         grid = pd.RangeIndex(min(mins), up_to_min + 1, name="minute")
-        df = pd.DataFrame([dict(buf.get(m, {})) for m in grid], index=grid)
+        rows_snap = []
+        for m in grid:
+            r_raw = buf.get(m)
+            rows_snap.append(dict(list(r_raw.items())) if r_raw else {})
+        df = pd.DataFrame(rows_snap, index=grid)
         expected = [
             "idx_open", "idx_high", "idx_low", "idx_close",
             "fut_open", "fut_high", "fut_low", "fut_close", "fut_volume", "fut_quote_volume", "fut_count", "fut_taker_buy_volume", "fut_taker_buy_quote_volume",
@@ -745,6 +843,32 @@ def patch_long_horizon_macro_features(
         if M_row is not None and M_row.shape[1] > 9:
             M_row[0, 9] = np.float32(vr_1d_7d)
 
+    # 5. 7D (10080m) Demeaned Funding Window Modulator (`v8_mod_fund_carry_win`) from 30D `state.funding[sym]`!
+    # Matches features.py::attach_funding_rate (`fmin = calc_time // 60000`, `.shift(1)` => strictly `<= eval_min - 1`)!
+    fund_list = state.funding.get(sym) or []
+    if fund_list:
+        f_by_min: dict[int, float] = {}
+        for x in fund_list:
+            fm = int(x["calc_time"]) // 60000
+            if fm <= last_m:
+                f_by_min[fm] = float(x["last_funding_rate"])
+        if f_by_min:
+            f_mins = np.array(sorted(f_by_min.keys()), dtype=np.int64)
+            f_vals = np.array([f_by_min[m] for m in f_mins], dtype=np.float64)
+            m_grid = np.arange(last_m - 10079, last_m + 1, dtype=np.int64)
+            pos_idx = np.searchsorted(f_mins, m_grid, side="right") - 1
+            valid_f = pos_idx >= 0
+            if valid_f.sum() >= 480:
+                fr_series = f_vals[pos_idx[valid_f]]
+                fr_cur = float(fr_series[-1])
+                fr_dem = fr_cur - float(np.mean(fr_series))
+                mod_8h = float(eval_min % 480)
+                dist_8h = min(mod_8h, 480.0 - mod_8h)
+                fund_win = float(np.exp(-0.5 * (dist_8h / 15.0) ** 2))
+                fcw = float(np.clip(-fr_dem * 10000.0 * fund_win, -6.0, 6.0))
+                lin_updates["v8_mod_fund_carry_win"] = fcw
+                gbdt_updates["v8_mod_fund_carry_win"] = fcw
+
     last_idx_l = X_lin.index[-1]
     for col, val in lin_updates.items():
         if col in X_lin.columns and np.isfinite(val):
@@ -937,227 +1061,6 @@ async def refresh_metrics_and_depth(session: aiohttp.ClientSession, state: LiveM
     await asyncio.gather(*(one_sym(s) for s in SYMBOLS))
 
 
-async def _fetch_paginated_klines(
-    session: aiohttp.ClientSession,
-    url_base: str,
-    query_prefix: str,
-    total_bars: int,
-    max_per_req: int,
-    timeout_s: float = 10.0,
-) -> list:
-    out: list = []
-    end_ms: int | None = None
-    while len(out) < total_bars:
-        lim = min(max_per_req, total_bars - len(out))
-        u = f"{url_base}?{query_prefix}&interval=1m&limit={lim}"
-        if end_ms is not None:
-            u += f"&endTime={end_ms}"
-        batch = await rest_get(session, u, timeout_s)
-        if not batch:
-            break
-        out = batch + out
-        if len(batch) < lim:
-            break
-        end_ms = int(batch[0][0]) - 1
-    return out[-total_bars:]
-
-
-async def backfill_7d_macro_klines(
-    session: aiohttp.ClientSession,
-    state: LiveMultiSourceState,
-    idx_minutes: int = 10200,
-    flow_minutes: int = 4500,
-) -> dict[str, int]:
-    """
-    Paginated bootstrap backfill of 7-day (10,200m) index prices + 3-day (4,500m) futures/spot flows
-    so 2D (`idx_ret_2880`/`idx_z_2880`), 3D (`mac_comb_flow_3d`/`mac_vs_fvwap_3d_vn`/`mtf_ret3_1440`),
-    and 7D (`vol7d`/`sym_vol_ratio_1d_7d`) features are 100% populated from minute 1 without slowing eval_ms!
-    """
-    counts: dict[str, int] = {}
-
-    async def one_sym(sym: str):
-        idx_k, fut_k, spot_k = await asyncio.gather(
-            _fetch_paginated_klines(session, f"{FAPI_REST}/fapi/v1/indexPriceKlines", f"pair={sym}", idx_minutes, 1500),
-            _fetch_paginated_klines(session, f"{FAPI_REST}/fapi/v1/klines", f"symbol={sym}", flow_minutes, 1500),
-            _fetch_paginated_klines(session, f"{SPOT_REST}/api/v3/klines", f"symbol={sym}", flow_minutes, 1000),
-        )
-        mb = state.macro_bars[sym]
-        for r in idx_k:
-            mb[int(r[0]) // 60000]["idx_close"] = float(r[4])
-        for r in fut_k:
-            mb[int(r[0]) // 60000].update({
-                "fut_volume": float(r[5]),
-                "fut_quote_volume": float(r[7]),
-                "fut_taker_buy_quote_volume": float(r[10]),
-            })
-        for r in spot_k:
-            mb[int(r[0]) // 60000].update({
-                "spot_quote_volume": float(r[7]),
-                "spot_taker_buy_quote_volume": float(r[10]),
-            })
-        counts[sym] = len(mb)
-
-    await asyncio.gather(*(one_sym(s) for s in SYMBOLS))
-    return counts
-
-
-async def refresh_clock_and_funding(
-    session: aiohttp.ClientSession,
-    state: LiveMultiSourceState,
-    prev_offset: float = 0.0,
-) -> float:
-    """Refresh Binance server clock_offset and 8h fundingRate history (called at startup + every 20 min)."""
-    new_offset = prev_offset
-    try:
-        t0 = time.time()
-        st_js = await rest_get(session, f"{FAPI_REST}/fapi/v1/time", 5.0)
-        cand = 0.5 * (t0 + time.time()) - float(st_js["serverTime"]) / 1000.0
-        if abs(cand) < 60.0:
-            new_offset = cand
-    except Exception:
-        pass
-
-    async def one_fund(sym: str):
-        try:
-            fr = await rest_get(session, f"{FAPI_REST}/fapi/v1/fundingRate?symbol={sym}&limit=30", 8.0)
-            if isinstance(fr, list) and fr:
-                state.funding[sym] = [
-                    {"calc_time": int(x["fundingTime"]), "last_funding_rate": float(x["fundingRate"])}
-                    for x in fr
-                ]
-        except Exception:
-            pass
-
-    await asyncio.gather(*(one_fund(s) for s in SYMBOLS))
-    return new_offset
-
-
-def patch_long_horizon_macro_features(
-    state: LiveMultiSourceState,
-    sym: str,
-    eval_min: int,
-    X_lin: pd.DataFrame,
-    X_gbdt: pd.DataFrame,
-    M_row: np.ndarray,
-) -> None:
-    """
-    Compute exact 2D (2880m), 3D (4320m), and 7D (10080m) rolling features from the lightweight
-    10,200-minute `state.macro_bars[sym]` up to strictly finalized bar `eval_min - 1` (zero lookahead!)
-    in < 2ms, avoiding 6x DataFrame overhead on the main 1,650-row feature pipeline.
-    """
-    mb = state.macro_bars.get(sym)
-    if not mb:
-        return
-    last_m = eval_min - 1
-    first_m = last_m - 10090
-    if last_m not in mb:
-        return
-
-    n = last_m - first_m + 1
-    ic = np.full(n, np.nan, dtype=np.float64)
-    fv = np.full(n, np.nan, dtype=np.float64)
-    fqv = np.full(n, np.nan, dtype=np.float64)
-    ftb = np.full(n, np.nan, dtype=np.float64)
-    sqv = np.full(n, np.nan, dtype=np.float64)
-    stb = np.full(n, np.nan, dtype=np.float64)
-
-    for m, d in mb.items():
-        if first_m <= m <= last_m:
-            idx = m - first_m
-            if "idx_close" in d:
-                ic[idx] = d["idx_close"]
-            if "fut_volume" in d:
-                fv[idx] = d["fut_volume"]
-                fqv[idx] = d["fut_quote_volume"]
-                ftb[idx] = d["fut_taker_buy_quote_volume"]
-            if "spot_quote_volume" in d:
-                sqv[idx] = d["spot_quote_volume"]
-                stb[idx] = d["spot_taker_buy_quote_volume"]
-
-    if not np.isfinite(ic[-1]) or ic[-1] <= 0.0:
-        return
-
-    lp = np.log(np.maximum(ic, 1e-9))
-    r1 = np.diff(lp)  # length n - 1, aligned so r1[-1] = lp[-1] - lp[-2]
-
-    def _safe_std(arr: np.ndarray, min_p: int) -> float:
-        ok = arr[np.isfinite(arr)]
-        if len(ok) < min_p:
-            return np.nan
-        return float(np.std(ok, ddof=1))
-
-    v60 = _safe_std(r1[-60:], 20)
-    v1440 = _safe_std(r1[-1440:], 180)
-    v7d = _safe_std(r1[-10080:], 1440)
-    vol60 = max(v60, 1e-5) if np.isfinite(v60) else np.nan
-    vol1440 = max(v1440, 1e-5) if np.isfinite(v1440) else np.nan
-    vol7d = max(v7d, 1e-5) if np.isfinite(v7d) else np.nan
-
-    lin_updates: dict[str, float] = {}
-    gbdt_updates: dict[str, float] = {}
-
-    # 1. 2D (2880m): idx_ret_2880 & idx_z_2880
-    if n > 2880 and np.isfinite(lp[-2881]):
-        lin_updates["idx_ret_2880"] = float(lp[-1] - lp[-2881])
-    w2880 = ic[-2880:]
-    ok2880 = w2880[np.isfinite(w2880)]
-    if len(ok2880) >= 720:
-        lin_updates["idx_z_2880"] = float((ic[-1] - np.mean(ok2880)) / max(float(np.std(ok2880, ddof=1)), 1e-8))
-
-    # 2. 3D (4320m): mtf_ret3_1440_vn, mtf_signed_eff3_1440, sym_mtf_eff3_1440
-    if n > 4320 and np.isfinite(lp[-4321]) and np.isfinite(vol60):
-        ret_3d = float(lp[-1] - lp[-4321])
-        r3_vn = float(np.clip(ret_3d / (vol60 * np.sqrt(4320.0)), -8.0, 8.0))
-        lin_updates["mtf_ret3_1440_vn"] = r3_vn
-        gbdt_updates["mtf_ret3_1440_vn"] = r3_vn
-
-        ar_3d = np.abs(r1[-4320:])
-        ok_ar = ar_3d[np.isfinite(ar_3d)]
-        if len(ok_ar) >= 1440:
-            eff_3d = float(np.clip(abs(ret_3d) / max(float(np.sum(ok_ar)), 1e-8), 0.0, 1.0))
-            s_eff_3d = float(np.sign(ret_3d) * eff_3d)
-            lin_updates["mtf_signed_eff3_1440"] = s_eff_3d
-            gbdt_updates["mtf_signed_eff3_1440"] = s_eff_3d
-            gbdt_updates["sym_mtf_eff3_1440"] = eff_3d
-
-    # 3. 3D (4320m) Institutional Orderflow & VWAP: mac_comb_flow_3d, mac_vs_fvwap_3d_vn
-    fqv_3d = fqv[-4320:]
-    ftb_3d = ftb[-4320:]
-    fv_3d = fv[-4320:]
-    sqv_3d = sqv[-4320:]
-    stb_3d = stb[-4320:]
-    ok_f = np.isfinite(fqv_3d) & np.isfinite(ftb_3d) & np.isfinite(fv_3d)
-    ok_s = np.isfinite(sqv_3d) & np.isfinite(stb_3d)
-    if ok_f.sum() >= 1080 and ok_s.sum() >= 1080:
-        f_fl = float(np.sum(2.0 * ftb_3d[ok_f] - fqv_3d[ok_f]) / max(float(np.sum(fqv_3d[ok_f])), 1e-9))
-        s_fl = float(np.sum(2.0 * stb_3d[ok_s] - sqv_3d[ok_s]) / max(float(np.sum(sqv_3d[ok_s])), 1e-9))
-        comb_3d = 0.5 * (f_fl + s_fl)
-        lin_updates["mac_comb_flow_3d"] = comb_3d
-        gbdt_updates["mac_comb_flow_3d"] = comb_3d
-    if ok_f.sum() >= 1080 and np.isfinite(vol1440):
-        vw_3d = float(np.sum(fqv_3d[ok_f]) / max(float(np.sum(fv_3d[ok_f])), 1e-9))
-        if vw_3d > 0.0:
-            vs_vw = float(np.clip(np.log(max(ic[-1], 1e-9) / max(vw_3d, 1e-9)) / (vol1440 * np.sqrt(4320.0)), -8.0, 8.0))
-            lin_updates["mac_vs_fvwap_3d_vn"] = vs_vw
-            gbdt_updates["mac_vs_fvwap_3d_vn"] = vs_vw
-
-    # 4. 7D (10080m) Volatility Ratio: sym_vol_ratio_1d_7d + ForwardMagnitudeModel col #9
-    if np.isfinite(vol1440) and np.isfinite(vol7d):
-        vr_1d_7d = float(np.clip(vol1440 / vol7d, 0.25, 4.0))
-        gbdt_updates["sym_vol_ratio_1d_7d"] = vr_1d_7d
-        if M_row is not None and M_row.shape[1] > 9:
-            M_row[0, 9] = np.float32(vr_1d_7d)
-
-    last_idx_l = X_lin.index[-1]
-    for col, val in lin_updates.items():
-        if col in X_lin.columns and np.isfinite(val):
-            X_lin.at[last_idx_l, col] = np.float32(val)
-    last_idx_g = X_gbdt.index[-1]
-    for col, val in gbdt_updates.items():
-        if col in X_gbdt.columns and np.isfinite(val):
-            X_gbdt.at[last_idx_g, col] = np.float32(val)
-
-
 async def binance_ws_market_loop(session: aiohttp.ClientSession, state: LiveMultiSourceState) -> None:
     streams = [f"{s.lower()}@{ch}" for s in SYMBOLS for ch in ("markPrice@1s", "aggTrade")]
     ws_url = FAPI_WS_MARKET + "/".join(streams)
@@ -1215,6 +1118,40 @@ async def binance_ws_depth_loop(session: aiohttp.ClientSession, state: LiveMulti
             delay = min(30, 1 << min(5, attempt))
             attempt += 1
             print(f"[{utc_str(time.time())}] [V7] /public/stream err: {e} (retry {delay}s)", flush=True)
+            await asyncio.sleep(delay)
+
+
+async def binance_ws_spot_1s_loop(session: aiohttp.ClientSession, state: LiveMultiSourceState) -> None:
+    """In-process Binance Spot `@kline_1s` WS accumulator eliminating 1-minute `s1_*` lag at Phase B."""
+    if state.s1_ws is None or not SPOT_1S_STREAM_SPECS:
+        return
+    streams = [f"{s.lower()}@kline_1s" for s in SPOT_1S_STREAM_SPECS]
+    ws_url = SPOT_WS_COMBINED + "/".join(streams)
+    attempt = 0
+    while True:
+        try:
+            async with session.ws_connect(ws_url, heartbeat=25.0, timeout=15.0) as ws:
+                attempt = 0
+                print(f"[{utc_str(time.time())}] [V8.3] Binance Spot @kline_1s WS connected ({len(streams)} pairs)", flush=True)
+                async for msg in ws:
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        payload = json.loads(msg.data)
+                        data = payload.get("data", payload)
+                        if data.get("e") == "kline" and "k" in data:
+                            sym = str(data.get("s", "")).upper()
+                            fin_m = state.s1_ws.on_kline_1s(sym, data["k"])
+                            if fin_m is not None:
+                                fin_vals = state.s1_ws.finalized.get(fin_m)
+                                if fin_vals:
+                                    state.s1_rows[fin_m].update(fin_vals)
+                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                        break
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            delay = min(30, 1 << min(5, attempt))
+            attempt += 1
+            print(f"[{utc_str(time.time())}] [V8.3] Spot @kline_1s WS err: {e} (retry {delay}s)", flush=True)
             await asyncio.sleep(delay)
 
 
@@ -1470,7 +1407,7 @@ async def backfill_24h_metrics_and_mp(
     )
 
 
-def prepare_v8_phase_a_sync(state: LiveMultiSourceState, target_min: int) -> dict[str, Any] | None:
+def prepare_v8_phase_a_sync(state: LiveMultiSourceState, target_min: int, use_v83: bool = False) -> dict[str, Any] | None:
     """
     V8 Phase A (off-critical-path at `:53s`):
     Pre-builds full 1,650-row V8 feature tables + 7D macro patch + scalar `pre_ctx` baselines for `target_min`.
@@ -1511,20 +1448,30 @@ def prepare_v8_phase_a_sync(state: LiveMultiSourceState, target_min: int) -> dic
         df_s1 = state.s1_df(target_min)
         df_v8 = state.v8_df(target_min)
 
-        Xb_l, mb, _, _ = build_v8_linear_features("BTCUSDT", df_b, df_e, state.funding_df("BTCUSDT"), df_mp, df_ext, df_s1, df_v8)
-        Xe_l, me, _, _ = build_v8_linear_features("ETHUSDT", df_e, df_b, state.funding_df("ETHUSDT"), df_mp, df_ext, df_s1, df_v8)
-        Xb_g = build_v8_gbdt_features("BTCUSDT", df_b, df_e, state.funding_df("BTCUSDT"), df_mp, df_ext, df_s1, df_v8)
-        Xe_g = build_v8_gbdt_features("ETHUSDT", df_e, df_b, state.funding_df("ETHUSDT"), df_mp, df_ext, df_s1, df_v8)
-        Mb_row = build_v8_forward_magnitude_features("BTCUSDT", df_b, mb["sig10"], df_v8)[-1:, :].copy()
-        Me_row = build_v8_forward_magnitude_features("ETHUSDT", df_e, me["sig10"], df_v8)[-1:, :].copy()
+        if use_v83 and HAS_V83:
+            Xb_l, mb, _, _ = build_v83_linear_features("BTCUSDT", df_b, df_e, state.funding_df("BTCUSDT"), df_mp, df_ext, df_s1, df_v8)
+            Xe_l, me, _, _ = build_v83_linear_features("ETHUSDT", df_e, df_b, state.funding_df("ETHUSDT"), df_mp, df_ext, df_s1, df_v8)
+            Xb_g = build_v83_gbdt_features("BTCUSDT", df_b, df_e, state.funding_df("BTCUSDT"), df_mp, df_ext, df_s1, df_v8)
+            Xe_g = build_v83_gbdt_features("ETHUSDT", df_e, df_b, state.funding_df("ETHUSDT"), df_mp, df_ext, df_s1, df_v8)
+            Mb_row = build_v83_forward_magnitude_features("BTCUSDT", df_b, mb["sig10"], df_v8)[-1:, :].copy()
+            Me_row = build_v83_forward_magnitude_features("ETHUSDT", df_e, me["sig10"], df_v8)[-1:, :].copy()
+        else:
+            Xb_l, mb, _, _ = build_v8_linear_features("BTCUSDT", df_b, df_e, state.funding_df("BTCUSDT"), df_mp, df_ext, df_s1, df_v8)
+            Xe_l, me, _, _ = build_v8_linear_features("ETHUSDT", df_e, df_b, state.funding_df("ETHUSDT"), df_mp, df_ext, df_s1, df_v8)
+            Xb_g = build_v8_gbdt_features("BTCUSDT", df_b, df_e, state.funding_df("BTCUSDT"), df_mp, df_ext, df_s1, df_v8)
+            Xe_g = build_v8_gbdt_features("ETHUSDT", df_e, df_b, state.funding_df("ETHUSDT"), df_mp, df_ext, df_s1, df_v8)
+            Mb_row = build_v8_forward_magnitude_features("BTCUSDT", df_b, mb["sig10"], df_v8)[-1:, :].copy()
+            Me_row = build_v8_forward_magnitude_features("ETHUSDT", df_e, me["sig10"], df_v8)[-1:, :].copy()
         patch_long_horizon_macro_features(state, "BTCUSDT", target_min, Xb_l, Xb_g, Mb_row)
         patch_long_horizon_macro_features(state, "ETHUSDT", target_min, Xe_l, Xe_g, Me_row)
 
-        ctx_b = extract_phase_a_context("BTCUSDT", df_b, df_e, float(mb["sig10"].iloc[-1]), float(me["sig10"].iloc[-1]), df_mp, df_ext, df_s1, df_v8)
-        ctx_e = extract_phase_a_context("ETHUSDT", df_e, df_b, float(me["sig10"].iloc[-1]), float(mb["sig10"].iloc[-1]), df_mp, df_ext, df_s1, df_v8)
+        ctx_fn = extract_phase_a_context_v83 if HAS_V83 else extract_phase_a_context
+        ctx_b = ctx_fn("BTCUSDT", df_b, df_e, float(mb["sig10"].iloc[-1]), float(me["sig10"].iloc[-1]), df_mp, df_ext, df_s1, df_v8)
+        ctx_e = ctx_fn("ETHUSDT", df_e, df_b, float(me["sig10"].iloc[-1]), float(mb["sig10"].iloc[-1]), df_mp, df_ext, df_s1, df_v8)
 
         return {
             "target_min": target_min,
+            "use_v83": bool(use_v83 and HAS_V83),
             "lin_map": {c: i for i, c in enumerate(Xb_l.columns)},
             "gbdt_map": {c: i for i, c in enumerate(Xb_g.columns)},
             "xbl": Xb_l.iloc[-1].values.astype(np.float32).copy(),
@@ -1543,6 +1490,8 @@ def prepare_v8_phase_a_sync(state: LiveMultiSourceState, target_min: int) -> dic
             "iv_rv_e": float(Xe_g["sym_v8_iv_rv_ratio"].iloc[-1]) if "sym_v8_iv_rv_ratio" in Xe_g.columns else 0.0,
             "log_sig_b": float(Xb_g["sym_log_sig10"].iloc[-1]) if "sym_log_sig10" in Xb_g.columns else -6.0,
             "log_sig_e": float(Xe_g["sym_log_sig10"].iloc[-1]) if "sym_log_sig10" in Xe_g.columns else -6.0,
+            "clv_disp_b": float(Xb_g["sym_v83_clv8_disp"].iloc[-1]) if "sym_v83_clv8_disp" in Xb_g.columns else 0.0,
+            "clv_disp_e": float(Xe_g["sym_v83_clv8_disp"].iloc[-1]) if "sym_v83_clv8_disp" in Xe_g.columns else 0.0,
         }
     finally:
         for sym, k in added_sym_keys:
@@ -1612,82 +1561,142 @@ def execute_v8_phase_b_sync(
     meta_mode: str = "meta_blend_epi_s15",
     meta_blend_alpha: float = 0.50,
     patch_live_fut_s1: bool = True,
+    ws_prev_closes: dict[str, dict[str, float]] | None = None,
+    s1_final: dict[str, float] | None = None,
 ) -> tuple[list[dict[str, Any]], float]:
-    """V8.2 Phase B critical path (<0.1s!): exact `:00` tick + L2 prem_open + fut_prev/s1_c59 patch + 8-family inference."""
+    """Phase B critical path (<0.08s!): `:00` tick + official L2 prem_open + `:59.999s` fut/idx/s1 patch + inference."""
     t0 = time.perf_counter()
     xbl, xel = pa["xbl"].copy(), pa["xel"].copy()
     xbg, xeg = pa["xbg"].copy(), pa["xeg"].copy()
     ctx_b, ctx_e = dict(pa["ctx_b"]), dict(pa["ctx_e"])
 
+    spot_live: dict[str, float] = {}
+    bs_live: dict[str, float] = {}
     for a, ctx_own, ctx_oth in (("btc", ctx_b, ctx_e), ("eth", ctx_e, ctx_b)):
         v_bin = live_mids.get(f"{a}_bin", np.nan)
         if np.isfinite(v_bin) and v_bin > 0.0:
-            ctx_own["spot_prev"] = float(v_bin)
-            ctx_oth["o_spot_prev"] = float(v_bin)
+            spot_live[a] = float(v_bin)
+            if not HAS_V83:
+                ctx_own["spot_prev"] = float(v_bin)
+                ctx_oth["o_spot_prev"] = float(v_bin)
             if patch_live_fut_s1:
                 ctx_own["s1_c59"] = float(v_bin)
-        # Preserve genuine t-1 fut_prev (do NOT overwrite with current l2_impact_mid, which would zero out impact_1s_push_snr!)
-        for k in ("cb", "okx", "kc", "bg", "byb_spot", "byb_perp", "okx_swap"):
+        v_bs = live_mids.get(f"{a}_bs", np.nan)
+        if np.isfinite(v_bs) and v_bs > 0.0:
+            bs_live[a] = float(v_bs)
+        for k in ("cb", "okx", "kc", "bg", "bs", "byb_spot", "byb_perp", "okx_swap"):
             v_live = live_mids.get(f"{a}_{k}", np.nan)
             if np.isfinite(v_live) and v_live > 0.0:
                 ctx_own[f"px_own_{k}"] = float(v_live)
                 ctx_oth[f"px_oth_{k}"] = float(v_live)
 
-    patch_phase_b_exact(
-        xbl, xbg, pa["lin_map"], pa["gbdt_map"],
-        idx_open=idx_b, prem_open=prem_b, mark_open=mark_b,
-        o_idx_open=idx_e, o_prem_open=prem_e, o_mark_open=mark_e, ctx=ctx_b,
-    )
-    patch_phase_b_exact(
-        xel, xeg, pa["lin_map"], pa["gbdt_map"],
-        idx_open=idx_e, prem_open=prem_e, mark_open=mark_e,
-        o_idx_open=idx_b, o_prem_open=prem_b, o_mark_open=mark_b, ctx=ctx_e,
-    )
+    prev_b = (ws_prev_closes or {}).get("BTCUSDT") or {}
+    prev_e = (ws_prev_closes or {}).get("ETHUSDT") or {}
+    if HAS_V83:
+        patch_phase_b_v83_exact(
+            xbl, xbg, pa["lin_map"], pa["gbdt_map"],
+            idx_open=idx_b, prem_open=prem_b, mark_open=mark_b,
+            o_idx_open=idx_e, o_prem_open=prem_e, o_mark_open=mark_e, ctx=ctx_b,
+            s1_final=s1_final if patch_live_fut_s1 else None,
+            fut_prev_live=prev_b.get("fut_close") if patch_live_fut_s1 else None,
+            idx_prev_live=prev_b.get("idx_close") if patch_live_fut_s1 else None,
+            prem_prev_live=prev_b.get("prem_close") if patch_live_fut_s1 else None,
+            spot_prev_live=spot_live.get("btc") if patch_live_fut_s1 else None,
+            o_spot_prev_live=spot_live.get("eth") if patch_live_fut_s1 else None,
+            o_idx_prev_live=prev_e.get("idx_close") if patch_live_fut_s1 else None,
+            o_prem_prev_live=prev_e.get("prem_close") if patch_live_fut_s1 else None,
+            bs_own_live=bs_live.get("btc") if patch_live_fut_s1 else None,
+            bs_oth_live=bs_live.get("eth") if patch_live_fut_s1 else None,
+        )
+        patch_phase_b_v83_exact(
+            xel, xeg, pa["lin_map"], pa["gbdt_map"],
+            idx_open=idx_e, prem_open=prem_e, mark_open=mark_e,
+            o_idx_open=idx_b, o_prem_open=prem_b, o_mark_open=mark_b, ctx=ctx_e,
+            s1_final=s1_final if patch_live_fut_s1 else None,
+            fut_prev_live=prev_e.get("fut_close") if patch_live_fut_s1 else None,
+            idx_prev_live=prev_e.get("idx_close") if patch_live_fut_s1 else None,
+            prem_prev_live=prev_e.get("prem_close") if patch_live_fut_s1 else None,
+            spot_prev_live=spot_live.get("eth") if patch_live_fut_s1 else None,
+            o_spot_prev_live=spot_live.get("btc") if patch_live_fut_s1 else None,
+            o_idx_prev_live=prev_b.get("idx_close") if patch_live_fut_s1 else None,
+            o_prem_prev_live=prev_b.get("prem_close") if patch_live_fut_s1 else None,
+            bs_own_live=bs_live.get("eth") if patch_live_fut_s1 else None,
+            bs_oth_live=bs_live.get("btc") if patch_live_fut_s1 else None,
+        )
+    else:
+        patch_phase_b_exact(
+            xbl, xbg, pa["lin_map"], pa["gbdt_map"],
+            idx_open=idx_b, prem_open=prem_b, mark_open=mark_b,
+            o_idx_open=idx_e, o_prem_open=prem_e, o_mark_open=mark_e, ctx=ctx_b,
+        )
+        patch_phase_b_exact(
+            xel, xeg, pa["lin_map"], pa["gbdt_map"],
+            idx_open=idx_e, prem_open=prem_e, mark_open=mark_e,
+            o_idx_open=idx_b, o_prem_open=prem_b, o_mark_open=mark_b, ctx=ctx_e,
+        )
 
+    pred_pair_fn = fast_predict_head_logits_pair_v83 if HAS_V83 else fast_predict_head_logits_pair
     z_lin_d, z_nl_d, z_dual_d, std_heads_d = {}, {}, {}, {}
     for h, mdl in v8_models.items():
         li = [pa["lin_map"][c] for c in mdl.lin_feature_names]
         gi = [pa["gbdt_map"][c] for c in mdl.gbdt_feature_names]
-        hb, he = fast_predict_head_logits_pair(mdl, xbl[li][None, :], xel[li][None, :], xbg[gi][None, :], xeg[gi][None, :])
-        zlb, znb, zdb, shb = mdl.combine_components(hb)
-        zle, zne, zde, she = mdl.combine_components(he)
+        hb, he = pred_pair_fn(mdl, xbl[li][None, :], xel[li][None, :], xbg[gi][None, :], xeg[gi][None, :])
+        is_v83_mdl = getattr(mdl, "MODEL_VERSION", "") == "V8.3"
+        if is_v83_mdl:
+            zlb, znb, zdb, shb = mdl.combine_components(hb, symbol="BTCUSDT")
+            zle, zne, zde, she = mdl.combine_components(he, symbol="ETHUSDT")
+        else:
+            zlb, znb, zdb, shb = mdl.combine_components(hb)
+            zle, zne, zde, she = mdl.combine_components(he)
         z_lin_d[h] = {"BTCUSDT": float(zlb[0]), "ETHUSDT": float(zle[0])}
         z_nl_d[h] = {"BTCUSDT": float(znb[0]), "ETHUSDT": float(zne[0])}
         z_dual_d[h] = {"BTCUSDT": float(zdb[0]), "ETHUSDT": float(zde[0])}
         std_heads_d[h] = {"BTCUSDT": shb, "ETHUSDT": she}
 
-    z_dual_n = {
-        h: {sym: z_dual_d[h][sym] / max(getattr(v8_models[h], "z_dual_std", 1.0), 1e-6) for sym in ("BTCUSDT", "ETHUSDT")}
-        for h in v8_models
-    }
+    z_dual_n = {}
+    for h, mdl in v8_models.items():
+        z_dual_n[h] = {}
+        for sym in ("BTCUSDT", "ETHUSDT"):
+            sd_sym = getattr(mdl, "z_dual_std_by_sym", {}).get(sym, getattr(mdl, "z_dual_std", 1.0))
+            z_dual_n[h][sym] = z_dual_d[h][sym] / max(float(sd_sym), 1e-6)
 
     signals = []
     for h in sorted(v8_models.keys()):
         if h not in allowed_horizons:
             continue
         mdl = v8_models[h]
+        is_v83_mdl = getattr(mdl, "MODEL_VERSION", "") == "V8.3"
         old_mode = getattr(mdl, "meta_mode", "meta_pure_epi")
         old_alpha = float(getattr(mdl, "meta_blend_alpha", 0.50))
         try:
-            if meta_mode:
+            if (not is_v83_mdl) and meta_mode:
                 mdl.meta_mode = str(meta_mode)
-            mdl.meta_blend_alpha = float(meta_blend_alpha)
+                mdl.meta_blend_alpha = float(meta_blend_alpha)
             v_alpha = float(getattr(mdl, "vol_mod_alpha", 0.0))
             mag_m = getattr(mdl, "mag_model", None)
             for sym in ("BTCUSDT", "ETHUSDT"):
                 osym = "ETHUSDT" if sym == "BTCUSDT" else "BTCUSDT"
                 zf = z_dual_d[h][sym]
-                if h == 10 and 30 in z_dual_d:
-                    zf += 0.14 * z_dual_d[30][sym] + (0.05 * z_dual_d[60][sym] if 60 in z_dual_d else 0.0)
-                elif h == 30 and 10 in z_dual_d:
-                    zf += 0.15 * z_dual_d[10][sym] + (0.08 * z_dual_d[60][sym] if 60 in z_dual_d else 0.0)
-                elif h == 60 and 30 in z_dual_d:
-                    zf += 0.15 * z_dual_d[30][sym]
-
-                epi_m_arr, epi_gap_arr = mdl.epistemic_multiplier(
-                    np.array([z_lin_d[h][sym]], dtype=np.float64),
-                    np.array([z_nl_d[h][sym]], dtype=np.float64),
-                )
+                if is_v83_mdl:
+                    other_h = 30 if h == 10 else 10
+                    if other_h in z_dual_d:
+                        zf += float(getattr(mdl, "xh_cross_weight", 0.14)) * z_dual_d[other_h][sym]
+                    epi_m_arr, epi_gap_arr = mdl.epistemic_multiplier(
+                        np.array([z_lin_d[h][sym]], dtype=np.float64),
+                        np.array([z_nl_d[h][sym]], dtype=np.float64),
+                        symbol=sym,
+                    )
+                else:
+                    if h == 10 and 30 in z_dual_d:
+                        zf += 0.14 * z_dual_d[30][sym] + (0.05 * z_dual_d[60][sym] if 60 in z_dual_d else 0.0)
+                    elif h == 30 and 10 in z_dual_d:
+                        zf += 0.15 * z_dual_d[10][sym] + (0.08 * z_dual_d[60][sym] if 60 in z_dual_d else 0.0)
+                    elif h == 60 and 30 in z_dual_d:
+                        zf += 0.15 * z_dual_d[30][sym]
+                    epi_m_arr, epi_gap_arr = mdl.epistemic_multiplier(
+                        np.array([z_lin_d[h][sym]], dtype=np.float64),
+                        np.array([z_nl_d[h][sym]], dtype=np.float64),
+                    )
                 epi_m, epi_gap = float(epi_m_arr[0]), float(epi_gap_arr[0])
                 vm = 1.0
                 if mag_m is not None and v_alpha != 0.0:
@@ -1696,15 +1705,30 @@ def execute_v8_phase_b_sync(
                     vm = float(mag_m.vol_multiplier(mr, sr, sym, alpha=v_alpha)[0])
 
                 zf_mod = zf * epi_m * vm
-                prob_up = mdl.predict_calibrated_prob(
-                    zf_mod, epi_gap, std_heads_d[h][sym],
-                    xh_10_n=z_dual_n.get(10, {}).get(sym, 0.0),
-                    xh_30_n=z_dual_n.get(30, {}).get(sym, 0.0),
-                    xasset_n=z_dual_n[h][osym],
-                    spoof=pa["spoof_b"] if sym == "BTCUSDT" else pa["spoof_e"],
-                    iv_rv=pa["iv_rv_b"] if sym == "BTCUSDT" else pa["iv_rv_e"],
-                    log_sig=pa["log_sig_b"] if sym == "BTCUSDT" else pa["log_sig_e"],
-                )
+                if is_v83_mdl:
+                    other_h = 30 if h == 10 else 10
+                    prob_up = mdl.predict_calibrated_prob(
+                        zf_mod, epi_gap, std_heads_d[h][sym],
+                        symbol=sym,
+                        xh_10_n=z_dual_n.get(10, {}).get(sym, 0.0),
+                        xh_30_n=z_dual_n.get(30, {}).get(sym, 0.0),
+                        xh_other_n=z_dual_n.get(other_h, {}).get(sym, 0.0),
+                        xasset_n=z_dual_n[h][osym],
+                        spoof=pa["spoof_b"] if sym == "BTCUSDT" else pa["spoof_e"],
+                        iv_rv=pa["iv_rv_b"] if sym == "BTCUSDT" else pa["iv_rv_e"],
+                        log_sig=pa["log_sig_b"] if sym == "BTCUSDT" else pa["log_sig_e"],
+                        clv_disp=pa.get("clv_disp_b", 0.0) if sym == "BTCUSDT" else pa.get("clv_disp_e", 0.0),
+                    )
+                else:
+                    prob_up = mdl.predict_calibrated_prob(
+                        zf_mod, epi_gap, std_heads_d[h][sym],
+                        xh_10_n=z_dual_n.get(10, {}).get(sym, 0.0),
+                        xh_30_n=z_dual_n.get(30, {}).get(sym, 0.0),
+                        xasset_n=z_dual_n[h][osym],
+                        spoof=pa["spoof_b"] if sym == "BTCUSDT" else pa["spoof_e"],
+                        iv_rv=pa["iv_rv_b"] if sym == "BTCUSDT" else pa["iv_rv_e"],
+                        log_sig=pa["log_sig_b"] if sym == "BTCUSDT" else pa["log_sig_e"],
+                    )
                 conf = max(prob_up, 1.0 - prob_up)
                 signals.append({
                     "symbol": sym,
@@ -1729,28 +1753,40 @@ def execute_v8_phase_b_sync(
 async def run_v7_engine() -> None:
     sys.setswitchinterval(0.002)
     cfg = load_cfg()
-    allowed_h = [int(x) for x in (cfg.get("v7_horizons") or [10, 30])]
+    allowed_h = _resolve_v7_horizons(cfg, default=(10,))
 
-    # Auto-detect V8 8-Family Challenger bundles; fall back seamlessly to V7.1 if absent
+    # Auto-detect V8.3 -> V8 8-Family Challenger bundles; fall back seamlessly to V7.1 if absent
+    v83_hs = [h for h in (10, 30) if (MODEL_DIR / f"live_v83_{h}m.pkl").exists()]
     v8_hs = [h for h in (10, 30, 60) if (MODEL_DIR / f"live_v8_{h}m.pkl").exists()]
+    use_v83 = bool(HAS_V83 and len(v83_hs) == 2)
     use_v8 = bool(HAS_V8 and len(v8_hs) == 3)
-    if use_v8:
-        v8_models = {h: V8SuperEnsemble.load(MODEL_DIR / f"live_v8_{h}m") for h in v8_hs}
+    if use_v83 or use_v8:
         meta_mode = str(cfg.get("v8_meta_mode", "meta_blend_epi_s15"))
         meta_alpha = float(cfg.get("v8_meta_blend_alpha", 0.50))
         live_fix = bool(cfg.get("v8_live_prem_parity_fix", True))
-        adapt_path = ADAPT_PATH_V82 if meta_mode == "meta_blend_epi_s15" else ADAPT_PATH_V8
+        if use_v83:
+            v8_models = {h: V83SuperEnsemble.load(MODEL_DIR / f"live_v83_{h}m") for h in v83_hs}
+            eng_ver = "V8.3"
+            loaded_hs = v83_hs
+            adapt_path = ADAPT_PATH_V83
+            meta_desc = "meta_v83_monolgbm_hybrid"
+        else:
+            v8_models = {h: V8SuperEnsemble.load(MODEL_DIR / f"live_v8_{h}m") for h in v8_hs}
+            eng_ver = "V8.2"
+            loaded_hs = v8_hs
+            adapt_path = ADAPT_PATH_V82 if meta_mode == "meta_blend_epi_s15" else ADAPT_PATH_V8
+            meta_desc = f"{meta_mode} a={meta_alpha:.2f}"
         adapt = CausalAdaptiveThreshold(
-            target_daily=int(cfg.get("v7_adaptive_daily", 70)),
-            n_streams=2 * len(allowed_h),
-            fallback_threshold=float(cfg.get("v7_threshold", 0.585)),
+            target_daily=int(cfg.get("v7_adaptive_daily", 35)),
+            n_streams=2 * max(1, len(allowed_h)),
+            fallback_threshold=float(cfg.get("v7_threshold", 0.590)),
             persist_path=adapt_path,
-            min_threshold=float(cfg.get("v7_min_threshold", 0.585)),
+            min_threshold=float(cfg.get("v7_min_threshold", 0.590)),
             window_hours=int(cfg.get("v7_adaptive_window_hours", 48)),
         )
         print(
-            f"=== LimeEvent Hub Shared V8.2 8-Family Two-Phase (<0.2s) Zero-Delay Engine ===\n"
-            f"  Loaded Models : V8 {v8_hs}m (emit={allowed_h}m, meta={meta_mode} a={meta_alpha:.2f}, livePremFix={live_fix})\n"
+            f"=== LimeEvent Hub Shared {eng_ver} 8-Family Two-Phase (<0.2s) Zero-Delay Engine ===\n"
+            f"  Loaded Models : {eng_ver} {loaded_hs}m (emit={allowed_h}m, meta={meta_desc}, livePremFix={live_fix})\n"
             f"  Adaptive Buf  : {len(adapt.buf)} rows ({adapt.window_hours}h, {adapt_path.name}) | target={adapt.target_daily}/d | cur_thr={adapt.current_threshold()*100:.2f}% (floor={adapt.min_threshold*100:.2f}%)\n"
             f"  Veto / Caps   : shadow_veto={float(cfg.get('v7_shadow_veto_thr', -0.15)):+.2f} | 30m<={int(cfg.get('v7_max_slots_30m', 1))}, resv1s={int(cfg.get('v7_reserve_slots_for_1s', 2))}, xh_cd={int(cfg.get('v7_cross_horizon_cooldown_sec', 600))}s\n"
             f"  Gateway URL   : {GATEWAY_URL}\n",
@@ -1820,6 +1856,7 @@ async def run_v7_engine() -> None:
         bg_tasks = [
             asyncio.create_task(binance_ws_market_loop(session, state)),
             asyncio.create_task(binance_ws_depth_loop(session, state)),
+            asyncio.create_task(binance_ws_spot_1s_loop(session, state)),
         ]
 
         await post_status({
@@ -1839,11 +1876,12 @@ async def run_v7_engine() -> None:
                     state.last_eval_min = cur_min
                     t_start = time.perf_counter()
                     cfg = load_cfg()
-                    allowed_h = [10, 30, 60]
+                    allowed_h = _resolve_v7_horizons(cfg, default=(10,))
                     v7_global_on = bool(cfg.get("v7_engine_enabled", True))
-                    adapt.target_daily = int(cfg.get("v7_adaptive_daily", 100))
-                    adapt.fallback_threshold = float(cfg.get("v7_threshold", 0.598))
+                    adapt.target_daily = int(cfg.get("v7_adaptive_daily", 35))
+                    adapt.fallback_threshold = float(cfg.get("v7_threshold", 0.590))
                     adapt.min_threshold = float(cfg.get("v7_min_threshold", 0.590))
+                    adapt.set_n_streams(2 * max(1, len(allowed_h)))
 
                     # Refresh fundingRate & Binance server clock_offset every 20 minutes to prevent long-run drift
                     if (time.time() - last_meta_refresh_ts) >= 1200.0:
@@ -1913,6 +1951,7 @@ async def run_v7_engine() -> None:
                             "horizon_m": sg["horizon"],
                             "score": round(float(sg["confidence"]), 5),
                             "idx_price": float(sg["entry_price"]),
+                            "signal_ts": eval_epoch,
                         }
                         try:
                             async with session.post(f"{GATEWAY_URL}/internal/signal", json=payload, timeout=aiohttp.ClientTimeout(total=12.0)) as r:
@@ -1931,7 +1970,7 @@ async def run_v7_engine() -> None:
                             append_v7_audit(eval_epoch, sg, th_now, "ERROR", eval_ms_pre, str(e))
                             print(f"[{utc_str(time.time())}] [V7 FANOUT ERR] {e}", flush=True)
 
-                    if sigs:
+                    if sigs and should_observe_adaptive(eval_epoch, cfg):
                         adapt.observe([sg["confidence"] for sg in sigs])
                     save_dep_cache(state, cur_min)
                     eval_ms = (time.perf_counter() - t_start) * 1000.0
@@ -2026,11 +2065,13 @@ async def _run_v8_two_phase_loop(
                             v8_r[f"{k}_{a}_high"] = max(float(v8_r.get(f"{k}_{a}_high", px_f)), px_f)
                             v8_r[f"{k}_{a}_low"] = min(float(v8_r.get(f"{k}_{a}_low", px_f)), px_f)
 
-        await post_status({"ready": False, "stage": "bootstrapping", "engine_version": "V8.2", "horizons": allowed_h})
+        eng_ver = "V8.3" if any(getattr(m, "MODEL_VERSION", "") == "V8.3" for m in v8_models.values()) else "V8.2"
+        await post_status({"ready": False, "stage": "bootstrapping", "engine_version": eng_ver, "horizons": allowed_h})
 
         bg_tasks = [
             asyncio.create_task(binance_ws_market_loop(session, state)),
             asyncio.create_task(binance_ws_depth_loop(session, state)),
+            asyncio.create_task(binance_ws_spot_1s_loop(session, state)),
         ]
 
         clock_offset = await refresh_clock_and_funding(session, state, prev_offset=0.0)
@@ -2062,7 +2103,7 @@ async def _run_v8_two_phase_loop(
         await post_status({
             "ready": True,
             "stage": "running",
-            "engine_version": "V8.2",
+            "engine_version": eng_ver,
             "horizons": allowed_h,
             "threshold_pct": round(adapt.current_threshold() * 100.0, 2),
             "adaptive_rows": len(adapt.buf),
@@ -2081,16 +2122,20 @@ async def _run_v8_two_phase_loop(
             infer_ms: float,
             shadow: dict[str, dict[str, Any]],
             tag: str = "PHASE_B",
+            cur_allowed_h: list[int] | None = None,
         ) -> None:
             nonlocal eval_count, veto_count
             eval_count += 1
             cfg = load_cfg()
+            eff_allowed_h = cur_allowed_h if cur_allowed_h is not None else _resolve_v7_horizons(cfg, default=(10,))
             v7_global_on = bool(cfg.get("v7_engine_enabled", True))
-            adapt.target_daily = int(cfg.get("v7_adaptive_daily", 70))
-            adapt.fallback_threshold = float(cfg.get("v7_threshold", 0.585))
-            adapt.min_threshold = float(cfg.get("v7_min_threshold", 0.585))
+            adapt.target_daily = int(cfg.get("v7_adaptive_daily", 35))
+            adapt.fallback_threshold = float(cfg.get("v7_threshold", 0.590))
+            adapt.min_threshold = float(cfg.get("v7_min_threshold", 0.590))
             adapt.set_window_hours(int(cfg.get("v7_adaptive_window_hours", 48)))
+            adapt.set_n_streams(2 * max(1, len(eff_allowed_h)))
             veto_thr = float(cfg.get("v7_shadow_veto_thr", -0.15))
+            min_live_v8 = int(cfg.get("min_const_live") or 5)
 
             th_now = adapt.current_threshold()
             eval_epoch = float(eval_min * 60)
@@ -2107,14 +2152,15 @@ async def _run_v8_two_phase_loop(
                     append_v7_audit(eval_epoch, sg, th_now, "ENGINE_PAUSED", infer_ms, "v7_engine_enabled=false")
                     continue
 
-                # Dual-Engine Live 1s V2 Shadow Conflict Veto
+                # Dual-Engine Live 1s V2 Shadow Conflict Veto & Fresh Constituent Lead Telemetry
                 a_k = "eth" if sg["symbol"].startswith("ETH") else "btc"
                 sh = shadow.get(a_k) or {}
                 sh_ts = int(sh.get("ts") or 0)
                 sh_n = int(sh.get("n_live") or 0)
                 sh_sc = float(sh.get("score") or 0.0)
+                sh_fresh = (sh_ts > 0 and (now_sec - sh_ts) <= 5 and sh_n >= min_live_v8)
                 sgn = 1.0 if sg["direction"] == "LONG" else -1.0
-                if sh_ts > 0 and (now_sec - sh_ts) <= 5 and sh_n >= 5 and (sgn * sh_sc) < veto_thr:
+                if sh_fresh and (sgn * sh_sc) < veto_thr:
                     veto_count += 1
                     v_det = f"1s_sc={sh_sc:+.3f} lead={float(sh.get('lead_bps') or 0.0):+.1f}bp thr={veto_thr:+.2f}"
                     append_v7_audit(eval_epoch, sg, th_now, "VETO_1S_CONFLICT", infer_ms, v_det)
@@ -2132,8 +2178,10 @@ async def _run_v8_two_phase_loop(
                     "direction": sg["direction"],
                     "horizon_m": sg["horizon"],
                     "score": round(float(sg["confidence"]), 5),
-                    "lead_bps": round(float(sh.get("lead_bps") or 0.0), 2),
+                    "lead_bps": round(float(sh.get("lead_bps") or 0.0), 2) if sh_fresh else 0.0,
+                    "n_live": sh_n if sh_fresh else 0,
                     "idx_price": float(sg["entry_price"]),
+                    "signal_ts": eval_epoch,
                 }
                 try:
                     async with session.post(f"{GATEWAY_URL}/internal/signal", json=payload, timeout=aiohttp.ClientTimeout(total=12.0)) as r:
@@ -2152,23 +2200,25 @@ async def _run_v8_two_phase_loop(
                     append_v7_audit(eval_epoch, sg, th_now, "ERROR", infer_ms, str(e))
                     print(f"[{utc_str(time.time())}] [V8 FANOUT ERR] {e}", flush=True)
 
-            if sigs:
+            obs_ok = should_observe_adaptive(eval_epoch, cfg)
+            if sigs and obs_ok:
                 adapt.observe([sg["confidence"] for sg in sigs])
             top_conf = max((sg["confidence"] for sg in sigs), default=0.0)
             if eval_count <= 5 or (eval_count % 10 == 0) or fired_any:
                 b10 = next((s["prob_up"] for s in sigs if s["symbol"] == "BTCUSDT" and s["horizon"] == 10), 0.5)
                 e10 = next((s["prob_up"] for s in sigs if s["symbol"] == "ETHUSDT" and s["horizon"] == 10), 0.5)
+                frz_tag = "" if obs_ok else " [ADAPT_FROZEN]"
                 print(
-                    f"[{utc_str(time.time())}] [V8.2 EVAL #{eval_count}] ({tag}) infer={infer_ms:.1f}ms phase={phase_ms:.0f}ms | "
-                    f"top={top_conf*100:.2f}% thr={th_now*100:.2f}% (td={adapt.target_daily}, buf={len(adapt.buf)}) | "
+                    f"[{utc_str(time.time())}] [{eng_ver} EVAL #{eval_count}] ({tag}) infer={infer_ms:.1f}ms phase={phase_ms:.0f}ms | "
+                    f"top={top_conf*100:.2f}% thr={th_now*100:.2f}% (td={adapt.target_daily}, buf={len(adapt.buf)}){frz_tag} | "
                     f"pUP10m BTC={b10:.4f} ETH={e10:.4f} | pmk_bp=B:{last_pmk_bp['btc']:+.2f}/E:{last_pmk_bp['eth']:+.2f} | vetos={veto_count}",
                     flush=True,
                 )
             await post_status({
                 "ready": True,
                 "stage": "running",
-                "engine_version": "V8.2",
-                "horizons": allowed_h,
+                "engine_version": eng_ver,
+                "horizons": eff_allowed_h,
                 "threshold_pct": round(th_now * 100.0, 2),
                 "top_conf_pct": round(top_conf * 100.0, 2),
                 "eval_ms": round(infer_ms, 1),
@@ -2215,7 +2265,8 @@ async def _run_v8_two_phase_loop(
                         # Cold-start minute-1 fallback if Phase A wasn't prepared before :00 (e.g. booted at :55s)
                         if cur_min > state.last_eval_min:
                             state.last_eval_min = cur_min
-                            pa_fb = await asyncio.to_thread(prepare_v8_phase_a_sync, state, cur_min)
+                            use_v83_fb = any(getattr(m, "MODEL_VERSION", "") == "V8.3" for m in v8_models.values())
+                            pa_fb = await asyncio.to_thread(prepare_v8_phase_a_sync, state, cur_min, use_v83_fb)
                             if pa_fb is not None:
                                 rb = state.rows["BTCUSDT"].get(cur_min, {})
                                 re = state.rows["ETHUSDT"].get(cur_min, {})
@@ -2227,13 +2278,19 @@ async def _run_v8_two_phase_loop(
                                 use_fix_fb = bool(cfg_fb.get("v8_live_prem_parity_fix", True))
                                 prem_b_mk = (mark_b / idx_b - 1.0) if idx_b > 0 else 0.0
                                 prem_e_mk = (mark_e / idx_e - 1.0) if idx_e > 0 else 0.0
+                                prem_b_dz_fb = l2_official_premium_index(state.books.get("BTCUSDT"), idx_b, imn_usd=25000.0)
+                                prem_e_dz_fb = l2_official_premium_index(state.books.get("ETHUSDT"), idx_e, imn_usd=25000.0)
                                 fut_b_fb = l2_impact_mid(state.books.get("BTCUSDT"), imn_usd=25000.0)
                                 fut_e_fb = l2_impact_mid(state.books.get("ETHUSDT"), imn_usd=25000.0)
                                 prem_b = float(rb.get("prem_open")) if rb.get("prem_open") is not None else (
-                                    (fut_b_fb / idx_b - 1.0) if (use_fix_fb and idx_b > 0 and np.isfinite(fut_b_fb)) else prem_b_mk
+                                    prem_b_dz_fb if (use_fix_fb and np.isfinite(prem_b_dz_fb)) else (
+                                        (fut_b_fb / idx_b - 1.0) if (use_fix_fb and idx_b > 0 and np.isfinite(fut_b_fb)) else prem_b_mk
+                                    )
                                 )
                                 prem_e = float(re.get("prem_open")) if re.get("prem_open") is not None else (
-                                    (fut_e_fb / idx_e - 1.0) if (use_fix_fb and idx_e > 0 and np.isfinite(fut_e_fb)) else prem_e_mk
+                                    prem_e_dz_fb if (use_fix_fb and np.isfinite(prem_e_dz_fb)) else (
+                                        (fut_e_fb / idx_e - 1.0) if (use_fix_fb and idx_e > 0 and np.isfinite(fut_e_fb)) else prem_e_mk
+                                    )
                                 )
                                 last_pmk_bp["btc"] = (prem_b - prem_b_mk) * 10000.0
                                 last_pmk_bp["eth"] = (prem_e - prem_e_mk) * 10000.0
@@ -2243,20 +2300,21 @@ async def _run_v8_two_phase_loop(
                                 if np.isfinite(fut_e_fb) and fut_e_fb > 0.0:
                                     v8_mids_fb["eth_bin_fut"] = fut_e_fb
                                 dmap = {s: int(state.rows[s].get(cur_min - 1, {}).get("_depth_ms", 0)) for s in SYMBOLS}
+                                fb_allowed_h = _resolve_v7_horizons(cfg_fb, default=tuple(allowed_h))
                                 sigs_fb, ms_fb = await asyncio.to_thread(
                                     execute_v8_phase_b_sync,
-                                    v8_models, pa_fb, idx_b, prem_b, mark_b, idx_e, prem_e, mark_e, v8_mids_fb, dmap, allowed_h,
+                                    v8_models, pa_fb, idx_b, prem_b, mark_b, idx_e, prem_e, mark_e, v8_mids_fb, dmap, fb_allowed_h,
                                     str(cfg_fb.get("v8_meta_mode", "meta_blend_epi_s15")),
                                     float(cfg_fb.get("v8_meta_blend_alpha", 0.50)),
                                     use_fix_fb,
                                 )
-                                await dispatch_v8_signals(cur_min, sigs_fb, ms_fb, shadow, tag="FALLBACK")
+                                await dispatch_v8_signals(cur_min, sigs_fb, ms_fb, shadow, tag="FALLBACK", cur_allowed_h=fb_allowed_h)
 
                         save_dep_cache(state, cur_min)
                         state.trim(cur_min)
 
-                    # 2. Pre-minute Phase A at :52.5s–:53.0s for upcoming cur_min + 1
-                    if 52.5 <= sec_in < 58.0 and phase_a_cache["ready_min"] < cur_min + 1:
+                    # 2. Pre-minute Phase A at :55.0s–:55.5s for upcoming cur_min + 1 (5s safety margin > 0.8s build!)
+                    if 55.0 <= sec_in < 58.5 and phase_a_cache["ready_min"] < cur_min + 1:
                         target_m = cur_min + 1
                         phase_a_cache["ready_min"] = target_m
                         phase_a_cache["data"] = None
@@ -2269,7 +2327,8 @@ async def _run_v8_two_phase_loop(
                         mids_p, v8_mids_p, _ = await fetch_bbo(timeout_s=0.3)
                         # Force-overwrite partial cur_min REST candles (which were frozen at :02.0s!) with live :52.5s BBO
                         patch_bbo_into_minute(cur_min, mids_p, v8_mids_p, overwrite=True)
-                        pa_data = await asyncio.to_thread(prepare_v8_phase_a_sync, state, target_m)
+                        use_v83_pa = any(getattr(m, "MODEL_VERSION", "") == "V8.3" for m in v8_models.values())
+                        pa_data = await asyncio.to_thread(prepare_v8_phase_a_sync, state, target_m, use_v83_pa)
                         phase_a_cache["data"] = pa_data
                 except asyncio.CancelledError:
                     raise
@@ -2308,14 +2367,21 @@ async def _run_v8_two_phase_loop(
                 mark_e = float(state.live_mark.get("ETHUSDT", idx_e))
                 if not (np.isfinite(idx_b) and idx_b > 0 and np.isfinite(idx_e) and idx_e > 0):
                     continue
+                use_v83_run = any(getattr(m, "MODEL_VERSION", "") == "V8.3" for m in v8_models.values())
                 cfg_pb = load_cfg()
                 use_fix_pb = bool(cfg_pb.get("v8_live_prem_parity_fix", True))
                 prem_b_mk = (mark_b / idx_b - 1.0) if np.isfinite(mark_b) else 0.0
                 prem_e_mk = (mark_e / idx_e - 1.0) if np.isfinite(mark_e) else 0.0
+                prem_b_dz = l2_official_premium_index(state.books.get("BTCUSDT"), idx_b, imn_usd=25000.0)
+                prem_e_dz = l2_official_premium_index(state.books.get("ETHUSDT"), idx_e, imn_usd=25000.0)
                 fut_mid_b = l2_impact_mid(state.books.get("BTCUSDT"), imn_usd=25000.0)
                 fut_mid_e = l2_impact_mid(state.books.get("ETHUSDT"), imn_usd=25000.0)
-                prem_b = (fut_mid_b / idx_b - 1.0) if (use_fix_pb and idx_b > 0 and np.isfinite(fut_mid_b)) else prem_b_mk
-                prem_e = (fut_mid_e / idx_e - 1.0) if (use_fix_pb and idx_e > 0 and np.isfinite(fut_mid_e)) else prem_e_mk
+                prem_b = prem_b_dz if (use_fix_pb and np.isfinite(prem_b_dz)) else (
+                    (fut_mid_b / idx_b - 1.0) if (use_fix_pb and idx_b > 0 and np.isfinite(fut_mid_b)) else prem_b_mk
+                )
+                prem_e = prem_e_dz if (use_fix_pb and np.isfinite(prem_e_dz)) else (
+                    (fut_mid_e / idx_e - 1.0) if (use_fix_pb and idx_e > 0 and np.isfinite(fut_mid_e)) else prem_e_mk
+                )
                 last_pmk_bp["btc"] = (prem_b - prem_b_mk) * 10000.0
                 last_pmk_bp["eth"] = (prem_e - prem_e_mk) * 10000.0
 
@@ -2325,15 +2391,34 @@ async def _run_v8_two_phase_loop(
                     v8_mids_pb["btc_bin_fut"] = fut_mid_b
                 if np.isfinite(fut_mid_e) and fut_mid_e > 0.0:
                     v8_mids_pb["eth_bin_fut"] = fut_mid_e
-                dmap = {s: int(state.rows[s].get(target_m - 1, {}).get("_depth_ms", 0)) for s in SYMBOLS}
+                prev_m_pb = target_m - 1
+                ws_prev_pb = {}
+                for s in SYMBOLS:
+                    r_p = state.rows[s].get(prev_m_pb, {})
+                    d_p = {
+                        k: float(r_p.get(k))
+                        for k in ("fut_close", "idx_close", "prem_close")
+                        if r_p.get(k) is not None
+                    }
+                    # Prefer fresh :58..:59.999s L2 dead-zone prem over :55s REST-frozen prem_close
+                    if r_p.get("_live_l2_prem") is not None and np.isfinite(float(r_p["_live_l2_prem"])):
+                        d_p["prem_close"] = float(r_p["_live_l2_prem"])
+                    ws_prev_pb[s] = d_p
+                s1_fin_pb = state.s1_ws.get_minute_s1(prev_m_pb) if state.s1_ws is not None else dict(state.s1_rows.get(prev_m_pb, {}))
+                if s1_fin_pb:
+                    state.s1_rows[prev_m_pb].update(s1_fin_pb)
+                dmap = {s: int(state.rows[s].get(prev_m_pb, {}).get("_depth_ms", 0)) for s in SYMBOLS}
+                pb_allowed_h = _resolve_v7_horizons(cfg_pb, default=tuple(allowed_h))
                 sigs, infer_ms = await asyncio.to_thread(
                     execute_v8_phase_b_sync,
-                    v8_models, pa_data, idx_b, prem_b, mark_b, idx_e, prem_e, mark_e, v8_mids_pb, dmap, allowed_h,
+                    v8_models, pa_data, idx_b, prem_b, mark_b, idx_e, prem_e, mark_e, v8_mids_pb, dmap, pb_allowed_h,
                     str(cfg_pb.get("v8_meta_mode", "meta_blend_epi_s15")),
                     float(cfg_pb.get("v8_meta_blend_alpha", 0.50)),
                     use_fix_pb,
+                    ws_prev_pb,
+                    s1_fin_pb,
                 )
-                await dispatch_v8_signals(target_m, sigs, infer_ms, shadow, tag="PHASE_B")
+                await dispatch_v8_signals(target_m, sigs, infer_ms, shadow, tag="PHASE_B", cur_allowed_h=pb_allowed_h)
         finally:
             maint_task.cancel()
             for t in bg_tasks:

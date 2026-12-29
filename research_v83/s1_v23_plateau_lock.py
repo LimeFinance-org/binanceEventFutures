@@ -21,7 +21,7 @@ warnings.filterwarnings("ignore")
 import numpy as np
 import pandas as pd
 
-PROJ_DIR = Path(r"C:\Users\baby\Desktop\事件合约\py_event_contract")
+PROJ_DIR = Path(r"<repo-root>")
 sys.path.insert(0, str(PROJ_DIR))
 sys.path.insert(0, str(PROJ_DIR / "live_hub"))
 sys.path.insert(0, str(PROJ_DIR / "research_v82"))

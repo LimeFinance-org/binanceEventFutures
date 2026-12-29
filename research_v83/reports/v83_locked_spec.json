@@ -1,0 +1,88 @@
+{
+  "name": "V8.3_Locked_L2b_LogitMatched_MonoLGBM_HybridMeta",
+  "locked_utc": "2026-12-28T13:10:00+00:00",
+  "locked_strictly_on": "Pre-Test (2026-06-15 .. 2026-09-08, 62.0 active Binance weekdays, ZERO Tier-1 or Q4 OOS access)",
+  "lin_mode": "v8",
+  "gbdt_mode_by_h": {
+    "10": "v8",
+    "30": "v8"
+  },
+  "use_2025_depth": false,
+  "head_weights": {
+    "10": {
+      "bohn_full": 0.1031,
+      "bohn_core": 0.1143,
+      "bohn_pruned": 0.1066,
+      "cb": 0.0760,
+      "xgb": 0.0730,
+      "lgb": 0.0779,
+      "mlp": 0.1314,
+      "film": 0.1358,
+      "reg_ret": 0.1819
+    },
+    "30": {
+      "bohn_full": 0.1038,
+      "bohn_core": 0.1869,
+      "bohn_pruned": 0.0870,
+      "cb": 0.1645,
+      "xgb": 0.0816,
+      "lgb": 0.0517,
+      "mlp": 0.1012,
+      "film": 0.0502,
+      "reg_ret": 0.1731
+    }
+  },
+  "ens_kw": {
+    "per_symbol_std": false,
+    "center_win": 0,
+    "collinearity_free_meta": false,
+    "weekday_only_meta": false,
+    "slip_train_bp": 1.5,
+    "meta_C": 0.02,
+    "meta_slip_mode": "log_sig",
+    "meta_nl_weight": 0.30,
+    "meta_logit_match": true,
+    "lin_nl_lam": 0.08,
+    "xh_weight_10": 0.14,
+    "xh_weight_30": 0.15,
+    "extra_meta_cols": []
+  },
+  "alpha": 0.50,
+  "veto": -0.15,
+  "hl_lin": 55.0,
+  "hl_nl": 52.0,
+  "max_days_nl": 195,
+  "sim_kw": {
+    "max_open_orders": 5,
+    "reserve_slots_for_1s": 2,
+    "adaptive_target_daily": 70,
+    "adaptive_window_hours": 48,
+    "adaptive_min_floor": 0.584,
+    "max_slots_by_horizon": {
+      "30": 1
+    },
+    "cross_horizon_cd_min": 10,
+    "freeze_adapt_when_closed": true,
+    "observe_vetoed": true
+  },
+  "pretest_summary_vs_v82_repaired": {
+    "v82_n": 1284,
+    "v82_per_wkd": 20.7,
+    "v82_wr0": 67.45,
+    "v82_wr1": 64.64,
+    "v82_wr28": 59.74,
+    "v82_ev1_per_wkd": 17.2,
+    "v83_n": 1347,
+    "v83_per_wkd": 21.7,
+    "v83_long_pct": 45.1,
+    "v83_wr0": 67.78,
+    "v83_wr1": 65.18,
+    "v83_wr28": 61.02,
+    "v83_ev1_per_wkd": 19.1,
+    "d_wr1": 0.54,
+    "d_wr28": 1.29,
+    "d_ev1": 1.9,
+    "purged_blocks_wr1": "7/8",
+    "purged_blocks_wr28": "6/8"
+  }
+}

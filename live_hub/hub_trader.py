@@ -189,28 +189,34 @@ HORIZON_MAP = {
 DEFAULT_ENGINE_CONFIG: dict[str, Any] = {
     "global_trading_enabled": True,
     "v7_engine_enabled": True,
-    "v7_horizons": [10, 30],
+    "v7_horizons": [10],
     "v8_meta_mode": "meta_blend_epi_s15",
     "v8_meta_blend_alpha": 0.50,
     "v8_live_prem_parity_fix": True,
-    "v7_adaptive_daily": 70,
+    "v7_adaptive_daily": 35,
     "v7_adaptive_window_hours": 48,
-    "v7_threshold": 0.585,
-    "v7_min_threshold": 0.585,
+    "v7_threshold": 0.590,
+    "v7_min_threshold": 0.590,
     "v7_max_slots_60m": 1,
     "v7_max_slots_30m": 1,
     "v7_reserve_slots_for_1s": 2,
     "v7_cross_horizon_cooldown_sec": 600,
     "v7_shadow_veto_thr": -0.15,
-    "shadow_1s_engine_enabled": True,
+    # Same-direction extreme 8-venue constituent lead chasing guard for bot_v7 (<= 0 disables)
+    "v7_max_same_dir_lead_bps": 6.0,
+    # Cross-engine same-symbol opposite-direction mutex lock (blocks hedging across bot_v7 & bot_1s)
+    "cross_engine_opp_mutex_enabled": True,
+    "cross_engine_opp_mutex_min_rem_sec": 180,
+    "shadow_1s_engine_enabled": False,
+    "shadow_1s_mark_fallback_enabled": False,
     "shadow_1s_tracker_version": "v23",
     "shadow_1s_w_perp": 0.50,
     "shadow_1s_c_chase": 0.22,
     "shadow_1s_c_perp_ex": 0.0,
     "shadow_1s_vol_exp_pow": 0.35,
     "shadow_1s_liq_veto_usd": 50000.0,
-    "shadow_1s_threshold": 0.85,
-    "shadow_1s_min_lead_bps": 8.0,
+    "shadow_1s_threshold": 1.20,
+    "shadow_1s_min_lead_bps": 12.0,
     "shadow_1s_cooldown_override_sec": 120,
     "shadow_1s_max_ws_jitter_ms": 450,
     "shadow_1s_horizon_m": 10,
@@ -275,17 +281,35 @@ def check_trading_schedule_blackout(
     return "", ""
 
 
+_LAST_GOOD_ENGINE_CFG: dict[str, Any] | None = None
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def load_engine_config() -> dict[str, Any]:
+    global _LAST_GOOD_ENGINE_CFG
     if not ENGINE_CFG_PATH.exists():
         cfg = dict(DEFAULT_ENGINE_CONFIG)
-        ENGINE_CFG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        try:
+            _atomic_write_json(ENGINE_CFG_PATH, cfg)
+        except Exception:
+            pass
+        _LAST_GOOD_ENGINE_CFG = dict(cfg)
         return cfg
     try:
         raw = json.loads(ENGINE_CFG_PATH.read_text(encoding="utf-8"))
         cfg = dict(DEFAULT_ENGINE_CONFIG)
-        cfg.update(raw)
+        if isinstance(raw, dict):
+            cfg.update(raw)
+        _LAST_GOOD_ENGINE_CFG = dict(cfg)
         return cfg
     except Exception:
+        if _LAST_GOOD_ENGINE_CFG is not None:
+            return dict(_LAST_GOOD_ENGINE_CFG)
         return dict(DEFAULT_ENGINE_CONFIG)
 
 
@@ -379,6 +403,7 @@ class AccountRuntime:
         self.ongoing_rows: list[dict[str, Any]] = []
         self.prev_ongoing_ids: set[int] = set()
         self.pending_reservations: list[dict[str, Any]] = []
+        self.recent_bot_orders: list[dict[str, Any]] = []
         self.last_fire_v7: dict[tuple[str, int], float] = {}
         self.last_fire_v7_asset_dir: dict[tuple[str, str], float] = {}
         self.last_fire_1s: dict[str, float] = {}
@@ -411,6 +436,9 @@ class AccountRuntime:
             self.account_state["auth_ok"] = False
             self.account_state["auth_msg"] = self.auth_msg
             self._persist_kv()
+        if not bool(acc.get("enabled", False)):
+            self._auth_alert_active = False
+            self._last_auth_alert_ts = 0.0
 
     def effective_balance(self) -> float:
         ongoing_locked = sum(float(x.get("order_amount") or 0.0) for x in self.ongoing_rows)
@@ -462,7 +490,7 @@ class AccountRuntime:
                 self._last_auth_persist_ts = now_f
                 self._last_persisted_auth_msg = self.auth_msg
             print(f"[{utc_str(now)}] [{self.slug}][AUTH ERROR] {where}: {exc}", flush=True)
-            if self.client.has_credentials:
+            if self.client.has_credentials and bool(self.acc.get("enabled", False)):
                 _, _, remind_sec = load_telegram_alert_cfg()
                 if (not self._auth_alert_active) or ((now_f - self._last_auth_alert_ts) >= remind_sec):
                     is_rem = self._auth_alert_active
@@ -772,37 +800,51 @@ class AccountRuntime:
         engine_cfg: dict[str, Any] | None = None,
         v7_cur_thr: float | None = None,
         trigger_tag: str = "",
+        signal_ts: float | None = None,
     ) -> dict[str, Any]:
         """Zero-delay per-account eligibility check and concurrent Binance place-order."""
         t0 = time.perf_counter()
         now_f = time.time()
         cur_sec = int(now_f)
         acc = self.acc
+        ecfg = engine_cfg or {}
         symbol = symbol.upper()
         direction = direction.upper()
+        h_int = int(horizon_m)
 
         if not bool(acc.get("enabled", False)):
             return {"account": self.slug, "accepted": False, "reason": "account_disabled"}
         if symbol not in (acc.get("symbols") or ["BTCUSDT", "ETHUSDT"]):
             return {"account": self.slug, "accepted": False, "reason": "symbol_disabled"}
 
+        cd_sec = 120
         if engine == "bot_v7":
+            if not bool(ecfg.get("v7_engine_enabled", True)):
+                return {"account": self.slug, "accepted": False, "reason": "v7_engine_paused"}
             if not bool(acc.get("v7_enabled", False)):
                 return {"account": self.slug, "accepted": False, "reason": "v7_disabled"}
-            if int(horizon_m) not in (acc.get("v7_horizons") or [10, 30, 60]):
-                return {"account": self.slug, "accepted": False, "reason": f"horizon_{horizon_m}m_disabled"}
+            raw_cfg_hs = ecfg.get("v7_horizons")
+            cfg_hs = [int(x) for x in (raw_cfg_hs if raw_cfg_hs is not None else [10])]
+            if h_int not in cfg_hs:
+                return {"account": self.slug, "accepted": False, "reason": f"engine_horizon_{h_int}m_disabled"}
+            raw_acc_hs = acc.get("v7_horizons")
+            acc_hs = [int(x) for x in (raw_acc_hs if raw_acc_hs is not None else [10, 30, 60])]
+            if h_int not in acc_hs:
+                return {"account": self.slug, "accepted": False, "reason": f"horizon_{h_int}m_disabled"}
             cd_sec = int(acc.get("v7_cooldown_sec") or 120)
-            if (now_f - self.last_fire_v7.get((symbol, int(horizon_m)), 0.0)) < cd_sec:
-                return {"account": self.slug, "accepted": False, "reason": f"cooldown({cd_sec}s)"}
         elif engine == "bot_1s":
+            if not bool(ecfg.get("shadow_1s_engine_enabled", False)):
+                return {"account": self.slug, "accepted": False, "reason": "shadow_1s_engine_paused"}
             if not bool(acc.get("shadow_1s_enabled", False)):
                 return {"account": self.slug, "accepted": False, "reason": "shadow_1s_disabled"}
-            ecfg_cd = int((engine_cfg or {}).get("shadow_1s_cooldown_override_sec") or 0)
+            ecfg_cd = int(ecfg.get("shadow_1s_cooldown_override_sec") or 0)
             cd_sec = ecfg_cd if ecfg_cd > 0 else int(acc.get("shadow_1s_cooldown_sec") or 120)
-            if (now_f - self.last_fire_1s.get(symbol, 0.0)) < cd_sec:
-                return {"account": self.slug, "accepted": False, "reason": f"cooldown({cd_sec}s)"}
 
-        time_inc = HORIZON_MAP.get(int(horizon_m), "TEN_MINUTE")
+        # Pre-RTT reference timestamp for cooldowns: for bot_v7 use exact signal minute epoch when provided
+        # (falls back to pre-RTT now_f) so HTTP RTT + :00 phase jitter never cause false rejections.
+        cd_ref_ts = float(signal_ts) if (engine == "bot_v7" and signal_ts is not None and float(signal_ts) > 0.0) else now_f
+
+        time_inc = HORIZON_MAP.get(h_int, "TEN_MINUTE")
         payout = self._get_payout_ratio(symbol, direction, time_inc)
         order_amt = float(acc.get("order_amount") or 5.0)
         sizing: dict[str, Any] = {"mode": str(acc.get("sizing_mode") or "fixed"), "stake": order_amt}
@@ -821,6 +863,12 @@ class AccountRuntime:
                 self.pending_reservations = [
                     r for r in self.pending_reservations
                     if (r.get("in_flight") and (now_f - r["ts"]) < 25.0) or ((not r.get("in_flight")) and (now_f - r["ts"]) < 15.0)
+                ]
+                # Event contracts cannot be closed early; retain accepted bot orders until actual expire_ts
+                # so prolonged sync_fast failures or source='account' tagging misses never breach cross_engine_opp_mutex.
+                self.recent_bot_orders = [
+                    r for r in self.recent_bot_orders
+                    if float(r.get("expire_ts") or 0.0) > now_f
                 ]
                 res_usdt = sum(float(r["amt"]) for r in self.pending_reservations)
                 in_flt_tot = len(self.pending_reservations)
@@ -858,12 +906,16 @@ class AccountRuntime:
                 daily_loss = float(self.account_state.get("actual_daily_loss") or 0.0)
                 binance_max_dl = float(self.account_state.get("max_daily_loss") or 0.0)
                 # V8 5-slot slow-horizon throttling + cross-horizon same-(symbol, direction) anti-stacking lock
-                h_int = int(horizon_m)
-                ecfg = engine_cfg or {}
-                max_60m = int(ecfg.get("v7_max_slots_60m", 1))
-                max_30m = int(ecfg.get("v7_max_slots_30m", 1))
-                resv_1s = int(ecfg.get("v7_reserve_slots_for_1s", 2))
-                xh_cd = int(ecfg.get("v7_cross_horizon_cooldown_sec", 600))
+                max_60m = int(ecfg.get("v7_max_slots_60m", 1) if ecfg.get("v7_max_slots_60m") is not None else 1)
+                max_30m = int(ecfg.get("v7_max_slots_30m", 1) if ecfg.get("v7_max_slots_30m") is not None else 1)
+                s1_active_for_acc = bool(ecfg.get("shadow_1s_engine_enabled", False)) and bool(acc.get("shadow_1s_enabled", False))
+                resv_1s_raw = ecfg.get("v7_reserve_slots_for_1s")
+                resv_1s = int(resv_1s_raw if resv_1s_raw is not None else 2) if s1_active_for_acc else 0
+                xh_cd_raw = ecfg.get("v7_cross_horizon_cooldown_sec")
+                xh_cd = int(xh_cd_raw if xh_cd_raw is not None else 600)
+                v7_cd_tol = min(5.0, cd_sec * 0.1) if cd_sec > 0 else 0.0
+                v7_xh_tol = min(5.0, xh_cd * 0.1) if xh_cd > 0 else 0.0
+                s1_cd_tol = min(0.5, cd_sec * 0.05) if cd_sec > 0 else 0.0
                 open_h = (
                     sum(1 for x in active_ongoing if int(x.get("horizon_m") or 0) == h_int)
                     + sum(1 for r in self.pending_reservations if int(r.get("horizon_m") or 0) == h_int)
@@ -877,14 +929,100 @@ class AccountRuntime:
                     r.get("engine") == "bot_v7" and r.get("symbol") == symbol and r.get("direction") == direction
                     for r in self.pending_reservations
                 )
-                if open_total >= max_open_eff:
+                in_flt_same_v7_stream = any(
+                    r.get("engine") == "bot_v7" and r.get("symbol") == symbol and int(r.get("horizon_m") or 0) == h_int
+                    for r in self.pending_reservations
+                )
+                in_flt_same_1s = any(
+                    r.get("engine") == "bot_1s" and r.get("symbol") == symbol
+                    for r in self.pending_reservations
+                )
+
+                # Cross-engine same-symbol opposite-direction mutex lock (prevents bot_1s vs bot_v7 vig cannibalization)
+                opp_mutex_on = bool(ecfg.get("cross_engine_opp_mutex_enabled", True))
+                opp_min_rem_raw = ecfg.get("cross_engine_opp_mutex_min_rem_sec")
+                opp_min_rem = max(0.0, float(opp_min_rem_raw if opp_min_rem_raw is not None else 180.0))
+                opp_conflict = ""
+                if opp_mutex_on and engine in ("bot_v7", "bot_1s"):
+                    for x in active_ongoing:
+                        x_src = str(x.get("source") or "account")
+                        if x_src == "bot":
+                            x_src = "bot_1s"
+                        if (
+                            x_src in ("bot_v7", "bot_1s")
+                            and x_src != engine
+                            and str(x.get("symbol") or "").upper() == symbol
+                            and str(x.get("direction") or "").upper() != direction
+                        ):
+                            rem_s = (float(x["expire_ts"]) - now_f) if x.get("expire_ts") else float(x.get("horizon_m") or 10) * 60.0
+                            if rem_s > opp_min_rem:
+                                opp_conflict = f"cross_engine_opp_mutex({x_src}:{str(x.get('direction')).upper()},rem={int(round(rem_s))}s>{int(round(opp_min_rem))}s)"
+                                break
+                    if not opp_conflict:
+                        for r in self.pending_reservations:
+                            r_eng = str(r.get("engine") or "")
+                            if r_eng == "bot":
+                                r_eng = "bot_1s"
+                            if (
+                                r_eng in ("bot_v7", "bot_1s")
+                                and r_eng != engine
+                                and str(r.get("symbol") or "").upper() == symbol
+                                and str(r.get("direction") or "").upper() != direction
+                            ):
+                                rem_s = (float(r.get("ts") or now_f) + float(r.get("horizon_m") or 10) * 60.0) - now_f
+                                if rem_s > opp_min_rem:
+                                    opp_conflict = f"cross_engine_opp_mutex(inflight:{r_eng}:{str(r.get('direction')).upper()},rem={int(round(rem_s))}s>{int(round(opp_min_rem))}s)"
+                                    break
+                    if not opp_conflict:
+                        for r in self.recent_bot_orders:
+                            r_eng = str(r.get("engine") or "")
+                            if r_eng == "bot":
+                                r_eng = "bot_1s"
+                            if (
+                                r_eng in ("bot_v7", "bot_1s")
+                                and r_eng != engine
+                                and str(r.get("symbol") or "").upper() == symbol
+                                and str(r.get("direction") or "").upper() != direction
+                            ):
+                                rem_s = float(r.get("expire_ts") or 0.0) - now_f
+                                if rem_s > opp_min_rem:
+                                    opp_conflict = f"cross_engine_opp_mutex(recent:{r_eng}:{str(r.get('direction')).upper()},rem={int(round(rem_s))}s>{int(round(opp_min_rem))}s)"
+                                    break
+
+                # Same-direction extreme 8-venue constituent lead chasing guard for bot_v7
+                # Only enforce when live constituent telemetry is healthy (n_live >= min_const_live).
+                max_v7_lead_raw = ecfg.get("v7_max_same_dir_lead_bps", 6.0)
+                max_v7_lead = float(max_v7_lead_raw) if max_v7_lead_raw is not None else 6.0
+                min_live_guard = int(ecfg.get("min_const_live") or 5)
+                signed_lead_v7 = float(lead_bps) if direction == "LONG" else -float(lead_bps)
+
+                v7_last_stream = self.last_fire_v7.get((symbol, h_int), 0.0)
+                v7_cd_dt = cd_ref_ts - v7_last_stream
+                v7_last_ad = self.last_fire_v7_asset_dir.get((symbol, direction), 0.0)
+                v7_xh_dt = cd_ref_ts - v7_last_ad
+                s1_last_sym = self.last_fire_1s.get(symbol, 0.0)
+                s1_cd_dt = cd_ref_ts - s1_last_sym
+
+                if opp_conflict:
+                    reason = opp_conflict
+                elif engine == "bot_v7" and max_v7_lead > 0.0 and int(n_live) >= min_live_guard and signed_lead_v7 >= max_v7_lead:
+                    reason = f"v7_chase_lead_guard({signed_lead_v7:+.2f}bp>={max_v7_lead:.1f}bp)"
+                elif engine == "bot_v7" and cd_sec > 0 and (
+                    in_flt_same_v7_stream or (v7_last_stream > 0.0 and v7_cd_dt < max(0.0, cd_sec - v7_cd_tol))
+                ):
+                    reason = f"cooldown({cd_sec}s,dt={v7_cd_dt:.1f}s)" if not in_flt_same_v7_stream else f"cooldown({cd_sec}s,in_flight)"
+                elif engine == "bot_1s" and cd_sec > 0 and (
+                    in_flt_same_1s or (s1_last_sym > 0.0 and s1_cd_dt < max(0.0, cd_sec - s1_cd_tol))
+                ):
+                    reason = f"cooldown({cd_sec}s,dt={s1_cd_dt:.1f}s)" if not in_flt_same_1s else f"cooldown({cd_sec}s,in_flight)"
+                elif open_total >= max_open_eff:
                     reason = f"max_open_reached({open_total}>={max_open_eff})"
                 elif engine == "bot_v7" and resv_1s > 0 and open_v7 >= max(1, max_open_eff - resv_1s):
                     reason = f"reserve_slots_for_1s(v7:{open_v7}>={max(1, max_open_eff - resv_1s)})"
                 elif engine == "bot_v7" and xh_cd > 0 and (
-                    in_flt_same_v7 or (now_f - self.last_fire_v7_asset_dir.get((symbol, direction), 0.0)) < xh_cd
+                    in_flt_same_v7 or (v7_last_ad > 0.0 and v7_xh_dt < max(0.0, xh_cd - v7_xh_tol))
                 ):
-                    reason = f"cross_horizon_cd({xh_cd}s)"
+                    reason = f"cross_horizon_cd({xh_cd}s,dt={v7_xh_dt:.1f}s)" if not in_flt_same_v7 else f"cross_horizon_cd({xh_cd}s,in_flight)"
                 elif engine == "bot_v7" and h_int == 60 and max_60m > 0 and open_h >= max_60m:
                     reason = f"horizon_slot_cap(60m:{open_h}>={max_60m})"
                 elif engine == "bot_v7" and h_int == 30 and max_30m > 0 and open_h >= max_30m:
@@ -930,13 +1068,20 @@ class AccountRuntime:
             )
             lat_ms = (time.perf_counter() - t0) * 1000.0
             res_token["in_flight"] = False
-            # Update cooldown ONLY on confirmed acceptance!
+            # Update cooldown ONLY on confirmed acceptance, using PRE-RTT reference timestamp (`cd_ref_ts`)
+            # so HTTP RTT never pushes exact :00 minute signals across the 120s / 600s boundary!
             if engine == "bot_v7":
-                now_done = time.time()
-                self.last_fire_v7[(symbol, int(horizon_m))] = now_done
-                self.last_fire_v7_asset_dir[(symbol, direction)] = now_done
+                self.last_fire_v7[(symbol, h_int)] = cd_ref_ts
+                self.last_fire_v7_asset_dir[(symbol, direction)] = cd_ref_ts
             elif engine == "bot_1s":
-                self.last_fire_1s[symbol] = time.time()
+                self.last_fire_1s[symbol] = cd_ref_ts
+            self.recent_bot_orders.append({
+                "engine": engine,
+                "symbol": symbol,
+                "direction": direction,
+                "expire_ts": send_ts_actual + float(h_int) * 60.0,
+                "ts": time.time(),
+            })
 
             trig_suffix = f" trig={trigger_tag} frac=.{int((send_ts_actual % 1.0) * 1000):03d}" if trigger_tag else ""
             pid = self.store.log_placement(
@@ -1064,6 +1209,7 @@ class MultiAccountHub:
         v7_cur_thr: float | None = None,
         trigger_tag: str = "",
         only_account_slugs: list[str] | None = None,
+        signal_ts: float | None = None,
     ) -> dict[str, Any]:
         """Fan-out a detected signal to ALL eligible accounts simultaneously via asyncio.gather."""
         t0 = time.perf_counter()
@@ -1134,6 +1280,7 @@ class MultiAccountHub:
                 engine_cfg=self.engine_cfg,
                 v7_cur_thr=v7_cur_thr,
                 trigger_tag=trigger_tag,
+                signal_ts=signal_ts,
             )
             for rt in rts
         ]
@@ -1191,8 +1338,8 @@ class MultiAccountHub:
             is_long = str(direction).upper() == "LONG"
             dir_icon = "🟢" if is_long else "🔴"
             dir_cn = "看涨 LONG" if is_long else "看跌 SHORT"
-            short_eng = "V8.2八家族" if engine == "bot_v7" else "1s V2.3狙击"
-            eng_name = "V8.2 八家族" if engine == "bot_v7" else "1s V2.3 亚秒狙击"
+            short_eng = "V8.3八家族" if engine == "bot_v7" else "1s V2.3狙击"
+            eng_name = "V8.3 八家族" if engine == "bot_v7" else "1s V2.3 亚秒狙击"
             payout_pct = int(round(float(placed_items[0][1].get("payout_ratio") or (0.80 if horizon_m == 10 else 0.85)) * 100))
 
             # Try to read exact locked open_price / open_ts / expire_ts from the freshest ongoing order
@@ -1239,7 +1386,7 @@ class MultiAccountHub:
             else:
                 last_s = sig_events[0]
                 l_tag = "✅" if last_s["won"] else "❌"
-                l_eng = "V8.2" if last_s["source"] == "bot_v7" else "1s V2.3"
+                l_eng = "V8.3" if last_s["source"] == "bot_v7" else "1s V2.3"
                 l_sym = str(last_s["symbol"]).replace("USDT", "")
                 l_dir = "多" if last_s["direction"] == "LONG" else "空"
                 l_hor = int(last_s["horizon_m"])
@@ -1265,7 +1412,7 @@ class MultiAccountHub:
                 parts = []
                 if v7_ev:
                     v7_w = sum(1 for x in v7_ev if x["won"])
-                    parts.append(f"V8.2 <b>{v7_w / len(v7_ev) * 100.0:.1f}%</b>（{v7_w}/{len(v7_ev)}）")
+                    parts.append(f"V8.3 <b>{v7_w / len(v7_ev) * 100.0:.1f}%</b>（{v7_w}/{len(v7_ev)}）")
                 if s1_ev:
                     s1_w = sum(1 for x in s1_ev if x["won"])
                     parts.append(f"1s V2.3 <b>{s1_w / len(s1_ev) * 100.0:.1f}%</b>（{s1_w}/{len(s1_ev)}）")
@@ -1284,6 +1431,15 @@ class MultiAccountHub:
                 body = await request.json()
             except Exception:
                 return web.json_response({"ok": False, "reason": "bad_json"}, status=400)
+            sig_ts_raw = body.get("signal_ts")
+            sig_ts_val: float | None = None
+            if sig_ts_raw is not None and sig_ts_raw != "":
+                try:
+                    sig_ts_val = float(sig_ts_raw)
+                except (TypeError, ValueError):
+                    sig_ts_val = None
+            n_live_raw = body.get("n_live")
+            n_live_val = int(n_live_raw) if n_live_raw is not None else 8
             res = await self.dispatch_signal_parallel(
                 engine=str(body.get("engine") or "bot_v7"),
                 symbol=str(body.get("symbol") or ""),
@@ -1293,8 +1449,9 @@ class MultiAccountHub:
                 lead_bps=float(body.get("lead_bps") or 0.0),
                 med_bps=float(body.get("med_bps") or 0.0),
                 perp_bps=float(body.get("perp_bps") or 0.0),
-                n_live=int(body.get("n_live") or 8),
+                n_live=n_live_val,
                 idx_price=float(body.get("idx_price") or 0.0),
+                signal_ts=sig_ts_val,
             )
             return web.json_response(res)
 
@@ -1425,7 +1582,7 @@ class MultiAccountHub:
                         "enabled": bool(rt.acc.get("enabled")),
                         "v7_enabled": bool(rt.acc.get("v7_enabled")),
                         "shadow_1s_enabled": bool(rt.acc.get("shadow_1s_enabled")),
-                        "shadow_1s_unlocked": bool(rt.acc.get("shadow_1s_enabled")),
+                        "shadow_1s_unlocked": bool(rt.acc.get("shadow_1s_enabled")) and bool(self.engine_cfg.get("shadow_1s_engine_enabled", False)),
                         "auth_ok": rt.auth_ok,
                         "available_usdt": rt.account_state.get("available_usdt", 0.0),
                         "effective_balance_usdt": rt.effective_balance(),
@@ -1627,10 +1784,10 @@ class MultiAccountHub:
                         last_sniper_sec = fire_sec
 
                         cfg_s = self.engine_cfg
-                        if not (bool(cfg_s.get("shadow_1s_engine_enabled", True)) and bool(cfg_s.get("shadow_1s_sniper_enabled", True))):
+                        if not (bool(cfg_s.get("shadow_1s_engine_enabled", False)) and bool(cfg_s.get("shadow_1s_sniper_enabled", True))):
                             continue
-                        thr_s = float(cfg_s.get("shadow_1s_threshold") or 0.85)
-                        min_lead_s = float(cfg_s.get("shadow_1s_min_lead_bps") if cfg_s.get("shadow_1s_min_lead_bps") is not None else 8.0)
+                        thr_s = float(cfg_s.get("shadow_1s_threshold") or 1.20)
+                        min_lead_s = float(cfg_s.get("shadow_1s_min_lead_bps") if cfg_s.get("shadow_1s_min_lead_bps") is not None else 12.0)
                         min_live_s = int(cfg_s.get("min_const_live") or 5)
                         h_s = int(cfg_s.get("shadow_1s_horizon_m") or 10)
                         sniper_accs = cfg_s.get("shadow_1s_sniper_accounts") or []
@@ -1744,12 +1901,13 @@ class MultiAccountHub:
                     now_ms = int(now * 1000)
                     cur_sec = int(now)
                     cfg = self.engine_cfg
-                    thr = float(cfg.get("shadow_1s_threshold") or 0.85)
-                    min_lead_bps = float(cfg.get("shadow_1s_min_lead_bps") if cfg.get("shadow_1s_min_lead_bps") is not None else 8.0)
+                    thr = float(cfg.get("shadow_1s_threshold") or 1.20)
+                    min_lead_bps = float(cfg.get("shadow_1s_min_lead_bps") if cfg.get("shadow_1s_min_lead_bps") is not None else 12.0)
                     max_ws_jitter_ms = int(cfg.get("shadow_1s_max_ws_jitter_ms") or 450)
                     min_live = int(cfg.get("min_const_live") or 5)
                     h_1s = int(cfg.get("shadow_1s_horizon_m") or 10)
-                    s1_global_on = bool(cfg.get("shadow_1s_engine_enabled", True))
+                    s1_global_on = bool(cfg.get("shadow_1s_engine_enabled", False))
+                    mark_fb_on = bool(cfg.get("shadow_1s_mark_fallback_enabled", False))
 
                     # Event-driven per-asset 1s V2 evaluation right upon @markPrice@1s arrival
                     for a, sym in (("btc", "BTCUSDT"), ("eth", "ETHUSDT")):
@@ -1813,6 +1971,11 @@ class MultiAccountHub:
                                         flush=True,
                                     )
                             elif (ev_sec - self.last_global_1s_emit[a]) >= 3:
+                                if not mark_fb_on:
+                                    if (ev_sec - self.last_low_lead_log_1s[a]) >= 10:
+                                        self.last_low_lead_log_1s[a] = ev_sec
+                                        append_1s_audit(now, sym, direction, sig, thr, "SKIP_MARK_FALLBACK_DISABLED", f"sniper_only ws_delta={e_delta_ms}ms")
+                                    continue
                                 ok_f, f_det = _passes_optional_filters(sig, direction, signed_lead_bps, cfg)
                                 if not ok_f:
                                     if (ev_sec - self.last_low_lead_log_1s[a]) >= 10:
@@ -1912,9 +2075,14 @@ class MultiAccountHub:
                         )
                         blk_code, _ = check_trading_schedule_blackout(now, 0, cfg)
                         sched_tag = f" | [NO_ORDER:{blk_code}]" if blk_code else ""
+                        s1_mode_tag = (
+                            f"1sV2.3>={thr:.2f}&{min_lead_bps:.0f}bp({'sniper+mark' if mark_fb_on else 'sniper'})"
+                            if s1_global_on
+                            else f"1sV2.3:OFF(>={thr:.2f}&{min_lead_bps:.0f}bp)"
+                        )
                         print(
                             f"[{utc_str(now)}] [HUB HB] BTC={b_px:.2f}({row['btc_n_const_live']}/8,{b_lag}ms) ETH={e_px:.2f}({row['eth_n_const_live']}/8,{e_lag}ms) "
-                            f"| 1sV2.3>={thr:.2f}&{min_lead_bps:.0f}bp | V8.2={self.v7_status.get('threshold_pct', '-')}%({self.v7_status.get('eval_ms', '-')}ms){sched_tag} | {acc_summary}",
+                            f"| {s1_mode_tag} | V8.3={self.v7_status.get('threshold_pct', '-')}%({self.v7_status.get('eval_ms', '-')}ms){sched_tag} | {acc_summary}",
                             flush=True,
                         )
             finally:

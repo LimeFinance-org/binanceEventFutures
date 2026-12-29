@@ -58,13 +58,82 @@ def utc8_today_start(now_sec: int) -> int:
     return ((now_sec + tz_offset) // 86400) * 86400 - tz_offset
 
 
+BOT_SOURCES = ("bot_v7", "bot_1s", "bot")
+
+DEFAULT_ENGINE_CFG: dict[str, Any] = {
+    "global_trading_enabled": True,
+    "v7_engine_enabled": True,
+    "v7_horizons": [10],
+    "v8_meta_mode": "meta_blend_epi_s15",
+    "v8_meta_blend_alpha": 0.50,
+    "v8_live_prem_parity_fix": True,
+    "v7_adaptive_daily": 35,
+    "v7_adaptive_window_hours": 48,
+    "v7_threshold": 0.590,
+    "v7_min_threshold": 0.590,
+    "v7_max_slots_60m": 1,
+    "v7_max_slots_30m": 1,
+    "v7_reserve_slots_for_1s": 2,
+    "v7_cross_horizon_cooldown_sec": 600,
+    "v7_shadow_veto_thr": -0.15,
+    "v7_max_same_dir_lead_bps": 6.0,
+    "cross_engine_opp_mutex_enabled": True,
+    "cross_engine_opp_mutex_min_rem_sec": 180,
+    "shadow_1s_engine_enabled": False,
+    "shadow_1s_mark_fallback_enabled": False,
+    "shadow_1s_tracker_version": "v23",
+    "shadow_1s_threshold": 1.20,
+    "shadow_1s_min_lead_bps": 12.0,
+    "shadow_1s_cooldown_override_sec": 120,
+    "shadow_1s_max_ws_jitter_ms": 450,
+    "shadow_1s_horizon_m": 10,
+    "shadow_1s_sniper_enabled": True,
+    "shadow_1s_sniper_fire_ms": 840,
+    "shadow_1s_sniper_max_bbo_age_ms": 250,
+    "shadow_1s_sniper_accounts": [],
+    "min_const_live": 5,
+    "weekend_halt_enabled": True,
+    "funding_blackout_enabled": True,
+    "funding_blackout_pre_sec": 15,
+    "funding_blackout_post_sec": 55,
+}
+
+_LAST_GOOD_ENGINE_CFG: dict[str, Any] | None = None
+
+
+def load_engine_cfg() -> dict[str, Any]:
+    global _LAST_GOOD_ENGINE_CFG
+    if ENGINE_CFG_PATH.exists():
+        try:
+            raw = json.loads(ENGINE_CFG_PATH.read_text(encoding="utf-8"))
+            cfg = dict(DEFAULT_ENGINE_CFG)
+            if isinstance(raw, dict):
+                cfg.update(raw)
+            _LAST_GOOD_ENGINE_CFG = dict(cfg)
+            return cfg
+        except Exception:
+            if _LAST_GOOD_ENGINE_CFG is not None:
+                return dict(_LAST_GOOD_ENGINE_CFG)
+    return dict(DEFAULT_ENGINE_CFG)
+
+
+def save_engine_cfg(cfg: dict[str, Any]) -> None:
+    global _LAST_GOOD_ENGINE_CFG
+    tmp = ENGINE_CFG_PATH.with_suffix(ENGINE_CFG_PATH.suffix + ".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    os.replace(tmp, ENGINE_CFG_PATH)
+    _LAST_GOOD_ENGINE_CFG = dict(cfg)
+
+
 def compute_stats(rows: list[dict[str, Any]], initial_balance: float = 0.0) -> tuple[dict[str, Any], dict[int, dict[str, float]]]:
+    """Compute account statistics. Manual (`source == 'account'`) orders are excluded from win-rate, streak, realized PnL, ROI, drawdown, and equity metrics."""
     wins = losses = ties = 0
     pnl_sum = 0.0
     stake_sum = 0.0
     btc_n = btc_w = eth_n = eth_w = 0
     long_n = long_w = short_n = short_w = 0
     v7_n = v7_w = s1_n = s1_w = man_n = man_w = 0
+    man_pnl = 0.0
     cur_streak = 0
     cur_streak_type = ""
     max_win_streak = 0
@@ -83,21 +152,81 @@ def compute_stats(rows: list[dict[str, Any]], initial_balance: float = 0.0) -> t
         st = float(r.get("order_amount") or 5.0)
         is_win = res == "ITM"
         is_tie = res == "TIE"
+        src = str(r.get("source") or "account")
+        is_bot = src in BOT_SOURCES
+        sym = str(r.get("symbol") or "").upper()
+        direction = str(r.get("direction") or "").upper()
 
-        if is_win:
-            wins += 1
-        elif is_tie:
-            ties += 1
+        if src == "bot_v7":
+            v7_n += 1
+            if is_win:
+                v7_w += 1
+        elif src in ("bot_1s", "bot"):
+            s1_n += 1
+            if is_win:
+                s1_w += 1
         else:
-            losses += 1
+            man_n += 1
+            man_pnl += p
+            if is_win:
+                man_w += 1
 
-        pnl_sum += p
-        stake_sum += st
-        running += p
-        if running > peak:
-            peak = running
-        if peak - running > max_dd:
-            max_dd = peak - running
+        if is_bot:
+            if is_win:
+                wins += 1
+            elif is_tie:
+                ties += 1
+            else:
+                losses += 1
+
+            pnl_sum += p
+            stake_sum += st
+            running += p
+            if running > peak:
+                peak = running
+            if peak - running > max_dd:
+                max_dd = peak - running
+
+            if sym == "BTCUSDT":
+                btc_n += 1
+                if is_win:
+                    btc_w += 1
+            elif sym == "ETHUSDT":
+                eth_n += 1
+                if is_win:
+                    eth_w += 1
+
+            if direction == "LONG":
+                long_n += 1
+                if is_win:
+                    long_w += 1
+            else:
+                short_n += 1
+                if is_win:
+                    short_w += 1
+
+            if not is_tie:
+                st_type = "WIN" if is_win else "LOSS"
+                if st_type == cur_streak_type:
+                    cur_streak += 1
+                else:
+                    cur_streak_type = st_type
+                    cur_streak = 1
+                if cur_streak_type == "WIN" and cur_streak > max_win_streak:
+                    max_win_streak = cur_streak
+                elif cur_streak_type == "LOSS" and cur_streak > max_loss_streak:
+                    max_loss_streak = cur_streak
+
+            equity.append({
+                "n": len(equity) + 1,
+                "ts": int(r.get("open_ts") or 0),
+                "sym": sym,
+                "dir": direction,
+                "res": "WIN" if is_win else ("TIE" if is_tie else "LOSS"),
+                "pnl": round(p, 2),
+                "cum": round(running, 2),
+                "balance": round((initial_balance + running) if initial_balance > 0 else running, 2),
+            })
 
         denom = wins + losses
         cum_roi_pct = round((running / initial_balance) * 100.0, 2) if initial_balance > 0 else (round((running / stake_sum) * 100.0, 2) if stake_sum > 0 else 0.0)
@@ -109,68 +238,13 @@ def compute_stats(rows: list[dict[str, Any]], initial_balance: float = 0.0) -> t
             "cum_wr_pct": cum_wr_pct,
         }
 
-        sym = str(r.get("symbol") or "").upper()
-        if sym == "BTCUSDT":
-            btc_n += 1
-            if is_win:
-                btc_w += 1
-        elif sym == "ETHUSDT":
-            eth_n += 1
-            if is_win:
-                eth_w += 1
-
-        direction = str(r.get("direction") or "").upper()
-        if direction == "LONG":
-            long_n += 1
-            if is_win:
-                long_w += 1
-        else:
-            short_n += 1
-            if is_win:
-                short_w += 1
-
-        src = str(r.get("source") or "account")
-        if src == "bot_v7":
-            v7_n += 1
-            if is_win:
-                v7_w += 1
-        elif src in ("bot_1s", "bot"):
-            s1_n += 1
-            if is_win:
-                s1_w += 1
-        else:
-            man_n += 1
-            if is_win:
-                man_w += 1
-
-        if not is_tie:
-            st_type = "WIN" if is_win else "LOSS"
-            if st_type == cur_streak_type:
-                cur_streak += 1
-            else:
-                cur_streak_type = st_type
-                cur_streak = 1
-            if cur_streak_type == "WIN" and cur_streak > max_win_streak:
-                max_win_streak = cur_streak
-            elif cur_streak_type == "LOSS" and cur_streak > max_loss_streak:
-                max_loss_streak = cur_streak
-
-        equity.append({
-            "n": i + 1,
-            "ts": int(r.get("open_ts") or 0),
-            "sym": sym,
-            "dir": direction,
-            "res": "WIN" if is_win else ("TIE" if is_tie else "LOSS"),
-            "pnl": round(p, 2),
-            "cum": round(running, 2),
-            "balance": round((initial_balance + running) if initial_balance > 0 else running, 2),
-        })
-
     total = wins + losses + ties
     denom_all = wins + losses
     roi_pct = round((pnl_sum / initial_balance) * 100.0, 2) if initial_balance > 0 else (round((pnl_sum / stake_sum) * 100.0, 2) if stake_sum > 0 else 0.0)
     stats = {
         "total": total,
+        "manual_count": man_n,
+        "manual_pnl": round(man_pnl, 2),
         "wins": wins,
         "losses": losses,
         "ties": ties,
@@ -186,7 +260,7 @@ def compute_stats(rows: list[dict[str, Any]], initial_balance: float = 0.0) -> t
         "by_strategy": {
             "v7": {"n": v7_n, "wins": v7_w, "wr": round((v7_w / v7_n) * 100.0, 2) if v7_n > 0 else 0.0},
             "shadow_1s": {"n": s1_n, "wins": s1_w, "wr": round((s1_w / s1_n) * 100.0, 2) if s1_n > 0 else 0.0},
-            "manual": {"n": man_n, "wins": man_w, "wr": round((man_w / man_n) * 100.0, 2) if man_n > 0 else 0.0},
+            "manual": {"n": man_n, "wins": man_w, "wr": round((man_w / man_n) * 100.0, 2) if man_n > 0 else 0.0, "pnl": round(man_pnl, 2)},
         },
         "streak": {
             "type": cur_streak_type,
@@ -199,11 +273,12 @@ def compute_stats(rows: list[dict[str, Any]], initial_balance: float = 0.0) -> t
     return stats, cum_by_id
 
 
-def strategy_label(acc: dict[str, Any]) -> str:
+def strategy_label(acc: dict[str, Any], engine_cfg: dict[str, Any] | None = None) -> str:
+    ecfg = load_engine_cfg() if engine_cfg is None else engine_cfg
     parts = []
-    if acc.get("v7_enabled"):
-        parts.append("V8.2")
-    if acc.get("shadow_1s_enabled"):
+    if acc.get("v7_enabled") and ecfg.get("v7_engine_enabled", True) is not False:
+        parts.append("V8.3")
+    if acc.get("shadow_1s_enabled") and bool(ecfg.get("shadow_1s_engine_enabled", False)):
         parts.append("1s V2.3")
     return " + ".join(parts) if parts else "暂停"
 
@@ -253,6 +328,7 @@ def build_public_account_summary(
     acc: dict[str, Any],
     *,
     return_details: bool = False,
+    engine_cfg: dict[str, Any] | None = None,
 ) -> Any:
     aid = int(acc["id"])
     rt = store.get_kv(f"acc_state:{aid}", {}) or {}
@@ -268,6 +344,10 @@ def build_public_account_summary(
     av_hash = str(rt.get("avatar_hash") or "")
     av_file = str(rt.get("avatar_file") or "")
     avatar_url = f"{PUBLIC_API_ORIGIN}/api/avatar/{acc['slug']}?v={av_hash}" if (av_hash and av_file) else ""
+    ecfg_cur = load_engine_cfg() if engine_cfg is None else engine_cfg
+    raw_cfg_hs = ecfg_cur.get("v7_horizons")
+    cfg_hs = [int(x) for x in (raw_cfg_hs if raw_cfg_hs is not None else [10])]
+    eff_horizons = [int(h) for h in (acc.get("v7_horizons") or [10]) if int(h) in cfg_hs]
     summary = {
         "id": aid,
         "slug": acc["slug"],
@@ -284,11 +364,11 @@ def build_public_account_summary(
         "order_pct": sizing_info["order_pct"],
         "sizing_info": sizing_info,
         "v7_enabled": bool(acc["v7_enabled"]),
-        "v7_horizons": acc["v7_horizons"],
+        "v7_horizons": eff_horizons,
         "shadow_1s_enabled": bool(acc["shadow_1s_enabled"]),
         "shadow_1s_unlock_balance": 0.0,
-        "shadow_1s_unlocked": bool(acc["shadow_1s_enabled"]),
-        "strategy_label": strategy_label(acc),
+        "shadow_1s_unlocked": bool(acc["shadow_1s_enabled"]) and bool(ecfg_cur.get("shadow_1s_engine_enabled", False)),
+        "strategy_label": strategy_label(acc, ecfg_cur),
         "wallet_usdt": float(rt.get("wallet_usdt") or 0.0),
         "available_usdt": float(rt.get("available_usdt") or 0.0),
         "effective_balance_usdt": eff_bal,
@@ -351,14 +431,15 @@ def build_public_state(store: HubStore, account_key: str = "") -> dict[str, Any]
     settled_rows: list[dict[str, Any]] = []
     stats: dict[str, Any] = {}
     cum_by_id: dict[int, dict[str, float]] = {}
+    ecfg_cur = load_engine_cfg()
     selected_summary: dict[str, Any] | None = None
     for a in visible_accs:
         if int(a["id"]) == aid:
-            s, rt, ong_all, settled_rows, stats, cum_by_id = build_public_account_summary(store, a, return_details=True)
+            s, rt, ong_all, settled_rows, stats, cum_by_id = build_public_account_summary(store, a, return_details=True, engine_cfg=ecfg_cur)
             selected_summary = s
             summaries.append(s)
         else:
-            summaries.append(build_public_account_summary(store, a))
+            summaries.append(build_public_account_summary(store, a, engine_cfg=ecfg_cur))
 
     raw_ongoing = [o for o in ong_all if float(o.get("open_ts") or 0) >= deployed_at]
     today_cut = utc8_today_start(now)
@@ -393,13 +474,14 @@ def build_public_state(store: HubStore, account_key: str = "") -> dict[str, Any]
             "cum_wr_pct": cum.get("cum_wr_pct", 0.0),
         })
 
-    # Build pure Event Contract equity curve strictly from settled event-contract orders
-    # since deployed_at_ts — completely isolated from regular U-M futures PnL & transfers.
+    # Build pure bot Event Contract equity curve strictly from automated settled orders
+    # since deployed_at_ts — completely isolated from manual orders, regular U-M futures PnL & transfers.
     base_b = round(init_bal, 2) if init_bal > 0 else 0.0
     history_series: list[dict[str, Any]] = []
-    if settled_rows:
+    bot_settled_rows = [r for r in settled_rows if str(r.get("source") or "account") in BOT_SOURCES]
+    if bot_settled_rows:
         chrono_settled = sorted(
-            settled_rows,
+            bot_settled_rows,
             key=lambda x: (float(x.get("expire_ts") or x.get("open_ts") or 0.0), int(x.get("order_id") or 0)),
         )
         first_pt_ts = int(float(chrono_settled[0].get("expire_ts") or chrono_settled[0].get("open_ts") or now))
@@ -551,26 +633,6 @@ def make_app(store: HubStore) -> web.Application:
         except Exception:
             pass
 
-    def load_engine_cfg() -> dict[str, Any]:
-        if ENGINE_CFG_PATH.exists():
-            try:
-                return json.loads(ENGINE_CFG_PATH.read_text(encoding="utf-8"))
-            except Exception:
-                pass
-        return {
-            "global_trading_enabled": True,
-            "v7_engine_enabled": True,
-            "v7_adaptive_daily": 100,
-            "v7_threshold": 0.598,
-            "v7_min_threshold": 0.590,
-            "shadow_1s_engine_enabled": True,
-            "shadow_1s_threshold": 0.70,
-            "shadow_1s_min_lead_bps": 12.0,
-            "shadow_1s_max_ws_jitter_ms": 450,
-            "shadow_1s_horizon_m": 10,
-            "min_const_live": 5,
-        }
-
     # ---- Public Routes ----
 
     async def handle_index(request: web.Request) -> web.Response:
@@ -591,7 +653,8 @@ def make_app(store: HubStore) -> web.Application:
     async def handle_public_accounts(request: web.Request) -> web.Response:
         def _build() -> dict[str, Any]:
             accs = store.list_accounts(include_creds=False, only_visible=True)
-            payload = [build_public_account_summary(store, a) for a in accs]
+            ecfg_cur = load_engine_cfg()
+            payload = [build_public_account_summary(store, a, engine_cfg=ecfg_cur) for a in accs]
             return {"ok": True, "server_ts": int(time.time()), "accounts": payload, "users": payload}
         return send_cached_json(request, "accounts", _build)
 
@@ -684,6 +747,7 @@ def make_app(store: HubStore) -> web.Application:
         if not is_admin(request):
             return web.json_response({"error": "未登录"}, status=401)
         accs = store.list_accounts(include_creds=True)
+        ecfg_cur = load_engine_cfg()
         enriched = []
         for a in accs:
             aid = int(a["id"])
@@ -706,7 +770,7 @@ def make_app(store: HubStore) -> web.Application:
                     "effective_balance_usdt": float(rt.get("effective_balance_usdt") or 0.0),
                     "effective_order_amount": display_stake,
                     "sizing_info": sizing_info,
-                    "shadow_1s_unlocked": bool(a["shadow_1s_enabled"]),
+                    "shadow_1s_unlocked": bool(a["shadow_1s_enabled"]) and bool(ecfg_cur.get("shadow_1s_engine_enabled", False)),
                     "ongoing_count": len(ong),
                     "last_sync_ts": int(rt.get("last_sync_ts") or 0),
                 },
@@ -721,7 +785,7 @@ def make_app(store: HubStore) -> web.Application:
         return web.json_response({
             "ok": True,
             "accounts": enriched,
-            "engine_config": load_engine_cfg(),
+            "engine_config": ecfg_cur,
             "market": store.get_kv("market", {}) or {},
             "v7_runtime": store.get_kv("v7_runtime", {}) or {},
             "recent_signals": store.get_recent_signals(limit=30),
@@ -807,24 +871,31 @@ def make_app(store: HubStore) -> web.Application:
         try:
             body = await request.json()
             cfg = load_engine_cfg()
-            for k in ("global_trading_enabled", "v7_engine_enabled", "v8_live_prem_parity_fix", "shadow_1s_engine_enabled", "shadow_1s_sniper_enabled", "weekend_halt_enabled", "funding_blackout_enabled"):
-                if k in body:
+            for k in ("global_trading_enabled", "v7_engine_enabled", "v8_live_prem_parity_fix", "shadow_1s_engine_enabled", "shadow_1s_sniper_enabled", "shadow_1s_mark_fallback_enabled", "cross_engine_opp_mutex_enabled", "weekend_halt_enabled", "funding_blackout_enabled"):
+                if k in body and body[k] is not None:
                     cfg[k] = bool(body[k])
-            for k in ("v7_adaptive_daily", "v7_adaptive_window_hours", "v7_cross_horizon_cooldown_sec", "v7_reserve_slots_for_1s", "shadow_1s_horizon_m", "shadow_1s_sniper_fire_ms", "shadow_1s_sniper_max_bbo_age_ms", "shadow_1s_cooldown_override_sec", "min_const_live", "shadow_1s_max_ws_jitter_ms", "v7_max_slots_60m", "v7_max_slots_30m", "funding_blackout_pre_sec", "funding_blackout_post_sec"):
-                if k in body:
-                    cfg[k] = int(body[k])
-            for k in ("v7_threshold", "v7_min_threshold", "v8_meta_blend_alpha", "shadow_1s_threshold", "shadow_1s_min_lead_bps", "shadow_1s_liq_veto_usd", "shadow_1s_w_perp", "shadow_1s_c_chase", "shadow_1s_c_perp_ex", "shadow_1s_vol_exp_pow", "shadow_1s_max_mom10_bps", "shadow_1s_max_mom60_bps", "shadow_1s_min_bin_ratio", "v7_shadow_veto_thr"):
-                if k in body:
-                    cfg[k] = float(body[k])
-            if "v8_meta_mode" in body:
+            for k in ("v7_adaptive_daily", "v7_adaptive_window_hours", "v7_cross_horizon_cooldown_sec", "v7_reserve_slots_for_1s", "cross_engine_opp_mutex_min_rem_sec", "shadow_1s_horizon_m", "shadow_1s_sniper_fire_ms", "shadow_1s_sniper_max_bbo_age_ms", "shadow_1s_cooldown_override_sec", "min_const_live", "shadow_1s_max_ws_jitter_ms", "v7_max_slots_60m", "v7_max_slots_30m", "funding_blackout_pre_sec", "funding_blackout_post_sec"):
+                if k in body and body[k] is not None:
+                    v_int = int(body[k])
+                    if k in ("cross_engine_opp_mutex_min_rem_sec", "funding_blackout_pre_sec", "funding_blackout_post_sec"):
+                        v_int = max(0, v_int)
+                    cfg[k] = v_int
+            for k in ("v7_threshold", "v7_min_threshold", "v8_meta_blend_alpha", "shadow_1s_threshold", "shadow_1s_min_lead_bps", "shadow_1s_liq_veto_usd", "shadow_1s_w_perp", "shadow_1s_c_chase", "shadow_1s_c_perp_ex", "shadow_1s_vol_exp_pow", "shadow_1s_max_mom10_bps", "shadow_1s_max_mom60_bps", "shadow_1s_min_bin_ratio", "v7_shadow_veto_thr", "v7_max_same_dir_lead_bps"):
+                if k in body and body[k] is not None:
+                    v_flt = float(body[k])
+                    if k == "v7_max_same_dir_lead_bps":
+                        v_flt = max(0.0, v_flt)
+                    cfg[k] = v_flt
+            if "v8_meta_mode" in body and body["v8_meta_mode"] is not None:
                 cfg["v8_meta_mode"] = str(body["v8_meta_mode"]).strip()
-            if "shadow_1s_tracker_version" in body:
+            if "shadow_1s_tracker_version" in body and body["shadow_1s_tracker_version"] is not None:
                 cfg["shadow_1s_tracker_version"] = str(body["shadow_1s_tracker_version"]).strip()
             if "v7_horizons" in body and isinstance(body["v7_horizons"], list):
-                cfg["v7_horizons"] = [int(x) for x in body["v7_horizons"]]
+                valid_hs = sorted({int(x) for x in body["v7_horizons"] if int(x) in (10, 30, 60)})
+                cfg["v7_horizons"] = valid_hs
             if "shadow_1s_sniper_accounts" in body and isinstance(body["shadow_1s_sniper_accounts"], list):
                 cfg["shadow_1s_sniper_accounts"] = [str(x).strip() for x in body["shadow_1s_sniper_accounts"] if str(x).strip()]
-            ENGINE_CFG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            save_engine_cfg(cfg)
             await notify_trader_reload()
             return web.json_response({"ok": True, "engine_config": cfg})
         except Exception as exc:

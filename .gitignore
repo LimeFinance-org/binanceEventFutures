@@ -11,6 +11,8 @@ venv/
 data/
 research_v8/cache/
 research_v83/cache/
+data_2025/
+research_v83/models_v83_challenger/
 research_v82/vault2_data/
 research_v82/cache/
 research_v8/models_v8_challenger/
